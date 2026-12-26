@@ -29,18 +29,73 @@
   function parseBestSrcset(srcset, baseHref) {
     const raw = String(srcset || "").trim();
     if (!raw) return { url: "", score: 0 };
+    const len = raw.length;
+    const isSpace = (ch) => ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+    let i = 0;
     let bestUrl = "";
     let bestScore = -1;
-    for (const part of raw.split(",")) {
-      const seg = part.trim();
-      if (!seg) continue;
-      const tokens = seg.split(/\s+/);
-      const url = resolveAbsoluteUrl(tokens[0], baseHref);
+
+    // 遵循 WHATWG HTML srcset 词法扫描规范：URL 内部逗号（如 /width=1920,quality=85/ 或 auto=format,compress）不截断
+    while (i < len) {
+      while (i < len && (isSpace(raw[i]) || raw[i] === ",")) i++;
+      if (i >= len) break;
+
+      const urlStart = i;
+      while (i < len && !isSpace(raw[i])) i++;
+      let rawUrl = raw.slice(urlStart, i);
+      let hasTrailingSep = false;
+      while (rawUrl.endsWith(",")) {
+        rawUrl = rawUrl.slice(0, -1);
+        hasTrailingSep = true;
+      }
+
+      const descriptors = [];
+      if (!hasTrailingSep) {
+        while (i < len && isSpace(raw[i])) i++;
+        let descStart = i;
+        let inParens = false;
+        while (i < len) {
+          const ch = raw[i];
+          if (inParens) {
+            if (ch === ")") inParens = false;
+            i++;
+          } else if (ch === "(") {
+            inParens = true;
+            i++;
+          } else if (ch === ",") {
+            const tok = raw.slice(descStart, i).trim();
+            if (tok) descriptors.push(tok);
+            i++;
+            break;
+          } else if (isSpace(ch)) {
+            const tok = raw.slice(descStart, i).trim();
+            if (tok) descriptors.push(tok);
+            while (i < len && isSpace(raw[i])) i++;
+            descStart = i;
+          } else {
+            i++;
+          }
+        }
+        if (i >= len && descStart < len) {
+          const tok = raw.slice(descStart, len).trim();
+          if (tok) descriptors.push(tok);
+        }
+      }
+
+      const url = resolveAbsoluteUrl(rawUrl, baseHref);
       if (!url) continue;
       let score = 1;
-      const desc = (tokens[1] || "").toLowerCase();
-      if (desc.endsWith("w")) score = parseFloat(desc) || 1;
-      else if (desc.endsWith("x")) score = (parseFloat(desc) || 1) * 1000;
+      for (const rawDesc of descriptors) {
+        const desc = rawDesc.toLowerCase();
+        if (/^\d+(?:\.\d+)?w$/.test(desc)) {
+          score = parseFloat(desc) || 1;
+          break;
+        }
+        if (/^\d+(?:\.\d+)?x$/.test(desc)) {
+          score = (parseFloat(desc) || 1) * 1000;
+          break;
+        }
+      }
       if (score >= bestScore) {
         bestScore = score;
         bestUrl = url;

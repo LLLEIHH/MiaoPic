@@ -415,7 +415,7 @@ fn apply_ocr(spec: &mut QuerySpec, op: Op, raw: &str) -> MiaoResult<()> {
     if trimmed.is_empty() {
         return Err(MiaoError::QuerySyntax("OCR 后缺少检索关键词".into()));
     }
-    let like_pat = crate::db::util::escape_like_contains(&trimmed.to_ascii_lowercase());
+    let like_pat = crate::db::util::escape_like_contains(&trimmed.to_lowercase());
     let p_like = spec.bind(Box::new(like_pat));
     let pred = if let Ok(fts_expr) = super::fts::build_match_expr(&[trimmed.to_string()]) {
         let col_expr = format!("ocr_text : ({fts_expr})");

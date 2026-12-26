@@ -218,7 +218,12 @@ fn apply_changes_inner(
             continue;
         }
 
-        match ch.kind {
+        let effective_kind = match ch.kind {
+            ChangeKind::Removed if ch.path.exists() => ChangeKind::Modified,
+            other => other,
+        };
+
+        match effective_kind {
             ChangeKind::Added | ChangeKind::Modified => {
                 if eagle_layout {
                     if !ch.path.is_dir() {

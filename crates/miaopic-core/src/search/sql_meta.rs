@@ -356,4 +356,124 @@ mod tests {
         let err_shutter = search::search(conn, &SearchRequest { query_text: "A/SHUTTER=1/0".into(), ..Default::default() }).unwrap_err();
         assert_eq!(err_shutter.code(), crate::error::ERR_QUERY_SYNTAX);
     }
+
+    #[test]
+    fn unicode_case_insensitive_search_across_lora_model_camera_and_meta() {
+        use crate::db::plugin_store::{self, PluginMetaUpsert};
+        use crate::search::ext_meta::{set_registered_search_fields, RegisteredSearchField};
+
+        let tmp = TempDir::new().unwrap();
+        let mut session = LibrarySession::open(OpenOptions::new(tmp.path())).unwrap();
+        session
+            .db()
+            .conn()
+            .execute(
+                "INSERT INTO library_roots (id,name,root_path,mode,is_offline,created_at,updated_at)
+                 VALUES ('r1','root','C:/tmp','managed',0,1,1)",
+                [],
+            )
+            .unwrap();
+        session
+            .db()
+            .conn()
+            .execute(
+                "INSERT INTO assets (id,root_id,rel_path,file_name,ext,file_size,file_hash,imported_at,updated_at)
+                 VALUES ('u1','r1','1.png','1.png','png',100,'hu1',1,1),
+                        ('u2','r1','2.jpg','2.jpg','jpg',100,'hu2',1,1)",
+                [],
+            )
+            .unwrap();
+
+        ai_meta::upsert_ai_metadata(
+            session.db().conn(),
+            &ai_meta::AssetAiMetadata {
+                asset_id: "u1".into(),
+                generator: "ComfyUI-Édition".into(),
+                base_model: "Flux-Москва-v1".into(),
+                ocr_text: "ＳＯＮＹ Москва".into(),
+                loras: vec![ai_meta::LoraRef {
+                    name: "ÉclairStyle".into(),
+                    weight: 0.8,
+                }],
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        exif_meta::upsert_exif_metadata(
+            session.db().conn(),
+            &exif_meta::AssetExifMetadata {
+                asset_id: "u2".into(),
+                make: "ＳＯＮＹ".into(),
+                model: "ILCE-7RM5".into(),
+                lens_make: "ZEISS".into(),
+                lens_model: "MÜLLER 50mm".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        plugin_store::meta_set_batch(
+            session.db_mut().conn_mut(),
+            "third.unicode-test",
+            "u1",
+            &[PluginMetaUpsert {
+                meta_key: "ext.author".into(),
+                meta_value: "Müller".into(),
+                num_value: None,
+            }],
+        )
+        .unwrap();
+        plugin_store::meta_set_batch(
+            session.db_mut().conn_mut(),
+            "third.unicode-test",
+            "u2",
+            &[PluginMetaUpsert {
+                meta_key: "ext.author".into(),
+                meta_value: "Москва".into(),
+                num_value: None,
+            }],
+        )
+        .unwrap();
+
+        let conn = session.db().conn();
+
+        // 1. LORA= 含重音拉丁大写 ÉclairStyle（原样、全小写、全大写 + 排除 !）
+        assert_eq!(query_ids(conn, "A/LORA=ÉclairStyle"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/LORA=éclairstyle"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/LORA=ÉCLAIRSTYLE"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/LORA!ÉCLAIRSTYLE"), vec!["u2"]);
+
+        // 2. MODEL= 含西里尔字母 Москва（原样、全小写、全大写）
+        assert_eq!(query_ids(conn, "A/MODEL=Москва"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/MODEL=москва"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/MODEL=МОСКВА"), vec!["u1"]);
+
+        // 3. CAMERA= / LENS= / OCR= 含全角拉丁大写 ＳＯＮＹ 与德语变音 MÜLLER
+        assert_eq!(query_ids(conn, "A/CAMERA=ＳＯＮＹ"), vec!["u2"]);
+        assert_eq!(query_ids(conn, "A/CAMERA=ｓｏｎｙ"), vec!["u2"]);
+        assert_eq!(query_ids(conn, "A/LENS=müller"), vec!["u2"]);
+        assert_eq!(query_ids(conn, "A/LENS=MÜLLER"), vec!["u2"]);
+        assert_eq!(query_ids(conn, "A/OCR=ＳＯＮＹ"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/OCR=МОСКВА"), vec!["u1"]);
+
+        // 4. META: 与已注册插件字段含 Müller / MÜLLER / Москва
+        assert_eq!(query_ids(conn, "A/META:ext.author=MÜLLER"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/META:ext.author=Müller"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/META:ext.author=müller"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/META:ext.author=МОСКВА"), vec!["u2"]);
+
+        set_registered_search_fields(vec![RegisteredSearchField {
+            plugin_id: "third.unicode-test".into(),
+            field_key: "AUTHOR".into(),
+            label: "作者".into(),
+            meta_key: "ext.author".into(),
+            value_type: "string".into(),
+            supported_ops: vec!["=".into(), "!".into()],
+            hint: None,
+        }]);
+        assert_eq!(query_ids(conn, "A/AUTHOR=MÜLLER"), vec!["u1"]);
+        assert_eq!(query_ids(conn, "A/AUTHOR!MÜLLER"), vec!["u2"]);
+        set_registered_search_fields(Vec::new());
+        session.close().unwrap();
+    }
 }

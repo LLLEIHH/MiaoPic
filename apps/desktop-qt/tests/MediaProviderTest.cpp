@@ -21,7 +21,9 @@
 #include "miaopic_ffi.h"
 #include "providers/MediaImageProvider.h"
 #include "providers/MediaRegistry.h"
+#include "rendering/HdrRhiHelpers.h"
 #include "rendering/HdrUniformMath.h"
+#include "rendering/HdrViewportWindow.h"
 
 namespace {
 
@@ -880,6 +882,40 @@ private slots:
 
         QVERIFY(QTest::qWaitFor(
             [&]() { return destroyedCount->load(std::memory_order_acquire) == kIterations; }, 8000));
+    }
+
+    void hdrAndLutBufferBoundsRejectShortAndOverflowInputs() {
+        // 1) [P2-02] 2D / 3D 纹理上传无溢出字节长度守卫校验
+        QVERIFY(miaopic::hasValidTexture2DBytes(64 * 64 * 8, QSize(64, 64), 8u));
+        QVERIFY(!miaopic::hasValidTexture2DBytes(64 * 64 * 8 - 1, QSize(64, 64), 8u));
+        QVERIFY(!miaopic::hasValidTexture2DBytes(0, QSize(64, 64), 8u));
+        QVERIFY(!miaopic::hasValidTexture2DBytes(1024, QSize(0, 64), 8u));
+        QVERIFY(!miaopic::hasValidTexture2DBytes(1024, QSize(-4, 64), 4u));
+        // 超出 uint32 步长上限的异常宽度必须被拒绝
+        QVERIFY(!miaopic::hasValidTexture2DBytes(1024 * 1024, QSize(0x40000000, 2), 8u));
+
+        QVERIFY(miaopic::hasValidLut3DRgba16fBytes(33 * 33 * 33 * 8, 33));
+        QVERIFY(!miaopic::hasValidLut3DRgba16fBytes(33 * 33 * 33 * 8 - 8, 33));
+        QVERIFY(!miaopic::hasValidLut3DRgba16fBytes(64, 33));
+        QVERIFY(!miaopic::hasValidLut3DRgba16fBytes(1024, 0));
+        QVERIFY(!miaopic::hasValidLut3DRgba16fBytes(1024 * 1024 * 64, 1024));
+
+        // 2) HdrViewportWindow 对短缓冲区的安全拦截（复用真实 Rust 分配，杜绝跨分配器释放）
+        MiaoFfiLut3DResult lut = miaopic_color_build_canvas_lut_3d(nullptr, nullptr, 0, false);
+        QCOMPARE(lut.status.code, MiaoFfiErrorCode_Ok);
+        QVERIFY(lut.data_ptr != nullptr && lut.arc_ctx != nullptr);
+        // 故意声明 gridSize = 64 使 33³ 真实缓冲小于期望的 64³ * 8 字节
+        auto shortLut = std::make_shared<miaopic::Lut3DBuffer>(lut.data_ptr, lut.data_len,
+                                                               lut.arc_ctx, 64);
+        lut.data_ptr = nullptr;
+        lut.data_len = 0;
+        lut.arc_ctx = nullptr;
+        miaopic_ffi_lut3d_result_free(lut);
+
+        miaopic::HdrViewportWindow vp;
+        vp.setLutBuffer(shortLut, 1, true);
+        vp.setPixelBuffer(nullptr, QSize(256, 256), 1);
+        vp.setGainMapBuffers(nullptr, QSize(256, 256), nullptr, QSize(64, 64), {}, 1);
     }
 };
 

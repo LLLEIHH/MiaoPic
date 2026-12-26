@@ -439,3 +439,60 @@ fn internal_meta_filter_ignores_miaopic_db_wal_and_part_files() {
     assert!(!is_internal_meta_path(Path::new("/lib/images/ab/photo.png")));
 }
 
+#[test]
+fn remove_event_on_still_existing_path_degrades_to_modified_and_never_marks_offline() {
+    use notify::event::RemoveKind;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let live_img = tmp.path().join("recreated.png");
+    let png = crate::media::testdata::solid_png(8, 8, [120, 80, 200, 255]);
+    std::fs::write(&live_img, &png).unwrap();
+
+    // 1) 防抖层：仅收到 Remove 但刷新时路径已重建存在，必须输出 Modified 而非 Removed
+    let events = vec![Event {
+        kind: EventKind::Remove(RemoveKind::File),
+        paths: vec![live_img.clone()],
+        attrs: Default::default(),
+    }];
+    let out = summarize(&events, "r_live").expect("应产出变更事件");
+    assert_eq!(out.removed, 0);
+    assert_eq!(out.added, 1);
+    assert_eq!(out.changes[0].kind, ChangeKind::Modified);
+
+    // 2) scan 层防御：即便外部直接传入针对在线路径的 ChangeKind::Removed，也不得将在线素材误标为离线
+    let db_path = tmp.path().join("watch_live.db");
+    let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+    crate::db::migrate::migrate(db.conn_mut()).unwrap();
+    let root = crate::db::roots::create(
+        db.conn(),
+        crate::db::roots::NewLibraryRoot {
+            name: "idx",
+            root_path: &tmp.path().to_string_lossy().replace('\\', "/"),
+            volume_id: None,
+            mode: crate::db::roots::RootMode::Indexed,
+        },
+    )
+    .unwrap();
+    let mut scan_opts = crate::sync::disk_scan::DiskScanOptions::local_indexed();
+    crate::sync::disk_scan::scan_disk(db.conn_mut(), &root.id, tmp.path(), &mut scan_opts).unwrap();
+
+    apply_changes(
+        db.conn_mut(),
+        &root.id,
+        tmp.path(),
+        &[FsChange {
+            kind: ChangeKind::Removed,
+            path: live_img,
+        }],
+    )
+    .unwrap();
+
+    let offline: i64 = db
+        .conn()
+        .query_row("SELECT is_offline FROM assets WHERE file_name = 'recreated.png'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(offline, 0, "磁盘仍存在的在线文件绝不得被误标为 is_offline = 1");
+}
+

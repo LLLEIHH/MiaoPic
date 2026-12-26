@@ -427,6 +427,7 @@ fn regular_indexed_root_adds_and_marks_offline_plain_image() {
     .unwrap();
     assert_eq!(added.created, 1);
 
+    std::fs::remove_file(&img_path).unwrap();
     let removed = apply_changes(
         db.conn_mut(),
         &root_id,
@@ -439,6 +440,7 @@ fn regular_indexed_root_adds_and_marks_offline_plain_image() {
     .unwrap();
     assert_eq!(removed.marked_offline, 1);
 
+    std::fs::write(&img_path, &png).unwrap();
     let restored = apply_changes(
         db.conn_mut(),
         &root_id,
@@ -494,6 +496,7 @@ fn removed_folder_with_underscore_does_not_mark_unrelated_folder_offline() {
     assert_eq!(added.created, 2);
 
     // 删除 cat_1，验证未转义 LIKE 不会误伤 catX1/b.png
+    std::fs::remove_dir_all(&dir_under).unwrap();
     let removed = apply_changes(
         db.conn_mut(),
         &root_id,
@@ -621,6 +624,7 @@ fn watcher_handles_case_mismatch_on_modify_remove_and_restore() {
     assert_eq!(added.created, 1);
 
     // 使用不同大小写路径触发删除，应准确命中并标离线
+    std::fs::remove_file(&img_path).unwrap();
     let lower_path = root.join("subdir").join("heroart.png");
     let removed = apply_changes(
         db.conn_mut(),
@@ -632,6 +636,7 @@ fn watcher_handles_case_mismatch_on_modify_remove_and_restore() {
     assert_eq!(removed.marked_offline, 1, "大小写差异删除事件应正确标记离线");
 
     // 使用不同大小写路径重新触发 Added（在 Windows 大小写不敏感文件系统上指向同一文件），应恢复而非重复建行
+    std::fs::write(&img_path, &png).unwrap();
     let restore_path = if lower_path.is_file() { lower_path } else { img_path };
     let restored = apply_changes(
         db.conn_mut(),

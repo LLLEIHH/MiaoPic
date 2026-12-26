@@ -14,7 +14,7 @@ use base64::Engine;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use miaopic_ai::http::{send_request_checked_redirects, HttpRequest};
+use miaopic_ai::http::{send_request_public_pinned, HttpRequest, PinnedPublicTarget};
 use miaopic_core::agent_tools::MutationNotice;
 use miaopic_core::db::ai_meta::{self, AssetAiMetadata, LoraRef, ProvenanceType};
 use miaopic_core::db::asset_detail::{self, AssetMetaPatch};
@@ -573,33 +573,17 @@ pub fn handle_web_capture(state: &McpRuntimeState, payload: WebCapturePayload) -
 }
 
 fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || a == 0
-        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
-        || (a == 198 && (b == 18 || b == 19)) // 基准测试网段
+    miaopic_ai::http::is_blocked_ipv4(ip)
 }
 
 fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_blocked_ipv4(v4);
-    }
-    let seg0 = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA 私网
-        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+    miaopic_ai::http::is_blocked_ipv6(ip)
 }
 
-/// 严格校验远程采集图片 URL：禁止访问本机回环、私网、云元数据 IP 及非法主机名（防 SSRF）。
-pub(crate) fn validate_public_image_url(raw_url: &str) -> MiaoResult<()> {
+/// 严格校验远程采集图片 URL 并返回已通过校验的首个公网目标 IP 与原始 `Host` 头（禁止访问本机回环、私网、云元数据 IP 及 DNS Rebinding）。
+pub(crate) fn validate_and_resolve_public_image_url(
+    raw_url: &str,
+) -> MiaoResult<PinnedPublicTarget> {
     let trimmed = raw_url.trim();
     let (https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
@@ -612,7 +596,7 @@ pub(crate) fn validate_public_image_url(raw_url: &str) -> MiaoResult<()> {
     if authority.is_empty() || authority.contains('@') {
         return Err(MiaoError::InvalidArgs("imageUrl 主机格式非法".into()));
     }
-    let (host, port) = if authority.starts_with('[') {
+    let (host, port, is_v6_literal) = if authority.starts_with('[') {
         let Some(end) = authority.find(']') else {
             return Err(MiaoError::InvalidArgs("imageUrl IPv6 主机缺少闭合括号".into()));
         };
@@ -625,13 +609,16 @@ pub(crate) fn validate_public_image_url(raw_url: &str) -> MiaoResult<()> {
         } else {
             return Err(MiaoError::InvalidArgs("imageUrl 主机格式非法".into()));
         };
-        (h, p)
+        (h, p, true)
     } else if let Some((h, ps)) = authority.rsplit_once(':') {
         let p = ps.parse::<u16>().map_err(|_| MiaoError::InvalidArgs("imageUrl 端口非法".into()))?;
-        (h, p)
+        (h, p, false)
     } else {
-        (authority, if https { 443 } else { 80 })
+        (authority, if https { 443 } else { 80 }, false)
     };
+    if port == 0 {
+        return Err(MiaoError::InvalidArgs("imageUrl 端口非法".into()));
+    }
 
     let host_low = host.trim_end_matches('.').to_ascii_lowercase();
     if host_low.is_empty()
@@ -643,6 +630,18 @@ pub(crate) fn validate_public_image_url(raw_url: &str) -> MiaoResult<()> {
         return Err(MiaoError::InvalidArgs("SSRF 防护：禁止从本机或内网域名拉取图片".into()));
     }
 
+    let default_port = if https { 443 } else { 80 };
+    let host_for_hdr = if is_v6_literal {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let host_header = if port == default_port {
+        host_for_hdr
+    } else {
+        format!("{host_for_hdr}:{port}")
+    };
+
     if let Ok(ip) = host_low.parse::<IpAddr>() {
         let blocked = match ip {
             IpAddr::V4(v4) => is_blocked_ipv4(v4),
@@ -651,7 +650,10 @@ pub(crate) fn validate_public_image_url(raw_url: &str) -> MiaoResult<()> {
         if blocked {
             return Err(MiaoError::InvalidArgs("SSRF 防护：禁止从回环、私网或元数据 IP 拉取图片".into()));
         }
-        return Ok(());
+        return Ok(PinnedPublicTarget {
+            connect_ip: ip,
+            host_header,
+        });
     }
 
     let addrs: Vec<_> = (host, port)
@@ -661,7 +663,7 @@ pub(crate) fn validate_public_image_url(raw_url: &str) -> MiaoResult<()> {
     if addrs.is_empty() {
         return Err(MiaoError::IoPermission("远程图片域名未解析到有效地址".into()));
     }
-    for sock in addrs {
+    for sock in &addrs {
         let blocked = match sock.ip() {
             IpAddr::V4(v4) => is_blocked_ipv4(v4),
             IpAddr::V6(v6) => is_blocked_ipv6(v6),
@@ -672,7 +674,22 @@ pub(crate) fn validate_public_image_url(raw_url: &str) -> MiaoResult<()> {
             ));
         }
     }
-    Ok(())
+    let chosen_ip = addrs
+        .iter()
+        .find(|s| s.is_ipv4())
+        .or_else(|| addrs.first())
+        .map(|s| s.ip())
+        .ok_or_else(|| MiaoError::IoPermission("远程图片域名未解析到有效地址".into()))?;
+
+    Ok(PinnedPublicTarget {
+        connect_ip: chosen_ip,
+        host_header,
+    })
+}
+
+/// 严格校验远程采集图片 URL：禁止访问本机回环、私网、云元数据 IP 及非法主机名（防 SSRF）。
+pub(crate) fn validate_public_image_url(raw_url: &str) -> MiaoResult<()> {
+    validate_and_resolve_public_image_url(raw_url).map(|_| ())
 }
 
 fn resolve_image_bytes(payload: &WebCapturePayload) -> MiaoResult<Vec<u8>> {
@@ -699,7 +716,7 @@ fn resolve_image_bytes(payload: &WebCapturePayload) -> MiaoResult<Vec<u8>> {
     }
 
     if let Some(url) = payload.image_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let resp = send_request_checked_redirects(
+        let resp = send_request_public_pinned(
             &HttpRequest {
                 method: "GET".into(),
                 url: url.to_string(),
@@ -709,7 +726,7 @@ fn resolve_image_bytes(payload: &WebCapturePayload) -> MiaoResult<Vec<u8>> {
             },
             3,
             MAX_REMOTE_IMAGE_BYTES,
-            validate_public_image_url,
+            validate_and_resolve_public_image_url,
         )?;
         if !(200..300).contains(&resp.status) {
             return Err(MiaoError::IoPermission(format!(
@@ -772,6 +789,24 @@ mod tests {
         assert!(is_allowed_ingest_origin("http://127.0.0.1:47821"));
         assert!(!is_allowed_ingest_origin("https://evil.example.com"));
         assert!(!is_allowed_ingest_origin("http://midjourney.com"));
+    }
+
+    #[test]
+    fn validate_public_image_url_blocks_transition_ipv6_ssrf_vectors() {
+        for bad in [
+            "http://[2002:7f00:0001::1]/internal.png",
+            "http://[2002:a9fe:a9fe::1]/meta.png",
+            "http://[64:ff9b::a9fe:a9fe]/latest/meta-data",
+            "http://[64:ff9b:1::1]/a.png",
+            "http://[::ffff:0:127.0.0.1]/a.png",
+            "http://[2001::1]/a.png",
+            "http://[::127.0.0.1]/a.png",
+        ] {
+            assert!(validate_public_image_url(bad).is_err(), "must reject {bad}");
+        }
+        let ok = validate_and_resolve_public_image_url("https://[2606:4700:4700::1111]:8443/a.png")
+            .unwrap();
+        assert_eq!(ok.host_header, "[2606:4700:4700::1111]:8443");
     }
 
     #[test]

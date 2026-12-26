@@ -177,6 +177,27 @@ fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+fn atomic_temp_path_for(target: &Path) -> PathBuf {
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("payload");
+    target.with_file_name(format!(".{fname}.miaopic-inst.tmp"))
+}
+
+fn write_bytes_atomic(target: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    let tmp = atomic_temp_path_for(target);
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("写入临时{label}失败: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换{label}失败（请确认 MiaoPic 未在运行）: {e}"));
+    }
+    Ok(())
+}
+
 /// 将压缩载荷流式解压至目标安装目录，清洗并写出 `Uninstall MiaoPic.exe` 与 `install-manifest.json`。
 pub fn extract_payload(
     exe_path: &Path,
@@ -234,20 +255,36 @@ pub fn extract_payload(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建子目录失败 {}: {e}", parent.display()))?;
         }
-        let out_file = File::create(&target)
-            .map_err(|e| format!("写入文件失败 {rel_str}（请确认 MiaoPic 未在运行）: {e}"))?;
+        let tmp_target = atomic_temp_path_for(&target);
+        let out_file = File::create(&tmp_target)
+            .map_err(|e| format!("创建临时文件失败 {rel_str}: {e}"))?;
         let mut out = BufWriter::with_capacity(64 * 1024, out_file);
 
         while remaining > 0 {
             if cancel.load(Ordering::Relaxed) {
+                drop(out);
+                let _ = fs::remove_file(&tmp_target);
                 return Err("安装已由用户取消".into());
             }
             let chunk = remaining.min(copy_buf.len() as u64) as usize;
-            let n = decoder.read(&mut copy_buf[..chunk]).map_err(|e| format!("解压文件内容失败 {rel_str}: {e}"))?;
+            let n = match decoder.read(&mut copy_buf[..chunk]) {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(out);
+                    let _ = fs::remove_file(&tmp_target);
+                    return Err(format!("解压文件内容失败 {rel_str}: {e}"));
+                }
+            };
             if n == 0 {
+                drop(out);
+                let _ = fs::remove_file(&tmp_target);
                 return Err(format!("压缩流意外提前结束: {rel_str}"));
             }
-            out.write_all(&copy_buf[..n]).map_err(|e| format!("写出文件失败 {rel_str}: {e}"))?;
+            if let Err(e) = out.write_all(&copy_buf[..n]) {
+                drop(out);
+                let _ = fs::remove_file(&tmp_target);
+                return Err(format!("写出文件失败 {rel_str}: {e}"));
+            }
             remaining -= n as u64;
             extracted_bytes += n as u64;
             if last_emit.elapsed() >= Duration::from_millis(20) {
@@ -261,7 +298,16 @@ pub fn extract_payload(
                 last_emit = Instant::now();
             }
         }
-        out.flush().map_err(|e| format!("落盘失败 {rel_str}: {e}"))?;
+        if let Err(e) = out.flush() {
+            drop(out);
+            let _ = fs::remove_file(&tmp_target);
+            return Err(format!("落盘失败 {rel_str}: {e}"));
+        }
+        drop(out);
+        if let Err(e) = fs::rename(&tmp_target, &target) {
+            let _ = fs::remove_file(&tmp_target);
+            return Err(format!("写入文件失败 {rel_str}（请确认 MiaoPic 未在运行）: {e}"));
+        }
         installed_rel_files.push(clean_posix);
         extracted_files += 1;
     }
@@ -282,8 +328,7 @@ pub fn extract_payload(
         .read_to_end(&mut stub_buf)
         .map_err(|e| format!("读取卸载程序 stub 失败: {e}"))?;
     clear_pe_security_directory(&mut stub_buf);
-    fs::write(dest_dir.join(UNINSTALLER_EXE_NAME), &stub_buf)
-        .map_err(|e| format!("写入卸载程序失败: {e}"))?;
+    write_bytes_atomic(&dest_dir.join(UNINSTALLER_EXE_NAME), &stub_buf, "卸载程序")?;
 
     installed_rel_files.push(UNINSTALLER_EXE_NAME.to_string());
     installed_rel_files.push(INSTALL_MANIFEST_NAME.to_string());
@@ -418,7 +463,7 @@ pub fn write_install_manifest(dest_dir: &Path, version: &str, files: &[String]) 
         json_escape_str(version),
         items.join(",\n")
     );
-    fs::write(dest_dir.join(INSTALL_MANIFEST_NAME), json).map_err(|e| format!("写入安装清单失败: {e}"))
+    write_bytes_atomic(&dest_dir.join(INSTALL_MANIFEST_NAME), json.as_bytes(), "安装清单")
 }
 
 /// 解析 `install-manifest.json` 中的 `"files"` 字符串数组。

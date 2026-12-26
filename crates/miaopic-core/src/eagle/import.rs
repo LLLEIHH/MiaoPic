@@ -139,6 +139,14 @@ fn import_library_inner(
     // 1) 单事务写入 library_roots 与全部 Eagle 文件夹
     let folder_by_eagle: HashMap<String, String> = db.with_rw(|conn| {
         let tx = conn.transaction()?;
+        if crate::db::indexed_fs::read_persisted_library_kind(&tx)?.is_none()
+            && crate::db::roots::list(&tx)?.is_empty()
+        {
+            crate::db::indexed_fs::set_library_kind(
+                &tx,
+                crate::db::indexed_fs::LibraryKind::Managed,
+            )?;
+        }
         tx.execute(
             "INSERT INTO library_roots (id, name, root_path, volume_id, mode, is_offline, created_at, updated_at)
              VALUES (?1, ?2, ?3, NULL, 'indexed', 0, ?4, ?4)",

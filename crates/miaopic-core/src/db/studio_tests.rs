@@ -313,3 +313,33 @@ fn large_library_over_10k_dedup_has_no_truncation_and_mih_bounds_cluster_diamete
     #[cfg(target_pointer_width = "64")]
     assert_eq!(checked_rgb_buffer_len(40_000, 40_000).unwrap(), 4_800_000_000usize);
 }
+
+#[test]
+fn batch_transcode_export_ext_placeholder_does_not_duplicate_extension() {
+    let (tmp, db) = setup_db();
+    let img_path = tmp.path().join("hero.png");
+    let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([40, 120, 220, 255]));
+    img.save(&img_path).unwrap();
+    insert_asset(db.conn(), "a_ext", "hero.png", "png", "hext", 100, 8, 8, 4, 100);
+
+    let out_dir = tmp.path().join("exported_ext");
+    let report = batch_transcode_export(
+        db.conn(),
+        &BatchExportReq {
+            asset_ids: vec!["a_ext".to_string()],
+            dest_dir: out_dir.to_string_lossy().to_string(),
+            format: "webp".to_string(),
+            quality: 90,
+            max_edge: 0,
+            rename_pattern: "{index}_{name}.{ext}".to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.exported, 1);
+    assert_eq!(report.failed, 0);
+    assert!(
+        out_dir.join("001_hero.webp").is_file(),
+        "含 {{ext}} 模板不得生成 .webp.webp 双重扩展名"
+    );
+    assert!(!out_dir.join("001_hero.webp.webp").exists());
+}

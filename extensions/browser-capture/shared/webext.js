@@ -208,8 +208,11 @@
   }
 
   function isLoopbackEndpoint(rawUrl) {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed) return false;
     try {
-      const u = new URL(normalizeEndpointBase(rawUrl));
+      const u = new URL(normalizeEndpointBase(trimmed));
+      if (u.username || u.password) return false;
       const host = String(u.hostname || "").toLowerCase();
       return (u.protocol === "http:" || u.protocol === "https:") &&
         (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]");
@@ -250,8 +253,10 @@
         const ep = u.searchParams.get("endpoint") || u.searchParams.get("endpointBase") || "";
         const tok = u.searchParams.get("token") || u.searchParams.get("ingestToken") || "";
         if (!tok.trim()) return null;
+        const endpointBase = normalizeEndpointBase(ep || DEFAULT_SETTINGS.endpointBase);
+        if (!isLoopbackEndpoint(endpointBase)) return null;
         return {
-          endpointBase: normalizeEndpointBase(ep || DEFAULT_SETTINGS.endpointBase),
+          endpointBase,
           ingestToken: tok.trim(),
         };
       } catch {
@@ -265,8 +270,10 @@
         const tok = String(obj.ingestToken || obj.token || "").trim();
         if (!tok) return null;
         const ep = String(obj.endpointBase || obj.endpoint || DEFAULT_SETTINGS.endpointBase);
+        const endpointBase = normalizeEndpointBase(ep);
+        if (!isLoopbackEndpoint(endpointBase)) return null;
         return {
-          endpointBase: normalizeEndpointBase(ep),
+          endpointBase,
           ingestToken: tok,
         };
       } catch {

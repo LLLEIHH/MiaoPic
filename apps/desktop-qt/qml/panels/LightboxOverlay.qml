@@ -370,6 +370,36 @@ Item {
         }
     }
 
+    Connections {
+        target: OrganizeController
+        function onDetailChanged(): void {
+            if (!lightbox.standaloneMode || !lightbox.standaloneMeta) return
+            const d = OrganizeController.activeDetail
+            if (!d || !d.id || String(d.id) !== String(lightbox.standaloneMeta.id || "")) return
+            const prev = lightbox.standaloneMeta
+            const nw = Number(d.naturalWidth || prev.naturalWidth || 0)
+            const nh = Number(d.naturalHeight || prev.naturalHeight || 0)
+            lightbox.standaloneMeta = {
+                id: String(d.id),
+                fileName: String(d.fileName || prev.fileName || ""),
+                ext: String(d.extUpper || d.ext || prev.ext || "").toUpperCase(),
+                absPath: String(d.absPath || prev.absPath || ""),
+                thumbUrl: String(prev.thumbUrl || d.thumbUrl || ("image://miaopic-thumb/asset/" + String(d.id))),
+                previewUrl: String(prev.previewUrl || ("image://miaopic-preview/asset/" + String(d.id))),
+                naturalWidth: nw,
+                naturalHeight: nh,
+                dimensions: String(d.dimensions || prev.dimensions || ((nw > 0 && nh > 0) ? (nw + "×" + nh + " px") : "—")),
+                hdrType: String(d.hdrType || prev.hdrType || "none"),
+                isHdr: Boolean(d.isHdr === true || prev.isHdr === true),
+                colorMode: String(d.colorMode || prev.colorMode || "RGB"),
+                bitDepth: Number(d.bitDepth || prev.bitDepth || 8),
+                iccProfile: String(d.iccProfile || prev.iccProfile || ""),
+                colorBadge: String(d.colorBadge || prev.colorBadge || ""),
+                isOffline: Boolean(d.isOffline === true)
+            }
+        }
+    }
+
     visible: lightbox.open || lightbox.closing || lightbox.revealProgress > 0.005
 
     NumberAnimation {

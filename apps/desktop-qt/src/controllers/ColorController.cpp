@@ -121,8 +121,12 @@ std::shared_ptr<const Lut3DBuffer> ColorController::bakeCanvasLut3DSync(const Ca
         screenUtf8.isEmpty() ? nullptr : screenUtf8.constData(),
         proofUtf8.isEmpty() ? nullptr : proofUtf8.constData(),
         static_cast<uint8_t>(std::clamp(spec.intent, 0, 1)), spec.outputLinearScrgb);
-    if (res.status.code == MiaoFfiErrorCode_Ok && res.data_ptr != nullptr && res.data_len > 0 &&
-        res.arc_ctx != nullptr && res.grid_size >= 2) {
+    const uint64_t g = static_cast<uint64_t>(res.grid_size);
+    const uint64_t minU16Count = (res.grid_size >= 2 && res.grid_size <= 512) ? (g * g * g * 4ULL)
+                                                                              : 0ULL;
+    if (res.status.code == MiaoFfiErrorCode_Ok && res.data_ptr != nullptr &&
+        res.arc_ctx != nullptr && minU16Count > 0 &&
+        static_cast<uint64_t>(res.data_len) >= minU16Count) {
         auto buf = std::make_shared<Lut3DBuffer>(res.data_ptr, res.data_len, res.arc_ctx,
                                                  static_cast<int>(res.grid_size));
         res.data_ptr = nullptr;

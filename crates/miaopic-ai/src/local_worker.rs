@@ -149,6 +149,9 @@ const RPC_INFER_TIMEOUT: Duration = Duration::from_secs(180);
 
 static WORKER_SINGLETON: LazyLock<Mutex<Option<Arc<RunningWorker>>>> =
     LazyLock::new(|| Mutex::new(None));
+/// 串行化 Worker 创建与跨 backend（如后台 `"cpu"` <-> 前台 `"directml"`）切换，
+/// 锁顺序严格固定为：`WORKER_LIFECYCLE_LOCK` -> `RunningWorker::io_lock` -> `WORKER_SINGLETON`（叶锁）。
+static WORKER_LIFECYCLE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static NEXT_RPC_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 查找同目录或构建输出目录中的 `miaopic-ai-worker(.exe)` 二进制路径。
@@ -405,56 +408,113 @@ fn parse_embed_output(res: &Value) -> MiaoResult<LocalEmbedOutput> {
     })
 }
 
-fn ensure_or_replace_worker(
+/// 获取或优雅切换匹配配置的 Worker，并在释放生命周期锁前锁定其 `io_lock` 执行单次 RPC。
+///
+/// 当 `WORKER_SINGLETON` 已存在存活 Worker 但 `backend` / `tier` 不同（例如后台显存礼仪 `"cpu"` 与前台搜图 `"directml"` 并发）时：
+/// 1. 克隆旧 Worker 的 `Arc` 并在释放 `WORKER_SINGLETON` 叶锁后**等待获取 `old.io_lock`**，确保其在途单次 RPC 完整正常返回；
+/// 2. 在持有 `WORKER_LIFECYCLE_LOCK` + `old_io` 的状态下优雅发送 `shutdown` 并回收旧进程；
+/// 3. 拉起目标 `backend` 的新 Worker，立即获取 `fresh.io_lock` 后再释放 `WORKER_LIFECYCLE_LOCK` 执行本次 RPC，
+///    彻底根除前后台线程 `TerminateJobObject` 乒乓互杀竞态。
+#[allow(clippy::too_many_arguments)]
+fn acquire_worker_and_send_rpc(
     models_dir: &Path,
     tier: &str,
     backend: &str,
     idle_secs: u64,
     force_respawn_of: Option<&Arc<RunningWorker>>,
-) -> MiaoResult<Arc<RunningWorker>> {
-    let old_to_kill = {
-        let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
-        let reuse = slot.as_ref().and_then(|w| {
-            let stale_ptr = force_respawn_of.is_some_and(|old| Arc::ptr_eq(w, old));
-            let same_cfg = w.alive.load(Ordering::Acquire)
-                && !stale_ptr
-                && w.tier == tier
-                && w.backend == backend
-                && w.idle_secs == idle_secs;
-            same_cfg.then(|| Arc::clone(w))
-        });
-        if let Some(w) = reuse {
-            return Ok(w);
-        }
-        slot.take()
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> MiaoResult<(Arc<RunningWorker>, Result<Value, RpcCallError>)> {
+    let matches_desired = |w: &Arc<RunningWorker>| -> bool {
+        let stale_ptr = force_respawn_of.is_some_and(|old| Arc::ptr_eq(w, old));
+        w.alive.load(Ordering::Acquire)
+            && !stale_ptr
+            && w.tier == tier
+            && w.backend == backend
+            && w.idle_secs == idle_secs
     };
 
-    if let Some(old) = old_to_kill {
-        if let Ok(mut io) = old.io_lock.try_lock() {
-            let _ = send_rpc_locked(&mut io, &old, "shutdown", json!({}), Duration::from_secs(2));
+    // 快路径：当前单例已匹配目标配置且存活，无需争抢生命周期切换锁
+    let fast_reuse = {
+        let slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+        slot.as_ref().filter(|w| matches_desired(w)).cloned()
+    };
+    if let Some(w) = fast_reuse {
+        let mut io = w.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if w.alive.load(Ordering::Acquire) {
+            let res = send_rpc_locked(&mut io, &w, method, params, timeout);
+            return Ok((Arc::clone(&w), res));
         }
-        old.terminate_now();
+    }
+
+    // 慢路径：需要新建或切换 backend/tier，先持生命周期锁串行化过渡
+    let lifecycle_guard = WORKER_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+
+    // 二次检查：可能前一线程已完成相同配置拉起
+    let existing = {
+        let slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+        slot.as_ref().cloned()
+    };
+
+    if let Some(cur) = existing {
+        if matches_desired(&cur) {
+            let mut io = cur.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if cur.alive.load(Ordering::Acquire) {
+                drop(lifecycle_guard);
+                let res = send_rpc_locked(&mut io, &cur, method, params, timeout);
+                drop(io);
+                return Ok((cur, res));
+            }
+        }
+
+        let is_stale_failed = force_respawn_of.is_some_and(|old| Arc::ptr_eq(&cur, old));
+        if cur.alive.load(Ordering::Acquire) && !is_stale_failed {
+            // 存活但配置不匹配（如 cpu <-> directml 切换）：等待其在途单次 RPC 正常走完再优雅停机
+            let mut old_io = cur.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+            {
+                let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &cur)) {
+                    *slot = None;
+                }
+            }
+            if cur.alive.load(Ordering::Acquire) {
+                let _ =
+                    send_rpc_locked(&mut old_io, &cur, "shutdown", json!({}), Duration::from_secs(2));
+            }
+            drop(old_io);
+            cur.terminate_now();
+        } else {
+            {
+                let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+                if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &cur)) {
+                    *slot = None;
+                }
+            }
+            if let Ok(mut old_io) = cur.io_lock.try_lock() {
+                let _ =
+                    send_rpc_locked(&mut old_io, &cur, "shutdown", json!({}), Duration::from_secs(1));
+            }
+            cur.terminate_now();
+        }
     }
 
     let fresh = Arc::new(spawn_worker(models_dir, tier, backend, idle_secs)?);
-    let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(existing) = slot.as_ref() {
-        if existing.alive.load(Ordering::Acquire)
-            && existing.tier == tier
-            && existing.backend == backend
-            && existing.idle_secs == idle_secs
-        {
-            let ret = Arc::clone(existing);
+    {
+        let mut slot = WORKER_SINGLETON.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = slot.replace(Arc::clone(&fresh)) {
             drop(slot);
-            fresh.terminate_now();
-            return Ok(ret);
+            prev.terminate_now();
         }
     }
-    if let Some(prev) = slot.replace(Arc::clone(&fresh)) {
-        drop(slot);
-        prev.terminate_now();
-    }
-    Ok(fresh)
+    // 先锁定新 Worker 的 io_lock 再释放生命周期锁，确保触发本次切换的请求必定先行完成
+    let mut fresh_io = fresh.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+    drop(lifecycle_guard);
+    let res = send_rpc_locked(&mut fresh_io, &fresh, method, params, timeout);
+    drop(fresh_io);
+    Ok((fresh, res))
 }
 
 fn call_worker_rpc(
@@ -474,25 +534,35 @@ fn call_worker_rpc(
     let idle_secs = u64::from(cfg.idle_unload_secs.clamp(5, 3600));
     let models_dir = resolve_models_dir(cfg);
 
-    let worker = ensure_or_replace_worker(&models_dir, &tier, &backend, idle_secs, None)?;
-    let first = {
-        let mut io = worker.io_lock.lock().unwrap_or_else(|p| p.into_inner());
-        send_rpc_locked(&mut io, &worker, method, params.clone(), RPC_INFER_TIMEOUT)
-    };
+    let (worker, first) = acquire_worker_and_send_rpc(
+        &models_dir,
+        &tier,
+        &backend,
+        idle_secs,
+        None,
+        method,
+        params.clone(),
+        RPC_INFER_TIMEOUT,
+    )?;
     match first {
         Ok(val) => Ok(val),
         Err(RpcCallError::Worker(err)) => Err(err),
         Err(RpcCallError::Transport(_)) => {
-            // 仅传输层 EOF / 超时 / 进程崩溃才清理并透明拉起重试一次
-            worker.terminate_now();
-            let fresh =
-                ensure_or_replace_worker(&models_dir, &tier, &backend, idle_secs, Some(&worker))?;
-            let mut io = fresh.io_lock.lock().unwrap_or_else(|p| p.into_inner());
-            match send_rpc_locked(&mut io, &fresh, method, params, RPC_INFER_TIMEOUT) {
+            // 仅当该 Worker 确实发生传输异常且并非已被其他线程优雅退场替换时，透明重建重试一次
+            let (fresh, second) = acquire_worker_and_send_rpc(
+                &models_dir,
+                &tier,
+                &backend,
+                idle_secs,
+                Some(&worker),
+                method,
+                params,
+                RPC_INFER_TIMEOUT,
+            )?;
+            match second {
                 Ok(v) => Ok(v),
                 Err(RpcCallError::Worker(e)) => Err(e),
                 Err(RpcCallError::Transport(e)) => {
-                    drop(io);
                     fresh.terminate_now();
                     Err(e)
                 }
@@ -743,8 +813,11 @@ mod tests {
         w.write_image_data(&rgba).unwrap();
     }
 
+    static TEST_WORKER_SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn worker_end_to_end_crop_search_and_shutdown() {
+        let _serial = TEST_WORKER_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         // 若尚未构建 worker 二进制则跳过（CI/全量测试会先编译 workspace）
         if locate_worker_binary().is_none() {
             return;
@@ -846,5 +919,43 @@ mod tests {
         assert!(worker_status(&cfg).running);
         assert!(stop_local_worker_now());
         assert!(!worker_status(&cfg).running);
+    }
+
+    #[test]
+    fn concurrent_cpu_and_directml_backend_switches_do_not_kill_inflight_rpcs() {
+        let _serial = TEST_WORKER_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        if locate_worker_binary().is_none() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let cfg = Arc::new(LocalAiConfig {
+            models_dir: tmp.path().join("models").to_string_lossy().into_owned(),
+            idle_unload_secs: 20,
+            ..LocalAiConfig::default()
+        });
+
+        let cfg_cpu = Arc::clone(&cfg);
+        let t_cpu = std::thread::spawn(move || {
+            for i in 0..4 {
+                let out =
+                    embed_text_local(&cfg_cpu, &format!("后台显存礼仪测试 {i}"), Some("cpu"))
+                        .expect("background cpu RPC must not be assassinated");
+                assert_eq!(out.vector.len(), 256);
+            }
+        });
+
+        let cfg_gpu = Arc::clone(&cfg);
+        let t_gpu = std::thread::spawn(move || {
+            for i in 0..4 {
+                let out =
+                    embed_text_local(&cfg_gpu, &format!("前台交互搜图测试 {i}"), Some("directml"))
+                        .expect("interactive directml RPC must not be assassinated");
+                assert_eq!(out.vector.len(), 256);
+            }
+        });
+
+        t_cpu.join().unwrap();
+        t_gpu.join().unwrap();
+        let _ = stop_local_worker_now();
     }
 }

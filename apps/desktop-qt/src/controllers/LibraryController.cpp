@@ -84,6 +84,7 @@ void LibraryController::shutdown(bool silent) {
     if (!m_libraryOpen && m_currentDbPath.isEmpty()) return;
 
     // 在关闭旧 DB 句柄之前通知下游控制器（如 BoardController 同步刷出脏节点至旧库、清空陈旧状态）
+    emit libraryFlushBeforeSwitchRequested();
     emit libraryAboutToSwitch();
     ++m_libraryEpoch;
 
@@ -144,6 +145,69 @@ void LibraryController::shutdown(bool silent) {
     emit layoutUpdated();
 }
 
+void LibraryController::closeLocalSessionAfterLostLock() {
+    if (!m_libraryOpen && m_currentDbPath.isEmpty()) return;
+
+    ++m_snapshotSeq;
+    ++m_locateSeq;
+    m_pendingLocateAssetId.clear();
+    m_idleCheckpointTimer.stop();
+    m_watchRefreshDebounce.stop();
+    m_watchEventHandle.invalidate();
+    m_watchBoundEpoch = 0;
+    ++m_libraryEpoch;
+    if (m_watchEpoch) m_watchEpoch->store(0, std::memory_order_release);
+
+    emit libraryAboutToSwitch();
+
+    if (m_mediaRegistry != nullptr) {
+        m_mediaRegistry->removeSourcesWithPrefix(QStringLiteral("asset/"));
+        m_mediaRegistry->removeSourcesWithPrefix(QStringLiteral("folder-preview/"));
+    }
+    m_assets.clear();
+    m_assetIndexById.clear();
+    ++m_dataEpoch;
+    m_snapshotTruncated = false;
+    m_snapshotMatchedTotal = 0;
+    const bool wasLoadingMore = m_loadingMoreAssets;
+    m_loadingMoreAssets = false;
+    m_metaPending = false;
+    const bool hadTags = !m_tags.isEmpty();
+    m_tags.clear();
+    m_smartFolders.clear();
+    m_boards.clear();
+    const bool hadSubfolders = !m_currentSubfolders.isEmpty();
+    m_currentSubfolders.clear();
+    m_metaLoaded = false;
+    m_layoutUpToDate = false;
+    m_didStartupPrewarm = false;
+    m_scopePrewarmHints.clear();
+    m_scopePrewarmOrder.clear();
+    resetFilterState();
+    m_buffer.reset();
+    m_index.reset();
+    m_folderModel.clear();
+    m_folderNameById.clear();
+    m_offlineRoots.clear();
+    m_lastOnlineRootCount = -1;
+    m_lastOfflineRootCount = -1;
+    m_watcherCount = 0;
+    m_watcherSummary = QStringLiteral("未监听");
+    m_libraryOpen = false;
+    m_readOnly = false;
+    m_currentDbPath.clear();
+
+    emit libraryStateChanged();
+    emit offlineStateChanged();
+    emit watcherStateChanged();
+    if (hadSubfolders) emit subfoldersChanged();
+    emit recentFoldersChanged();
+    if (hadTags) emit tagsChanged();
+    emit snapshotChanged();
+    if (wasLoadingMore) emit loadingMoreChanged();
+    emit layoutUpdated();
+}
+
 void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool forceTakeover) {
     if (m_engineCtrl == nullptr || !m_engineCtrl->engineHandle().isValid()) {
         m_lastError = QStringLiteral("引擎尚未就绪");
@@ -154,15 +218,42 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
     const QString normalized = AppPaths::toNativeLocalPath(dbPath);
     if (normalized.isEmpty()) return;
 
-    // 在 Rust 切库释放旧库 .miaopic-lock 之前先停旧库监听与定时，并广播 libraryAboutToSwitch
-    // 让 BoardController 等下游在旧库仍持锁时完成同步落盘
-    if (m_libraryOpen || !m_currentDbPath.isEmpty()) {
+    const bool prevOpen = m_libraryOpen;
+    const bool prevReadOnly = m_readOnly;
+    const QString prevDbPath = m_currentDbPath;
+
+    // 异步开库前仅先停监听/定时器并执行非破坏性同步落盘（刷入在途备注与白板脏补丁），
+    // 不提前关闭白板、独立白板窗口或销毁撤销栈，确保目标库占锁或打开失败时原库工作现场完整保留
+    if (prevOpen || !prevDbPath.isEmpty()) {
         stopAllWatchers();
         m_idleCheckpointTimer.stop();
-        m_pendingLocateAssetId.clear();
-        ++m_locateSeq;
-        emit libraryAboutToSwitch();
+        emit libraryFlushBeforeSwitchRequested();
     }
+
+    auto isSameParentDir = [](const QString& a, const QString& b) {
+        if (a.isEmpty() || b.isEmpty()) return false;
+        const QString dirA = QDir::cleanPath(QFileInfo(a).absolutePath());
+        const QString dirB = QDir::cleanPath(QFileInfo(b).absolutePath());
+#ifdef Q_OS_WIN
+        return dirA.compare(dirB, Qt::CaseInsensitive) == 0;
+#else
+        return dirA == dirB;
+#endif
+    };
+    auto isSameDbFile = [](const QString& a, const QString& b) {
+        if (a.isEmpty() || b.isEmpty()) return false;
+        const QString cleanA = QDir::cleanPath(QFileInfo(a).absoluteFilePath());
+        const QString cleanB = QDir::cleanPath(QFileInfo(b).absoluteFilePath());
+#ifdef Q_OS_WIN
+        return cleanA.compare(cleanB, Qt::CaseInsensitive) == 0;
+#else
+        return cleanA == cleanB;
+#endif
+    };
+    // Rust open_library_with_gen 在同目录切读写库（且非同文件同只读态命中早退）前会先释放旧 .miaopic-lock
+    const bool sameDirLockMayRelease =
+        !readOnly && prevOpen && !(isSameDbFile(prevDbPath, normalized) && !prevReadOnly) &&
+        isSameParentDir(prevDbPath, normalized);
 
     const uint64_t seq = ++m_openSeq;
     m_busy = true;
@@ -170,12 +261,16 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
 
     FfiAsync::dispatchOrFail(
         m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this, miaopic_library_open_async,
-        [this, normalized, seq](const FfiCallResult& res) {
+        [this, normalized, seq, prevOpen, prevDbPath, sameDirLockMayRelease](
+            const FfiCallResult& res) {
             if (seq != m_openSeq) return;
             m_busy = false;
             emit busyChanged();
 
             if (res.code == MiaoFfiErrorCode_DbLocked) {
+                if (sameDirLockMayRelease) {
+                    closeLocalSessionAfterLostLock();
+                }
                 m_lockConflictOpen = true;
                 m_lockConflictPath = normalized;
                 m_lockConflictMessage = res.message;
@@ -195,11 +290,13 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
                 return;
             }
             if (!res.isOk()) {
-                m_lastError = res.message;
-                if (m_libraryOpen && !m_readOnly) {
+                if (sameDirLockMayRelease) {
+                    closeLocalSessionAfterLostLock();
+                } else if (m_libraryOpen && !m_readOnly) {
                     resetIdleCheckpointTimer();
                     startIndexedWatchers();
                 }
+                m_lastError = res.message;
                 emit libraryStateChanged();
                 emit libraryOpenFailed(normalized, false, res.message);
                 if (m_shellCtrl != nullptr) {
@@ -216,13 +313,16 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
             m_lockConflictOwner.clear();
             emit lockConflictChanged();
 
-            // 切库成功：清理残余监听/定位状态、按库域清空旧库媒体源映射并推进 libraryEpoch
+            // 切库获锁成功：先推进 libraryEpoch 防止下游清理时误向已释放锁的旧库写盘，再广播 libraryAboutToSwitch 清理旧会话
             stopAllWatchers();
             m_idleCheckpointTimer.stop();
             m_pendingLocateAssetId.clear();
             ++m_locateSeq;
             ++m_libraryEpoch;
             if (m_watchEpoch) m_watchEpoch->store(m_libraryEpoch, std::memory_order_release);
+            if (prevOpen || !prevDbPath.isEmpty()) {
+                emit libraryAboutToSwitch();
+            }
             if (m_mediaRegistry != nullptr) {
                 m_mediaRegistry->removeSourcesWithPrefix(QStringLiteral("asset/"));
                 m_mediaRegistry->removeSourcesWithPrefix(QStringLiteral("folder-preview/"));
@@ -288,6 +388,30 @@ void LibraryController::openLibraryDir(const QString& dirOrUrl) {
                     ? local
                     : QDir(local).filePath(QStringLiteral("library.db")),
                 false, false);
+}
+
+void LibraryController::syncKnownLibraryKind(const QString& kind, const QString& libraryNameHint) {
+    const QString trimmedKind = kind.trimmed();
+    if (trimmedKind.isEmpty()) return;
+    const QString nextMode =
+        (trimmedKind == QStringLiteral("indexed") || trimmedKind == QStringLiteral("nas_shared"))
+            ? QStringLiteral("indexed")
+            : QStringLiteral("managed");
+    const QString trimmedName = libraryNameHint.trimmed();
+    bool changed = false;
+    if (m_libraryKind != trimmedKind) {
+        m_libraryKind = trimmedKind;
+        changed = true;
+    }
+    if (m_libraryMode != nextMode) {
+        m_libraryMode = nextMode;
+        changed = true;
+    }
+    if (!trimmedName.isEmpty() && m_libraryName != trimmedName) {
+        m_libraryName = trimmedName;
+        changed = true;
+    }
+    if (changed) emit libraryStateChanged();
 }
 
 void LibraryController::resolveLockConflict(bool readOnly, bool forceTakeover) {

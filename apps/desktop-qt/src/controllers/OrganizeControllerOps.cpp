@@ -638,11 +638,30 @@ void OrganizeController::assignFolders(const QStringList& assetIds, const QStrin
             {QStringLiteral("assetIds"), QJsonArray::fromStringList(assetIds)},
             {QStringLiteral("targetFolderId"), folderIds.first()},
         };
+        const int totalRequested = static_cast<int>(assetIds.size());
         dispatchOrg(
             miaopic_indexed_relocate_and_detach_async, QStringLiteral("assignFolders"),
             QStringLiteral("移动素材到目标文件夹失败："), false,
-            [this, assetIds, folderIds](const QJsonObject&) {
-                executeAssignFoldersDirect(assetIds, folderIds, QStringLiteral("replace"));
+            [this, totalRequested](const QJsonObject& obj) {
+                const int moved = obj.value(QStringLiteral("moved")).toInt();
+                const int skipped = std::max(0, totalRequested - moved);
+                if (moved == 0 && skipped > 0) {
+                    completeMutation(
+                        QStringLiteral("assignFolders"),
+                        QStringLiteral("所选 %1 项素材离线或原文件不可访问，未移动目录")
+                            .arg(skipped),
+                        true, 0, QStringLiteral("warn"));
+                } else if (skipped > 0) {
+                    completeMutation(
+                        QStringLiteral("assignFolders"),
+                        QStringLiteral("已移动 %1 项素材至目标文件夹（%2 项离线或缺失未移动）")
+                            .arg(moved)
+                            .arg(skipped),
+                        true, moved, QStringLiteral("info"));
+                } else {
+                    completeMutation(QStringLiteral("assignFolders"),
+                                     QStringLiteral("已更新文件夹归属"), true, moved);
+                }
             },
             JsonUtil::toCompact(req).constData());
         return;
@@ -789,7 +808,12 @@ void OrganizeController::removeAssets(const QStringList& assetIds, const QString
             if (fileErrs > 0) {
                 msg += QStringLiteral("（%1 个文件删除失败，已保留原记录）").arg(fileErrs);
             }
-            if (affected > 0) emit assetsRemoved(assetIds, normMode);
+            if (affected > 0) {
+                emit assetsRemoved(assetIds, normMode);
+                if (!isTrash && normMode != QStringLiteral("restore")) {
+                    emit assetsPermanentlyRemoved(assetIds);
+                }
+            }
             completeMutation(QStringLiteral("removeAssets:") + normMode, msg, false, affected,
                              fileErrs > 0 ? QStringLiteral("error")
                                           : (isTrash ? QStringLiteral("info") : QStringLiteral("ok")));

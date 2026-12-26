@@ -16,12 +16,19 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 SDK_ROOT = Path(__file__).resolve().parent.parent
 
+SUPPORTED_API_VERSIONS = {"1.0", "1.1"}
 KNOWN_PERMISSIONS = {
-    "library:read", "library:write", "meta:write", "metadata:write", "kv:write",
-    "media:process", "search:extend", "ui:panel", "ui:previewer", "fs:read", "fs:write", "network", "clipboard",
+    "library:read", "library:write", "metadata:write", "meta:write", "kv:write",
+    "media:process", "search:extend", "ui:panel", "ui:previewer", "fs:read", "fs:write",
+    "network", "clipboard", "ai:invoke", "ai:generate", "board:read", "board:write",
+    "annotation:write",
 }
 KNOWN_PLACEMENTS = {"inspector", "contextMenu", "multiSelectBar", "commandPalette", "previewBar"}
-RESERVED_SEARCH_FIELDS = {"W", "H", "R", "S", "F", "T", "C", "D", "HDR", "META"}
+RESERVED_SEARCH_FIELDS = {
+    "W", "H", "R", "S", "F", "T", "C", "D", "HDR", "META",
+    "MODEL", "LORA", "SRC", "OCR", "GEN", "STEPS", "CFG", "SAMPLER", "SEED",
+    "ISO", "CAMERA", "LENS", "FOCAL", "APERTURE", "SHUTTER",
+}
 SKIP_DIRS = {".git", "__pycache__", "target", ".venv", "venv", ".idea", ".vscode"}
 SKIP_FILES = {".DS_Store", "Thumbs.db"}
 
@@ -121,7 +128,7 @@ def validate_manifest_dir(plugin_dir: Path) -> Tuple[Optional[Dict[str, Any]], L
         (bool(ID_RE.match(pid)), f"非法 id={pid!r}（需 3~64 位小写字母/数字/._- 且以字母或数字开头）"),
         (1 <= len(name) <= 64, "name 需为 1~64 个字符"),
         (bool(SEMVER_RE.match(ver)), f"version={ver!r} 不符合 SemVer（如 1.0.0）"),
-        (manifest.get("apiVersion") == "1.0", f"apiVersion 必须为 '1.0'（实际: {manifest.get('apiVersion')!r}）"),
+        (manifest.get("apiVersion") in SUPPORTED_API_VERSIONS, f"apiVersion 必须为 '1.0' 或 '1.1'（实际: {manifest.get('apiVersion')!r}）"),
         (bool(str(manifest.get("minAppVersion", "")).strip()), "minAppVersion 不能为空（建议 '>=1.0.0'）"),
         (manifest.get("runtime") in (None, "native", "python", "node"), f"无效 runtime={manifest.get('runtime')!r}（可选: native / python / node）"),
         (isinstance(manifest.get("activationEvents"), list) and bool(manifest.get("activationEvents")), "activationEvents 至少包含一项"),
@@ -169,7 +176,10 @@ def validate_manifest_dir(plugin_dir: Path) -> Tuple[Optional[Dict[str, Any]], L
                 errors.append(f"动作 {aid!r} 的 confirmWhen 缺少 field/equals/title")
 
         seen_sf: Set[str] = set()
-        for sf in contributes.get("searchFields") or []:
+        search_fields = contributes.get("searchFields") or []
+        if search_fields and isinstance(perms, list) and "search:extend" not in perms:
+            errors.append("声明了 contributes.searchFields，但缺少必需权限 'search:extend'")
+        for sf in search_fields:
             fk = str(sf.get("fieldKey", "")).strip()
             if not SEARCH_KEY_RE.match(fk):
                 errors.append(f"searchField {fk!r} 格式非法")

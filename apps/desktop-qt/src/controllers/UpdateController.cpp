@@ -1,27 +1,158 @@
 #include "controllers/UpdateController.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QUrl>
 
+#include <algorithm>
 #include <cmath>
+#include <string>
+
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <softpub.h>
+#include <wintrust.h>
+#endif
 
 #include "bridge/EngineHandle.h"
 #include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
 #include "miaopic_ffi.h"
 
+extern "C" MiaoFfiResult miaopic_update_download_verified_async(
+    const MiaoEngineHandle* handle, uint64_t request_id, const char* download_url,
+    const char* source_mode, const char* dest_path, uint64_t expected_size,
+    const char* expected_sha256, MiaoFfiAsyncCallback callback, void* user_data);
+
 namespace miaopic {
 
 namespace {
 constexpr const char* kGithubRepoSlug = "LLLEIHH/MiaoPic";
+
+enum class AuthenticodeStatus {
+    ValidSigned,
+    Unsigned,
+    InvalidOrTampered,
+};
+
+AuthenticodeStatus verifyFileAuthenticode(const QString& filePath) {
+#ifdef Q_OS_WIN
+    using WinVerifyTrustFn = LONG(WINAPI*)(HWND, GUID*, LPVOID);
+    static WinVerifyTrustFn fnWinVerifyTrust = []() -> WinVerifyTrustFn {
+        HMODULE mod = LoadLibraryExW(L"wintrust.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return mod ? reinterpret_cast<WinVerifyTrustFn>(GetProcAddress(mod, "WinVerifyTrust"))
+                   : nullptr;
+    }();
+    if (fnWinVerifyTrust == nullptr) {
+        return AuthenticodeStatus::Unsigned;
+    }
+
+    const std::wstring widePath = QDir::toNativeSeparators(filePath).toStdWString();
+    WINTRUST_FILE_INFO fileInfo{};
+    fileInfo.cbStruct = sizeof(WINTRUST_FILE_INFO);
+    fileInfo.pcwszFilePath = widePath.c_str();
+
+    GUID actionGuid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA trustData{};
+    trustData.cbStruct = sizeof(WINTRUST_DATA);
+    trustData.dwUIChoice = WTD_UI_NONE;
+    trustData.fdwRevocationChecks = WTD_REVOKE_NONE;
+    trustData.dwUnionChoice = WTD_CHOICE_FILE;
+    trustData.pFile = &fileInfo;
+    trustData.dwStateAction = WTD_STATEACTION_VERIFY;
+    trustData.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+    const LONG status =
+        fnWinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &actionGuid, &trustData);
+    trustData.dwStateAction = WTD_STATEACTION_CLOSE;
+    fnWinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &actionGuid, &trustData);
+
+    if (status == ERROR_SUCCESS) {
+        return AuthenticodeStatus::ValidSigned;
+    }
+    const auto hr = static_cast<HRESULT>(status);
+    if (hr == TRUST_E_NOSIGNATURE || hr == TRUST_E_SUBJECT_FORM_UNKNOWN ||
+        hr == TRUST_E_PROVIDER_UNKNOWN) {
+        return AuthenticodeStatus::Unsigned;
+    }
+    return AuthenticodeStatus::InvalidOrTampered;
+#else
+    Q_UNUSED(filePath);
+    return AuthenticodeStatus::Unsigned;
+#endif
 }
+
+struct PackageVerifyResult {
+    bool ok = false;
+    bool redirectToReleasePage = false;
+    bool tampered = false;
+    QString errorMessage;
+};
+
+PackageVerifyResult verifyLocalPackageIntegrity(const QString& filePath, qint64 expectedSize,
+                                                const QString& expectedSha256,
+                                                const QString& usedSource,
+                                                bool isExecutableInstaller) {
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {false, false, false, QStringLiteral("无法读取已下载的更新文件，请重新下载")};
+    }
+
+    const qint64 actualSize = file.size();
+    if (actualSize <= 0 || (expectedSize > 0 && actualSize != expectedSize)) {
+        return {false, false, true, QStringLiteral("更新包文件大小与发布元数据不一致，已拒绝安装")};
+    }
+
+    const QString normExpectedSha = expectedSha256.trimmed().toLower();
+    if (!normExpectedSha.isEmpty()) {
+        QCryptographicHash hasher(QCryptographicHash::Sha256);
+        if (!hasher.addData(&file)) {
+            return {false, false, false, QStringLiteral("计算更新包 SHA-256 校验和失败")};
+        }
+        const QString actualSha = QString::fromLatin1(hasher.result().toHex()).toLower();
+        if (actualSha != normExpectedSha) {
+            return {false, false, true, QStringLiteral("更新包 SHA-256 校验失败，文件可能已损坏或被篡改")};
+        }
+    }
+    file.close();
+
+    if (isExecutableInstaller) {
+        const AuthenticodeStatus auth = verifyFileAuthenticode(filePath);
+        if (auth == AuthenticodeStatus::InvalidOrTampered) {
+            return {false, false, true, QStringLiteral("更新包数字签名无效或已被篡改，已阻止安装")};
+        }
+        if (auth == AuthenticodeStatus::Unsigned && normExpectedSha.isEmpty() &&
+            usedSource != QStringLiteral("official")) {
+            return {false, true, false,
+                    QStringLiteral("非官方镜像源未提供 SHA-256 校验摘要，已打开官方发布页下载")};
+        }
+    }
+    return {true, false, false, {}};
+}
+
+QString resolvePrivateUpdateDir() {
+    QString baseDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    if (baseDir.isEmpty()) {
+        baseDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+    }
+    return QDir(baseDir).filePath(QStringLiteral("updates"));
+}
+
+}  // namespace
 
 UpdateController::UpdateController(QObject* parent) : QObject(parent), m_startupTimer(this) {
     m_startupTimer.setSingleShot(true);
@@ -36,6 +167,7 @@ UpdateController::UpdateController(QObject* parent) : QObject(parent), m_startup
 }
 
 UpdateController::~UpdateController() {
+    m_progressEventHandle.invalidate();
     shutdown();
 }
 
@@ -47,7 +179,9 @@ void UpdateController::initialize(EngineController* engineCtrl, AppShellControll
     m_configFilePath = AppPaths::resolveConfigFile(
         customConfigDir, QStringLiteral("update-state.json"), QStringLiteral("update-state.json"));
     loadState();
-    miaopic_update_register_progress_listener(&UpdateController::onFfiEvent, this);
+    m_progressEventHandle.bind(this);
+    miaopic_update_register_progress_listener(&UpdateController::onFfiEvent,
+                                              m_progressEventHandle.asUserData());
 }
 
 void UpdateController::scheduleStartupCheck() {
@@ -61,6 +195,7 @@ void UpdateController::shutdown() {
     if (m_shuttingDown) return;
     m_shuttingDown = true;
     m_startupTimer.stop();
+    m_progressEventHandle.invalidate();
     miaopic_update_cancel_download();
     miaopic_update_register_progress_listener(nullptr, nullptr);
 }
@@ -217,18 +352,27 @@ void UpdateController::checkForUpdates(bool manual) {
 
             const QString nextAssetName = obj.value(QStringLiteral("assetName")).toString();
             const qint64 nextAssetSize = obj.value(QStringLiteral("assetSize")).toInteger(0);
-            if (nextAssetName != m_assetName || nextAssetSize != m_assetSize) {
+            const QString nextAssetSha256 =
+                obj.value(QStringLiteral("assetSha256")).toString().trimmed().toLower();
+            if (nextAssetName != m_assetName || nextAssetSize != m_assetSize ||
+                nextAssetSha256 != m_assetSha256) {
                 m_downloadedFilePath.clear();
             }
             m_assetName = nextAssetName;
             m_assetDownloadUrl = obj.value(QStringLiteral("assetDownloadUrl")).toString();
             m_assetSize = nextAssetSize;
+            m_assetSha256 = nextAssetSha256;
             m_assetIsInstaller = obj.value(QStringLiteral("assetIsInstaller")).toBool(false);
             m_errorMessage.clear();
 
             if (!m_downloadedFilePath.isEmpty()) {
-                const QFileInfo fi(m_downloadedFilePath);
-                if (!fi.exists() || (m_assetSize > 0 && fi.size() != m_assetSize)) {
+                const QString lowPath = m_downloadedFilePath.toLower();
+                const bool isExec = m_assetIsInstaller &&
+                                    (lowPath.endsWith(QStringLiteral(".exe")) ||
+                                     lowPath.endsWith(QStringLiteral(".msi")));
+                if (!verifyLocalPackageIntegrity(m_downloadedFilePath, m_assetSize, m_assetSha256,
+                                                 m_lastUsedSource, isExec)
+                         .ok) {
                     m_downloadedFilePath.clear();
                 }
             }
@@ -279,18 +423,25 @@ void UpdateController::downloadUpdate() {
         return;
     }
     if (!m_downloadedFilePath.isEmpty() && QFileInfo::exists(m_downloadedFilePath)) {
-        m_status = QStringLiteral("downloaded");
-        emit stateChanged();
-        return;
+        const QString lowExisting = m_downloadedFilePath.toLower();
+        const bool isExec = m_assetIsInstaller &&
+                            (lowExisting.endsWith(QStringLiteral(".exe")) ||
+                             lowExisting.endsWith(QStringLiteral(".msi")));
+        if (verifyLocalPackageIntegrity(m_downloadedFilePath, m_assetSize, m_assetSha256,
+                                        m_lastUsedSource, isExec)
+                .ok) {
+            m_status = QStringLiteral("downloaded");
+            emit stateChanged();
+            return;
+        }
+        m_downloadedFilePath.clear();
     }
     if (m_engine == nullptr || !m_engine->engineHandle().isValid()) {
         showToast(QStringLiteral("引擎尚未就绪，请稍后重试"), QStringLiteral("warn"));
         return;
     }
 
-    const QString updateDir =
-        QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
-            .filePath(QStringLiteral("MiaoPic-Update"));
+    const QString updateDir = resolvePrivateUpdateDir();
     QDir().mkpath(updateDir);
     const QString safeName =
         AppPaths::sanitizeFileName(m_assetName, QString(), QStringLiteral("MiaoPic-Setup-win-x64.exe"));
@@ -308,25 +459,42 @@ void UpdateController::downloadUpdate() {
     const QByteArray urlUtf8 = m_assetDownloadUrl.toUtf8();
     const QByteArray sourceUtf8 = m_updateSource.toUtf8();
     const QByteArray destUtf8 = destPath.toUtf8();
+    const uint64_t expectedSize = static_cast<uint64_t>(std::max<qint64>(0, m_assetSize));
+    const QByteArray expectedShaUtf8 = m_assetSha256.toUtf8();
 
     FfiAsync::dispatchJson(
-        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_update_download_async,
+        m_engine->engineHandle(), m_engine->dispatcher(), this,
+        miaopic_update_download_verified_async,
         [this]() { return !m_shuttingDown; },
         [this](const QJsonObject& obj) {
             m_downloading = false;
             m_cancelRequested = false;
-            m_downloadedFilePath = obj.value(QStringLiteral("savedPath")).toString();
+            const QString savedPath = obj.value(QStringLiteral("savedPath")).toString();
             const QString used = obj.value(QStringLiteral("usedSource")).toString();
             if (!used.isEmpty()) m_lastUsedSource = used;
             const qint64 bytes = obj.value(QStringLiteral("bytes")).toInteger(0);
-            if (bytes > 0) {
-                m_downloadedBytes = bytes;
-                if (m_downloadTotalBytes <= 0) m_downloadTotalBytes = bytes;
+            const QString gotSha =
+                obj.value(QStringLiteral("sha256")).toString().trimmed().toLower();
+
+            if (bytes <= 0 || (m_assetSize > 0 && bytes != m_assetSize) ||
+                (!m_assetSha256.isEmpty() && !gotSha.isEmpty() && gotSha != m_assetSha256)) {
+                if (!savedPath.isEmpty()) QFile::remove(savedPath);
+                m_downloadedFilePath.clear();
+                m_status = QStringLiteral("error");
+                m_errorMessage = QStringLiteral("下载的更新包大小或 SHA-256 校验和不匹配，已中止更新");
+                emit stateChanged();
+                emit progressChanged();
+                showToast(m_errorMessage, QStringLiteral("error"));
+                return;
             }
+
+            m_downloadedFilePath = savedPath;
+            m_downloadedBytes = bytes;
+            if (m_downloadTotalBytes <= 0) m_downloadTotalBytes = bytes;
             m_status = QStringLiteral("downloaded");
             emit stateChanged();
             emit progressChanged();
-            showToast(QStringLiteral("更新包下载完成，点击「立即安装」开始更新"),
+            showToast(QStringLiteral("更新包下载并校验完成，点击「立即安装」开始更新"),
                       QStringLiteral("ok"));
         },
         [this](const FfiCallResult& res) {
@@ -348,7 +516,8 @@ void UpdateController::downloadUpdate() {
                 showToast(QStringLiteral("下载失败：") + m_errorMessage, QStringLiteral("error"));
             }
         },
-        urlUtf8.constData(), sourceUtf8.constData(), destUtf8.constData());
+        urlUtf8.constData(), sourceUtf8.constData(), destUtf8.constData(), expectedSize,
+        expectedShaUtf8.constData());
 }
 
 void UpdateController::cancelDownload() {
@@ -366,27 +535,92 @@ void UpdateController::installDownloadedUpdate() {
         return;
     }
 
-    const QString lower = m_downloadedFilePath.toLower();
-    if (m_assetIsInstaller && (lower.endsWith(QStringLiteral(".exe")) || lower.endsWith(QStringLiteral(".msi")))) {
-        bool started = false;
-        if (lower.endsWith(QStringLiteral(".exe"))) {
-            started = QProcess::startDetached(m_downloadedFilePath, QStringList{});
-        } else {
-            started = QDesktopServices::openUrl(QUrl::fromLocalFile(m_downloadedFilePath));
+    const QString targetPath = m_downloadedFilePath;
+    const QString lower = targetPath.toLower();
+    const bool isExe = lower.endsWith(QStringLiteral(".exe"));
+    const bool isMsi = lower.endsWith(QStringLiteral(".msi"));
+    const bool isExecInstaller = m_assetIsInstaller && (isExe || isMsi);
+
+#ifdef Q_OS_WIN
+    struct WinReadShareLock {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        explicit WinReadShareLock(const QString& path) {
+            const std::wstring wpath = QDir::toNativeSeparators(path).toStdWString();
+            handle = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         }
+        void closeNow() noexcept {
+            if (handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(handle);
+                handle = INVALID_HANDLE_VALUE;
+            }
+        }
+        ~WinReadShareLock() { closeNow(); }
+    } readLock(targetPath);
+    if (readLock.handle == INVALID_HANDLE_VALUE) {
+        m_downloadedFilePath.clear();
+        m_status = QStringLiteral("error");
+        m_errorMessage = QStringLiteral("无法锁定更新包进行安全校验，请关闭占用程序后重新下载");
+        emit stateChanged();
+        showToast(m_errorMessage, QStringLiteral("error"));
+        return;
+    }
+#endif
+
+    const PackageVerifyResult verifyRes = verifyLocalPackageIntegrity(
+        targetPath, m_assetSize, m_assetSha256, m_lastUsedSource, isExecInstaller);
+    if (!verifyRes.ok) {
+#ifdef Q_OS_WIN
+        readLock.closeNow();
+#endif
+        if (verifyRes.tampered) {
+            QFile::remove(targetPath);
+        }
+        m_downloadedFilePath.clear();
+        if (verifyRes.redirectToReleasePage) {
+            m_status = m_updateAvailable ? QStringLiteral("available") : QStringLiteral("idle");
+            m_errorMessage = verifyRes.errorMessage;
+            emit stateChanged();
+            openReleasePage();
+            showToast(verifyRes.errorMessage, QStringLiteral("warn"));
+            return;
+        }
+        m_status = QStringLiteral("error");
+        m_errorMessage = verifyRes.errorMessage;
+        emit stateChanged();
+        showToast(verifyRes.errorMessage, QStringLiteral("error"));
+        return;
+    }
+
+    if (isExecInstaller) {
+        bool started = false;
+        if (isExe) {
+            started = QProcess::startDetached(targetPath, QStringList{});
+        } else {
+#ifdef Q_OS_WIN
+            readLock.closeNow();
+#endif
+            started = QDesktopServices::openUrl(QUrl::fromLocalFile(targetPath));
+        }
+#ifdef Q_OS_WIN
+        readLock.closeNow();
+#endif
         if (started) {
             showToast(QStringLiteral("正在启动安装程序并退出 MiaoPic…"), QStringLiteral("info"));
             if (m_shell != nullptr) {
                 QTimer::singleShot(180, m_shell, &AppShellController::quitApplication);
             }
         } else {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(m_downloadedFilePath).absolutePath()));
+            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(targetPath).absolutePath()));
             showToast(QStringLiteral("无法直接启动安装程序，已打开所在目录"), QStringLiteral("warn"));
         }
         return;
     }
 
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(m_downloadedFilePath).absolutePath()));
+#ifdef Q_OS_WIN
+    readLock.closeNow();
+#endif
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(targetPath).absolutePath()));
     showToast(QStringLiteral("已打开更新包所在目录，请解压替换"), QStringLiteral("info"));
 }
 
@@ -435,20 +669,21 @@ void UpdateController::copyDiagnostics() const {
     m_shell->copyText(summary, QStringLiteral("已复制软件版本与环境信息"));
 }
 
-void UpdateController::onFfiEvent(const char* eventType, const char* payloadJson, void* userData) {
-    if (eventType == nullptr || payloadJson == nullptr || userData == nullptr) return;
-    auto* self = static_cast<UpdateController*>(userData);
-    QString ev = QString::fromUtf8(eventType);
-    QByteArray payload(payloadJson);
-    QPointer<UpdateController> guard(self);
-    QMetaObject::invokeMethod(
-        self,
-        [guard, ev = std::move(ev), payload = std::move(payload)]() {
-            if (guard && !guard->m_shuttingDown) {
-                guard->handleProgressEvent(ev, payload);
-            }
-        },
-        Qt::QueuedConnection);
+void UpdateController::onFfiEvent(const char* eventType, const char* payloadJson,
+                                  void* userData) noexcept {
+    try {
+        if (eventType == nullptr || payloadJson == nullptr || userData == nullptr) return;
+        const QString ev = QString::fromUtf8(eventType);
+        const QByteArray payload(payloadJson);
+        SafeEventHandle::postToGui<UpdateController>(
+            userData, [ev, payload](UpdateController* self) {
+                if (!self->m_shuttingDown) {
+                    self->handleProgressEvent(ev, payload);
+                }
+            });
+    } catch (...) {
+        // 严禁 C++ 异常跨越 extern "C" 回调边界传播至 Rust 工作线程
+    }
 }
 
 void UpdateController::handleProgressEvent(const QString& eventType, const QByteArray& payloadUtf8) {

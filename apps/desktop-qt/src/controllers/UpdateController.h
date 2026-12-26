@@ -6,6 +6,7 @@
 #include <QString>
 #include <QTimer>
 
+#include "bridge/SafeCallbackRegistry.h"
 #include "controllers/ControllerCommon.h"
 
 namespace miaopic {
@@ -53,6 +54,7 @@ class UpdateController : public QObject {
     Q_PROPERTY(QString assetName READ assetName NOTIFY stateChanged)
     Q_PROPERTY(QString assetDownloadUrl READ assetDownloadUrl NOTIFY stateChanged)
     Q_PROPERTY(qint64 assetSize READ assetSize NOTIFY stateChanged)
+    Q_PROPERTY(QString assetSha256 READ assetSha256 NOTIFY stateChanged)
     Q_PROPERTY(QString assetSizeText READ assetSizeText NOTIFY stateChanged)
     Q_PROPERTY(bool assetIsInstaller READ assetIsInstaller NOTIFY stateChanged)
     Q_PROPERTY(bool downloading READ downloading NOTIFY stateChanged)
@@ -121,6 +123,7 @@ public:
     [[nodiscard]] QString assetName() const { return m_assetName; }
     [[nodiscard]] QString assetDownloadUrl() const { return m_assetDownloadUrl; }
     [[nodiscard]] qint64 assetSize() const noexcept { return m_assetSize; }
+    [[nodiscard]] QString assetSha256() const { return m_assetSha256; }
     [[nodiscard]] QString assetSizeText() const;
     [[nodiscard]] bool assetIsInstaller() const noexcept { return m_assetIsInstaller; }
     [[nodiscard]] bool downloading() const noexcept { return m_downloading; }
@@ -137,7 +140,7 @@ signals:
     void progressChanged();
 
 private:
-    static void onFfiEvent(const char* eventType, const char* payloadJson, void* userData);
+    static void onFfiEvent(const char* eventType, const char* payloadJson, void* userData) noexcept;
     void handleProgressEvent(const QString& eventType, const QByteArray& payloadUtf8);
     void loadState();
     void saveState() const;
@@ -147,6 +150,7 @@ private:
 
     EngineController* m_engine = nullptr;
     AppShellController* m_shell = nullptr;
+    SafeEventHandle m_progressEventHandle;
     QString m_configFilePath;
     QTimer m_startupTimer;
     bool m_shuttingDown = false;
@@ -172,6 +176,7 @@ private:
     QString m_assetName;
     QString m_assetDownloadUrl;
     qint64 m_assetSize = 0;
+    QString m_assetSha256;
     bool m_assetIsInstaller = false;
 
     bool m_downloading = false;

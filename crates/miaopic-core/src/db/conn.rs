@@ -63,6 +63,7 @@ impl Db {
         let conn = Connection::open_with_flags(&path, flags).map_err(map_sqlite_err)?;
         conn.busy_timeout(std::time::Duration::from_millis(u64::from(DEFAULT_BUSY_TIMEOUT_MS)))
             .map_err(map_sqlite_err)?;
+        register_builtin_functions(&conn)?;
         apply_pragmas(&conn, &path, mode, cache_kb)?;
 
         Ok(Self { conn: Some(conn), path, mode })
@@ -71,6 +72,7 @@ impl Db {
     /// 打开纯内存数据库（单测用；内存库不支持 WAL，其余 PRAGMA 照常应用）。
     pub fn open_in_memory() -> MiaoResult<Self> {
         let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
+        register_builtin_functions(&conn)?;
         conn.pragma_update(None, "foreign_keys", "ON").map_err(map_sqlite_err)?;
         conn.pragma_update(None, "temp_store", "MEMORY").map_err(map_sqlite_err)?;
         conn.pragma_update(None, "cache_size", -64_000i64).map_err(map_sqlite_err)?;
@@ -217,6 +219,25 @@ fn is_current_dir_remote_drive() -> bool {
     unsafe { GetDriveTypeW(std::ptr::null()) == DRIVE_REMOTE }
 }
 
+fn register_builtin_functions(conn: &Connection) -> MiaoResult<()> {
+    use rusqlite::functions::FunctionFlags;
+    use rusqlite::types::ValueRef;
+
+    conn.create_scalar_function(
+        "lower",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| match ctx.get_raw(0) {
+            ValueRef::Null => Ok(None::<String>),
+            ValueRef::Text(bytes) => Ok(Some(String::from_utf8_lossy(bytes).to_lowercase())),
+            ValueRef::Integer(i) => Ok(Some(i.to_string())),
+            ValueRef::Real(f) => Ok(Some(f.to_string().to_lowercase())),
+            ValueRef::Blob(bytes) => Ok(Some(String::from_utf8_lossy(bytes).to_lowercase())),
+        },
+    )
+    .map_err(map_sqlite_err)
+}
+
 fn apply_pragmas(conn: &Connection, path: &Path, mode: OpenMode, cache_kb: i64) -> MiaoResult<()> {
     conn.pragma_update(None, "foreign_keys", "ON").map_err(map_sqlite_err)?;
 
@@ -356,5 +377,32 @@ mod tests {
             .unwrap_err();
         let mapped = map_sqlite_err(err);
         assert_eq!(mapped.code(), crate::error::ERR_IO_PERMISSION);
+    }
+
+    #[test]
+    fn unicode_lower_scalar_function_folds_non_ascii_and_preserves_null() {
+        let mem = Db::open_in_memory().unwrap();
+        let folded: String = mem
+            .conn()
+            .query_row("SELECT LOWER('Éclair MÜLLER Москва Ω ＳＯＮＹ')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(folded, "éclair müller москва ω ｓｏｎｙ");
+        let null_val: Option<String> = mem
+            .conn()
+            .query_row("SELECT LOWER(NULL)", [], |r| r.get(0))
+            .unwrap();
+        assert!(null_val.is_none());
+
+        let tmp = TempDir::new().unwrap();
+        let file_db = Db::open(tmp.path().join("u.db"), OpenMode::ReadWrite).unwrap();
+        let hit: i64 = file_db
+            .conn()
+            .query_row(
+                "SELECT CASE WHEN LOWER('ÉclairStyle') LIKE '%éclairstyle%' THEN 1 ELSE 0 END",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit, 1);
     }
 }

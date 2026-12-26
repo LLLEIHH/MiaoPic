@@ -33,7 +33,7 @@ const PIPELINE_CHUNK_SIZE: usize = 64;
 const MAX_ERRORS: usize = 20;
 const MAX_ASSET_IDS: usize = 200;
 /// 超过此体积的大文件（百 MB PSD/PSB/TIFF/RAW/EXR）改走 64 KB 流式哈希 + 文件头探测 + 流式落盘，避免 6 路 Rayon 并发 OOM。
-const MAX_INMEM_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_INMEM_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 导入专用受限 Rayon 线程池：`clamp(N_CPU / 2, 2, 6)`，避免重 IO/解码任务挤爆内存或饿死 UI。
 pub(crate) fn import_thread_pool() -> &'static rayon::ThreadPool {
@@ -463,18 +463,19 @@ fn prepare_one_file(
             .ok_or_else(|| {
                 MiaoError::DecodeFailed(format!("无法识别大文件格式或文件为空: {}", file.path.display()))
             })?;
+        let ext = stored_ext(meta.format, &file.ext);
         let (rel_path, actual_size, pending_copy_target_dir, created_disk_path) = match opts.mode {
             ImportMode::Managed => {
-                let default_target = managed_path(&opts.root_path, &hash, &file.ext)?;
+                let default_target = managed_path(&opts.root_path, &hash, &ext)?;
                 let (target, newly_created) =
                     if claimed_managed_targets.lock().insert(default_target.clone()) {
-                        copy_file_into_library_tracked(&opts.root_path, &hash, &file.ext, &file.path)?
+                        copy_file_into_library_tracked(&opts.root_path, &hash, &ext, &file.path)?
                     } else if opts.duplicate_policy == DuplicatePolicy::Keep {
                         let suffix = &asset_id[asset_id.len().saturating_sub(8)..];
                         copy_file_into_library_unique_tracked(
                             &opts.root_path,
                             &hash,
-                            &file.ext,
+                            &ext,
                             suffix,
                             &file.path,
                         )?
@@ -517,7 +518,6 @@ fn prepare_one_file(
                 None,
             ),
         };
-        let ext = stored_ext(meta.format, &file.ext);
         let parsed_meta = crate::ingest_meta::inspect_file_metadata(&asset_id, &file.path, &ext, &hash);
         (
             meta,
@@ -542,20 +542,21 @@ fn prepare_one_file(
         let hash = content_hash(&bytes);
         let analyzed = Router::analyze_for_import(&file.path, &bytes, Some(hash.clone()))?;
         let meta = analyzed.meta;
+        let ext = stored_ext(meta.format, &file.ext);
         let bytes_len = bytes.len() as i64;
 
         let (rel_path, actual_size, pending_copy_target_dir, created_disk_path) = match opts.mode {
             ImportMode::Managed => {
-                let default_target = managed_path(&opts.root_path, &hash, &file.ext)?;
+                let default_target = managed_path(&opts.root_path, &hash, &ext)?;
                 let (target, newly_created) =
                     if claimed_managed_targets.lock().insert(default_target.clone()) {
-                        copy_into_library_tracked(&opts.root_path, &hash, &file.ext, &bytes)?
+                        copy_into_library_tracked(&opts.root_path, &hash, &ext, &bytes)?
                     } else if opts.duplicate_policy == DuplicatePolicy::Keep {
                         let suffix = &asset_id[asset_id.len().saturating_sub(8)..];
                         copy_into_library_unique_tracked(
                             &opts.root_path,
                             &hash,
-                            &file.ext,
+                            &ext,
                             suffix,
                             &bytes,
                         )?
@@ -599,7 +600,6 @@ fn prepare_one_file(
                 None,
             ),
         };
-        let ext = stored_ext(meta.format, &file.ext);
         let parsed_meta = crate::ingest_meta::inspect_bytes_metadata(&asset_id, &bytes, &ext, &hash);
         drop(bytes);
         (
@@ -616,8 +616,19 @@ fn prepare_one_file(
         )
     };
 
+    let final_file_name = if opts.mode == ImportMode::Managed && file.ext.is_empty() && !ext.is_empty() {
+        let trimmed = orig_file_name.trim_end_matches('.');
+        if trimmed.is_empty() {
+            format!("unnamed.{ext}")
+        } else {
+            format!("{trimmed}.{ext}")
+        }
+    } else {
+        orig_file_name
+    };
+
     let aspect_ratio = meta.aspect_ratio();
-    let fts_file_name_tok = crate::search::fts::tokenize_for_index(&orig_file_name).unwrap_or_default();
+    let fts_file_name_tok = crate::search::fts::tokenize_for_index(&final_file_name).unwrap_or_default();
     let (fts_ocr_tok, fts_prompt_tok) = match parsed_meta.as_ref() {
         Some(pm) => (
             tokenize_optional_fts(&pm.ai.ocr_text),
@@ -628,9 +639,9 @@ fn prepare_one_file(
 
     Ok(PreparedAsset {
         source_path: file.path.clone(),
-        source_ext: file.ext.clone(),
+        source_ext: ext.clone(),
         asset_id,
-        file_name: orig_file_name,
+        file_name: final_file_name,
         rel_path,
         stored_ext: ext,
         actual_size,

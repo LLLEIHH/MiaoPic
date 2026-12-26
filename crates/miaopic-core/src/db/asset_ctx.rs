@@ -117,14 +117,16 @@ pub fn rename_assets(
     let mut errors = Vec::new();
 
     for (idx, aid) in asset_ids.iter().enumerate() {
-        let Ok((root_path, rel_path, old_name, old_ext, offline)): rusqlite::Result<(
-            String, String, String, String, i64,
+        let Ok((root_mode, root_path, rel_path, old_name, old_ext, offline)): rusqlite::Result<(
+            String, String, String, String, String, i64,
         )> = conn
             .prepare_cached(
-                "SELECT r.root_path, a.rel_path, a.file_name, a.ext, (a.is_offline OR r.is_offline)
+                "SELECT r.mode, r.root_path, a.rel_path, a.file_name, a.ext, (a.is_offline OR r.is_offline)
                  FROM assets a JOIN library_roots r ON r.id = a.root_id WHERE a.id = ?1",
             )?
-            .query_row([aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .query_row([aid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
         else {
             errors.push(format!("{aid}: 素材不存在"));
             continue;
@@ -133,13 +135,39 @@ pub fn rename_assets(
             errors.push(format!("{old_name}: 素材已离线，无法重命名"));
             continue;
         }
-        let old_stem = Path::new(&old_name).file_stem().and_then(|s| s.to_str()).unwrap_or(&old_name);
+        let dot_old_ext = (!old_ext.is_empty()).then(|| format!(".{old_ext}"));
+        let old_stem = match dot_old_ext.as_deref() {
+            Some(sfx)
+                if old_name.len() > sfx.len()
+                    && old_name.is_char_boundary(old_name.len() - sfx.len())
+                    && old_name.as_bytes()[old_name.len() - sfx.len()..]
+                        .eq_ignore_ascii_case(sfx.as_bytes()) =>
+            {
+                &old_name[..old_name.len() - sfx.len()]
+            }
+            _ => Path::new(&old_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&old_name),
+        };
         let candidate = if is_batch {
             apply_batch_pattern(pattern, old_stem, &old_ext, start + idx)
         } else {
             let trimmed = new_name.trim();
-            if !old_ext.is_empty() && Path::new(trimmed).extension().is_none() {
-                format!("{trimmed}.{old_ext}")
+            if let Some(ref sfx) = dot_old_ext {
+                if trimmed.eq_ignore_ascii_case(sfx) {
+                    errors.push(format!("{old_name}: 文件名不能为空"));
+                    continue;
+                }
+                let has_matching_ext = trimmed.len() > sfx.len()
+                    && trimmed.is_char_boundary(trimmed.len() - sfx.len())
+                    && trimmed.as_bytes()[trimmed.len() - sfx.len()..]
+                        .eq_ignore_ascii_case(sfx.as_bytes());
+                if has_matching_ext {
+                    trimmed.to_string()
+                } else {
+                    format!("{trimmed}.{old_ext}")
+                }
             } else {
                 trimmed.to_string()
             }
@@ -154,11 +182,32 @@ pub fn rename_assets(
         if clean_name == old_name {
             continue;
         }
-        let new_ext = Path::new(&clean_name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| old_ext.clone());
+        let kept_ext = old_ext.clone();
+        let is_managed = root_mode.eq_ignore_ascii_case("managed");
+
+        if is_managed {
+            // 托管库保持 CAS 哈希桶物理路径不变，仅更新逻辑 file_name、FTS 与同步变更触发器日志
+            let cur_abs = join_root_rel(&root_path, &rel_path);
+            let sp_res = with_savepoint(conn, "asset_rename_one", || {
+                conn.prepare_cached(
+                    "UPDATE assets SET file_name = ?1, updated_at = ?2 WHERE id = ?3",
+                )?
+                .execute(params![clean_name, now, aid])?;
+                fts::refresh_for_assets(conn, std::slice::from_ref(aid))
+            });
+            if let Err(e) = sp_res {
+                errors.push(format!("{old_name} 数据库更新失败: {e}"));
+                continue;
+            }
+            items.push(RenamedAssetItem {
+                id: aid.clone(),
+                file_name: clean_name,
+                ext: kept_ext,
+                abs_path: cur_abs.to_string_lossy().into_owned(),
+            });
+            continue;
+        }
+
         let new_rel = match rel_path.rsplit_once('/') {
             Some((dir, _)) => format!("{dir}/{clean_name}"),
             None => clean_name.clone(),
@@ -185,7 +234,7 @@ pub fn rename_assets(
             conn.prepare_cached(
                 "UPDATE assets SET file_name = ?1, ext = ?2, rel_path = ?3, updated_at = ?4 WHERE id = ?5",
             )?
-            .execute(params![clean_name, new_ext, new_rel, now, aid])?;
+            .execute(params![clean_name, kept_ext, new_rel, now, aid])?;
             fts::refresh_for_assets(conn, std::slice::from_ref(aid))
         });
         if let Err(e) = sp_res {
@@ -198,7 +247,7 @@ pub fn rename_assets(
         items.push(RenamedAssetItem {
             id: aid.clone(),
             file_name: clean_name,
-            ext: new_ext,
+            ext: kept_ext,
             abs_path: new_abs.to_string_lossy().into_owned(),
         });
     }

@@ -101,8 +101,9 @@ pub(super) fn try_zero_decode_fast_path(
             return Ok(None);
         }
         let primary = hdr::ultrahdr::extract_ultrahdr_primary_jpeg(&bytes).unwrap_or(&bytes);
-        let (icc, _) = crate::color_core::extract_jpeg_icc_and_exif_adobe_rgb(primary);
-        let is_srgb_base = icc.as_deref().is_none_or(ColorCore::is_identity_srgb_icc);
+        let (icc, exif_adobe) = crate::color_core::extract_jpeg_icc_and_exif_adobe_rgb(primary);
+        let is_srgb_base =
+            !exif_adobe && icc.as_deref().is_none_or(ColorCore::is_identity_srgb_icc);
         if is_srgb_base && decode::extract_exif_orientation(ImageFormat::Jpeg, primary) == 1 {
             let scrubbed = lossless_scrub_bytes(
                 ImageFormat::Jpeg,
@@ -225,6 +226,9 @@ pub(super) fn encode_ultrahdr_export(
     let mut sdr_buf = hdr_to_sdr_export_pixels(&hdr_img, tone_map_op, exposure_ev, target_cs)?;
     flatten_rgba_in_place(&mut sdr_buf.pixels, bg_rgb);
     let sdr_img = DecodedImage::new_opaque(sdr_buf.width, sdr_buf.height, sdr_buf.pixels)?;
+    if exposure_ev.is_finite() && exposure_ev.abs() > 1e-4 {
+        scale_hdr_exposure_in_place(&mut hdr_img, exposure_ev);
+    }
     let icc = target_cs.icc_bytes();
     let encoded = hdr::ultrahdr_encode::encode_ultrahdr_jpeg(
         &hdr_img,
@@ -249,6 +253,28 @@ fn rot_deg_to_exif_orientation(rot_deg: i32) -> u16 {
         180 => 3,
         270 => 8,
         _ => 1,
+    }
+}
+
+pub(crate) fn scale_hdr_exposure_in_place(hdr: &mut HdrLinearImage, exposure_ev: f32) {
+    use half::f16;
+    if !exposure_ev.is_finite() || exposure_ev.abs() <= 1e-4 {
+        return;
+    }
+    let gain = 2.0_f32.powf(exposure_ev.clamp(-16.0, 16.0));
+    for px in hdr.rgba16f.chunks_exact_mut(4) {
+        for ch in &mut px[..3] {
+            let v = f16::from_bits(*ch).to_f32();
+            let scaled = if v.is_finite() {
+                (v * gain).clamp(-16.0, 65_000.0)
+            } else {
+                0.0
+            };
+            *ch = f16::from_f32(scaled).to_bits();
+        }
+    }
+    if hdr.max_nits.is_finite() && hdr.max_nits > 0.0 {
+        hdr.max_nits = (hdr.max_nits * gain).clamp(203.0, 10_000.0);
     }
 }
 

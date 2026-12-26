@@ -610,6 +610,78 @@ private slots:
         library.shutdown();
         engine.shutdown();
     }
+
+    void batchMoveTrashedAssetsResolvesViaOnlyTrashedSnapshot() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString cfgDir = tmp.filePath(QStringLiteral("cfg_trash"));
+        const QString srcDir = tmp.filePath(QStringLiteral("src_trash"));
+        QVERIFY(QDir().mkpath(srcDir));
+        const QString img1 = QDir(srcDir).filePath(QStringLiteral("trash_a.png"));
+        const QString img2 = QDir(srcDir).filePath(QStringLiteral("trash_b.png"));
+        QVERIFY(writeColoredPng(img1, QColor(200, 70, 60)));
+        QVERIFY(writeColoredPng(img2, QColor(60, 170, 110)));
+
+        const QString dbPath = tmp.filePath(QStringLiteral("trash_lib/library.db"));
+        qputenv("MIAOPIC_LIBRARY_DB", dbPath.toUtf8());
+
+        miaopic::AppShellController shell(nullptr);
+        shell.initialize(cfgDir);
+        miaopic::EngineController engine(nullptr);
+        QVERIFY(engine.initialize());
+        miaopic::MediaRegistry registry(nullptr);
+        registry.setCacheRoot(tmp.filePath(QStringLiteral("cache_trash")));
+        QThreadPool pool;
+        pool.setMaxThreadCount(2);
+
+        miaopic::LibraryController library(nullptr);
+        library.initialize(&engine, &registry, &shell, cfgDir, false);
+        library.openLibrary(dbPath, false, false);
+        QTRY_VERIFY_WITH_TIMEOUT(library.libraryOpen(), 5000);
+
+        miaopic::ImportController importer(nullptr);
+        importer.initialize(&engine, &library, &shell);
+        miaopic::OrganizeController organize(nullptr);
+        organize.initialize(&engine, &library, &shell);
+        miaopic::BoardController board(nullptr);
+        board.initialize(&engine, &library, &registry, &shell);
+        miaopic::AssetContextController ctx(nullptr);
+        ctx.initialize(&engine, &library, &organize, &board, &registry, &pool, &shell, cfgDir);
+
+        QSignalSpy impSpy(&importer, &miaopic::ImportController::importCompleted);
+        importer.importPaths({img1, img2}, QStringLiteral("managed"));
+        QTRY_COMPARE_WITH_TIMEOUT(impSpy.count(), 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 2, 5000);
+
+        const QString id0 = library.cardAssetIdForIndex(0);
+        const QString id1 = library.cardAssetIdForIndex(1);
+        const QString abs0 = library.assetById(id0).value(QStringLiteral("absPath")).toString();
+        const QString abs1 = library.assetById(id1).value(QStringLiteral("absPath")).toString();
+        QVERIFY(!abs0.isEmpty() && !abs1.isEmpty());
+
+        // [P3-03] 移入软件回收站并停留在 all 视图（使前端内存快照不含该两项），验证二次 onlyTrashed 批量快照解析并彻底清除索引
+        QSignalSpy rmSpy(&organize, &miaopic::OrganizeController::assetsRemoved);
+        organize.removeAssets({id0, id1}, QStringLiteral("trash"));
+        QTRY_COMPARE_WITH_TIMEOUT(rmSpy.count(), 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 0, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.countTrashed(), 2, 5000);
+        QVERIFY(library.assetById(id0).isEmpty());
+
+        // 先移除临时测试文件避免向宿主真实 Windows 回收站写入测试垃圾，同时要求 trashSnapReq 成功解析出在线 absPath
+        QVERIFY(QFile::remove(abs0));
+        QVERIFY(QFile::remove(abs1));
+
+        QSignalSpy permSpy(&organize, &miaopic::OrganizeController::assetsPermanentlyRemoved);
+        ctx.moveAssetsToSystemTrash({id0, id1});
+        QTRY_COMPARE_WITH_TIMEOUT(permSpy.count(), 1, 10000);
+        QCOMPARE(permSpy.at(0).at(0).toStringList().size(), 2);
+        QTRY_COMPARE_WITH_TIMEOUT(library.countTrashed(), 0, 5000);
+
+        pool.waitForDone();
+        library.shutdown();
+        engine.shutdown();
+    }
 };
 
 QTEST_MAIN(AssetContextTest)

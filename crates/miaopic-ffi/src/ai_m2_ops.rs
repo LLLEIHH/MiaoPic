@@ -197,7 +197,16 @@ pub fn build_semantic_index_sync(
 ) -> MiaoFfiResult {
     let target_ids: Option<Vec<String>> = match asset_ids_json {
         Some(raw) if !raw.trim().is_empty() && raw.trim() != "[]" => {
-            serde_json::from_str(raw).ok()
+            match serde_json::from_str::<Vec<String>>(raw) {
+                Ok(ids) if ids.is_empty() => None,
+                Ok(ids) => Some(ids),
+                Err(e) => {
+                    return MiaoFfiResult::err(
+                        MiaoFfiErrorCode::InvalidArgs,
+                        format!("assetIds JSON 无效: {e}"),
+                    );
+                }
+            }
         }
         _ => None,
     };
@@ -274,5 +283,16 @@ mod tests {
         drop(g2);
         // 所有守卫析构后注销干净
         assert!(!cancel_bg_task());
+    }
+
+    #[test]
+    fn build_semantic_index_rejects_malformed_asset_ids_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("lib.db");
+        for bad in ["[123]", "{\"ids\":[\"a1\"]}", "[\"unterminated"] {
+            let res = build_semantic_index_sync(tmp.path(), &db, false, Some(bad));
+            assert_eq!(res.code, MiaoFfiErrorCode::InvalidArgs);
+            unsafe { crate::miaopic_ffi_result_free(res) };
+        }
     }
 }

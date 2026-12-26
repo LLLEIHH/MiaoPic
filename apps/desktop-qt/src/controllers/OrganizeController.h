@@ -142,6 +142,7 @@ signals:
     void boardCanvasDropRequested(const QStringList& assetIds, double winX, double winY);
     void mutationCompleted(const QString& action, int affected);
     void assetsRemoved(const QStringList& assetIds, const QString& mode);
+    void assetsPermanentlyRemoved(const QStringList& assetIds);
     void folderDissolveConfirmRequested(const QVariantMap& plan);
     void libraryExportCompleted(const QString& exportPath, const QString& mode,
                                 int exportedFolders, int exportedFiles);

@@ -208,9 +208,12 @@ pub fn remove_assets(
         }
         AssetRemoveMode::IndexOnly | AssetRemoveMode::Permanent => {
             let mut failed_ids = std::collections::HashSet::new();
+            let mut staged_local: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut nas_moved: Vec<(PathBuf, PathBuf)> = Vec::new();
 
             if mode == AssetRemoveMode::Permanent {
-                // 先在 DB 锁外完成物理文件删除/NAS 隔离区迁移：文件操作失败的资产绝不提前删库，避免 DB/磁盘撕裂
+                // 先在 DB 锁外将待删原图同卷暂存重命名（或移入 NAS 隔离区并记录回滚映射）：
+                // 既确保被占用文件不提前删库，又保证后续 SQLite 写事务失败时可 100% 原子迁回原位，杜绝原图丢失
                 let nas_root = super::indexed_fs::nas_shared_root(conn)?.map(|(r, _)| r);
                 let online_targets = collect_online_targets(conn, asset_ids)?;
                 for (aid, root_id, abs_path) in online_targets {
@@ -218,16 +221,33 @@ pub fn remove_assets(
                     let is_nas_asset = nas_root.as_ref().is_some_and(|r| r.id == root_id);
                     if is_nas_asset {
                         let nas_dir = std::path::Path::new(&nas_root.as_ref().unwrap().root_path);
-                        if let Err(e) = crate::sync::nas_trash::move_file_to_nas_trash(
+                        match crate::sync::nas_trash::move_file_to_nas_trash(
                             nas_dir, &aid, &abs_path,
                         ) {
-                            result.file_errors.push(e.to_string());
-                            failed_ids.insert(aid);
+                            Ok(Some(dest)) => nas_moved.push((abs_path, dest)),
+                            Ok(None) => {}
+                            Err(e) => {
+                                result.file_errors.push(e.to_string());
+                                failed_ids.insert(aid);
+                            }
                         }
-                    } else if let Err(e) = std::fs::remove_file(&abs_path) {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            result.file_errors.push(format!("{}: {e}", abs_path.display()));
-                            failed_ids.insert(aid);
+                    } else if abs_path.exists() {
+                        let fname = abs_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("asset");
+                        let staged =
+                            abs_path.with_file_name(format!(".{fname}.miaopic-del-{aid}.part"));
+                        crate::watcher::suppress_path(&staged);
+                        match std::fs::rename(&abs_path, &staged) {
+                            Ok(()) => staged_local.push((abs_path, staged)),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => {
+                                result
+                                    .file_errors
+                                    .push(format!("{}: {e}", abs_path.display()));
+                                failed_ids.insert(aid);
+                            }
                         }
                     }
                 }
@@ -240,54 +260,91 @@ pub fn remove_assets(
                 .collect();
 
             if !deletable_ids.is_empty() {
-                let record_ignore = mode == AssetRemoveMode::IndexOnly
-                    && super::indexed_fs::detect_library_kind(conn)?
-                        == super::indexed_fs::LibraryKind::LocalIndexed;
-                let tx = conn.transaction()?;
-                // 本地索引库执行「仅移除索引」时写入忽略名单，避免扫盘与监听重复收录
-                if record_ignore {
-                    let mut to_ignore: Vec<(String, String)> = Vec::new();
+                let db_res: MiaoResult<usize> = (|| {
+                    let record_ignore = mode == AssetRemoveMode::IndexOnly
+                        && super::indexed_fs::detect_library_kind(conn)?
+                            == super::indexed_fs::LibraryKind::LocalIndexed;
+                    let tx = conn.transaction_with_behavior(
+                        rusqlite::TransactionBehavior::Immediate,
+                    )?;
+                    // 本地索引库执行「仅移除索引」时写入忽略名单，避免扫盘与监听重复收录
+                    if record_ignore {
+                        let mut to_ignore: Vec<(String, String)> = Vec::new();
+                        for chunk in deletable_ids.chunks(SQL_IN_CHUNK) {
+                            let ph = in_placeholders(1, chunk.len());
+                            let binds: Vec<&dyn rusqlite::ToSql> =
+                                chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                            let mut stmt = tx.prepare(&format!(
+                                "SELECT root_id, rel_path FROM assets WHERE id IN ({ph})"
+                            ))?;
+                            for row in stmt.query_map(binds.as_slice(), |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })? {
+                                to_ignore.push(row?);
+                            }
+                        }
+                        let mut by_root: std::collections::HashMap<String, Vec<String>> =
+                            std::collections::HashMap::new();
+                        for (rid, rel) in to_ignore {
+                            by_root.entry(rid).or_default().push(rel);
+                        }
+                        for (rid, rels) in by_root {
+                            super::indexed_fs::ignore_rel_paths(&tx, &rid, &rels)?;
+                        }
+                    }
+                    // 在删 assets 之前先收集所属素材叠（防止 ON DELETE CASCADE 级联删空后丢失 stack_id）
+                    let affected_stacks =
+                        super::stacks::collect_stack_ids_for_assets(&tx, &deletable_ids)?;
+                    let mut affected = 0usize;
+                    // 必须在删 assets 之前按 rowid 精准清理虚拟表 assets_fts（O(log N)）
                     for chunk in deletable_ids.chunks(SQL_IN_CHUNK) {
+                        super::fts::delete_rows(&tx, chunk)?;
                         let ph = in_placeholders(1, chunk.len());
                         let binds: Vec<&dyn rusqlite::ToSql> =
                             chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-                        let mut stmt = tx.prepare(&format!(
-                            "SELECT root_id, rel_path FROM assets WHERE id IN ({ph})"
-                        ))?;
-                        for row in stmt.query_map(binds.as_slice(), |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })? {
-                            to_ignore.push(row?);
+                        affected += tx.execute(
+                            &format!("DELETE FROM assets WHERE id IN ({ph})"),
+                            binds.as_slice(),
+                        )?;
+                    }
+                    super::stacks::repair_stacks(&tx, &affected_stacks, now)?;
+                    tx.commit()?;
+                    Ok(affected)
+                })();
+
+                match db_res {
+                    Ok(affected) => {
+                        result.affected = affected;
+                        for (_, staged) in &staged_local {
+                            crate::watcher::suppress_path(staged);
+                            let _ = std::fs::remove_file(staged);
+                        }
+                        if result.affected > 0 {
+                            crate::color::index::invalidate_conn(conn);
+                            crate::vector::index::invalidate_conn(conn);
                         }
                     }
-                    let mut by_root: std::collections::HashMap<String, Vec<String>> =
-                        std::collections::HashMap::new();
-                    for (rid, rel) in to_ignore {
-                        by_root.entry(rid).or_default().push(rel);
-                    }
-                    for (rid, rels) in by_root {
-                        super::indexed_fs::ignore_rel_paths(&tx, &rid, &rels)?;
+                    Err(e) => {
+                        for (orig, staged) in staged_local.into_iter().rev() {
+                            crate::watcher::suppress_path(&orig);
+                            crate::watcher::suppress_path(&staged);
+                            let _ = std::fs::rename(&staged, &orig);
+                        }
+                        for (orig, dest) in nas_moved.into_iter().rev() {
+                            crate::watcher::suppress_path(&orig);
+                            crate::watcher::suppress_path(&dest);
+                            if let Some(parent) = orig.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let _ = std::fs::rename(&dest, &orig);
+                        }
+                        return Err(e);
                     }
                 }
-                // 在删 assets 之前先收集所属素材叠（防止 ON DELETE CASCADE 级联删空后丢失 stack_id）
-                let affected_stacks =
-                    super::stacks::collect_stack_ids_for_assets(&tx, &deletable_ids)?;
-                // 必须在删 assets 之前按 rowid 精准清理虚拟表 assets_fts（O(log N)）
-                for chunk in deletable_ids.chunks(SQL_IN_CHUNK) {
-                    super::fts::delete_rows(&tx, chunk)?;
-                    let ph = in_placeholders(1, chunk.len());
-                    let binds: Vec<&dyn rusqlite::ToSql> =
-                        chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-                    result.affected += tx.execute(
-                        &format!("DELETE FROM assets WHERE id IN ({ph})"),
-                        binds.as_slice(),
-                    )?;
-                }
-                super::stacks::repair_stacks(&tx, &affected_stacks, now)?;
-                tx.commit()?;
-                if result.affected > 0 {
-                    crate::color::index::invalidate_conn(conn);
-                    crate::vector::index::invalidate_conn(conn);
+            } else {
+                for (_, staged) in &staged_local {
+                    crate::watcher::suppress_path(staged);
+                    let _ = std::fs::remove_file(staged);
                 }
             }
         }

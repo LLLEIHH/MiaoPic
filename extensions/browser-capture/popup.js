@@ -3,6 +3,7 @@
     api,
     DEFAULT_SETTINGS,
     normalizeEndpointBase,
+    isLoopbackEndpoint,
     parsePairingCode,
     getDragMode,
     applyDragMode,
@@ -131,6 +132,13 @@
   }
 
   async function triggerAutoPair(overrideBase) {
+    const rawOverride = String(overrideBase || "").trim();
+    if (rawOverride && !isLoopbackEndpoint(rawOverride)) {
+      const msg = "安全限制：采集服务地址仅允许本机回环地址 (127.0.0.1 / localhost / [::1])";
+      setConnState("err", msg);
+      showNotice(msg, "err");
+      return false;
+    }
     setConnState("warn", "正在请求桌面端授权…");
     showPairBanner({
       mode: "waiting",
@@ -203,8 +211,15 @@
 
   async function runPing(overrideBase, options) {
     const allowAutoPair = Boolean(options && options.allowAutoPair);
+    const rawOverride = String(overrideBase || "").trim();
+    if (rawOverride && !isLoopbackEndpoint(rawOverride)) {
+      const msg = "安全限制：采集服务地址仅允许本机回环地址 (127.0.0.1 / localhost / [::1])";
+      setConnState("err", msg);
+      showNotice(msg, "err");
+      return false;
+    }
     setConnState("", "正在检测本机 MiaoPic…");
-    const explicitBase = overrideBase ? normalizeEndpointBase(overrideBase) : "";
+    const explicitBase = rawOverride ? normalizeEndpointBase(rawOverride) : "";
     const res = await api
       .sendMessage({
         type: "MIAOPIC_PING_DESKTOP",
@@ -294,8 +309,16 @@
   }
 
   async function saveSettings(showMsg) {
+    const rawBaseInput = String(endpointInput.value || "").trim();
+    const candidateBase = normalizeEndpointBase(rawBaseInput || DEFAULT_SETTINGS.endpointBase);
+    if (!isLoopbackEndpoint(candidateBase)) {
+      const msg = "安全限制：采集服务地址仅允许本机回环地址 (127.0.0.1 / localhost / [::1])";
+      setConnState("err", msg);
+      showNotice(msg, "err");
+      return;
+    }
     const patch = {
-      endpointBase: normalizeEndpointBase(endpointInput.value || DEFAULT_SETTINGS.endpointBase),
+      endpointBase: candidateBase,
       ingestToken: tokenInput.value.trim(),
       defaultTags: tagsInput.value.trim(),
       hoverBadgeEnabled: Boolean(hoverBadgeCheckbox.checked),
@@ -387,7 +410,11 @@
   pairingInput.addEventListener("input", () => {
     const val = pairingInput.value.trim();
     if (val.toLowerCase().startsWith("miaopic-pair://") || val.startsWith("{") || /^mp_ing_[a-zA-Z0-9_-]{6,}$/.test(val)) {
-      applyQuickPairing(val);
+      void applyQuickPairing(val).then((ok) => {
+        if (!ok && (val.toLowerCase().startsWith("miaopic-pair://") || val.startsWith("{"))) {
+          showNotice("配对码无效或包含非本机回环地址，已拦截", "err");
+        }
+      });
     }
   });
 

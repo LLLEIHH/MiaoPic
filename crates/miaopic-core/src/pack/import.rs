@@ -30,7 +30,7 @@ use crate::media::{PaletteColor, Router};
 use super::zip_io::ZipReader;
 use super::{PackAssetEntry, PackManifest, MANIFEST_ENTRY_NAME, PACK_FORMAT_VERSION};
 
-const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = super::zip_io::MAX_JSON_ENTRY_BYTES;
 const BATCH_SIZE: usize = 64;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -832,24 +832,38 @@ fn extract_and_prepare_asset(
         .collect();
 
     if width <= 0 || height <= 0 || palette.is_empty() {
-        if let Ok(bytes) = fs::read(&abs_path) {
-            if let Ok(analyzed) =
-                Router::analyze_for_import(&abs_path, &bytes, Some(actual_hash.clone()))
+        if actual_len <= crate::import::run::MAX_INMEM_IMPORT_BYTES {
+            if let Ok(bytes) = fs::read(&abs_path) {
+                if let Ok(analyzed) =
+                    Router::analyze_for_import(&abs_path, &bytes, Some(actual_hash.clone()))
+                {
+                    if width <= 0 || height <= 0 {
+                        width = i64::from(analyzed.meta.width);
+                        height = i64::from(analyzed.meta.height);
+                        color_mode = analyzed.meta.color_mode;
+                        bit_depth = i64::from(analyzed.meta.bit_depth);
+                        icc_profile = analyzed.meta.icc_profile;
+                        hdr_type = analyzed.meta.hdr_type;
+                    }
+                    if phash.is_none() {
+                        phash = analyzed.phash;
+                    }
+                    if palette.is_empty() {
+                        palette = analyzed.palette;
+                    }
+                }
+            }
+        } else if width <= 0 || height <= 0 {
+            // 超大文件（> 64 MiB）严禁 fs::read 整文件入内存，仅读取首部 64 KB 流式探测宽高与色彩头信息
+            if let Some(meta) =
+                crate::sync::disk_scan::probe_header_meta_only(&abs_path, &actual_hash)
             {
-                if width <= 0 || height <= 0 {
-                    width = i64::from(analyzed.meta.width);
-                    height = i64::from(analyzed.meta.height);
-                    color_mode = analyzed.meta.color_mode;
-                    bit_depth = i64::from(analyzed.meta.bit_depth);
-                    icc_profile = analyzed.meta.icc_profile;
-                    hdr_type = analyzed.meta.hdr_type;
-                }
-                if phash.is_none() {
-                    phash = analyzed.phash;
-                }
-                if palette.is_empty() {
-                    palette = analyzed.palette;
-                }
+                width = i64::from(meta.width);
+                height = i64::from(meta.height);
+                color_mode = meta.color_mode;
+                bit_depth = i64::from(meta.bit_depth);
+                icc_profile = meta.icc_profile;
+                hdr_type = meta.hdr_type;
             }
         }
     }

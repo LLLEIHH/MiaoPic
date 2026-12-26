@@ -14,35 +14,41 @@ fn main() {
 
     type RunFn = unsafe extern "C" fn() -> i32;
 
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
     #[link(name = "kernel32")]
     extern "system" {
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
     }
 
-    let exe_dir = std::env::current_exe()
+    let Some(exe_dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."));
+        .filter(|p| p.is_absolute())
+    else {
+        eprintln!("miaopic-ai-worker: failed to resolve absolute executable directory");
+        std::process::exit(2);
+    };
 
-    let candidates = [
-        exe_dir.join("miaopic_ffi.dll"),
-        PathBuf::from("miaopic_ffi.dll"),
-    ];
-
-    let mut module: *mut c_void = std::ptr::null_mut();
-    for path in &candidates {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let h = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if !h.is_null() {
-            module = h;
-            break;
-        }
-    }
+    let dll_path = exe_dir.join("miaopic_ffi.dll");
+    let wide: Vec<u16> = dll_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
 
     if module.is_null() {
         eprintln!(

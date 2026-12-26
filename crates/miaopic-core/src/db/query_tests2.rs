@@ -544,3 +544,29 @@ fn ext_filter_and_tag_filters_use_indexes() {
     .unwrap();
     assert_eq!(and_res.len(), 5);
 }
+
+#[test]
+fn query_assets_by_ids_filtered_respects_only_trashed_and_preserves_order() {
+    let (db, _tmp) = open_db();
+    let root_id = add_root(db.conn());
+    let live1 = add_asset(db.conn(), &root_id, "live1", "hl1", 100, 100, &[]);
+    let trash1 = add_asset(db.conn(), &root_id, "trash1", "ht1", 100, 100, &[]);
+    let trash2 = add_asset(db.conn(), &root_id, "trash2", "ht2", 100, 100, &[]);
+    db.conn()
+        .execute(
+            "UPDATE assets SET is_trashed = 1, trashed_at = 1234 WHERE id IN (?1, ?2)",
+            rusqlite::params![trash1, trash2],
+        )
+        .unwrap();
+
+    let req_ids = vec![trash2.clone(), live1.clone(), trash1.clone()];
+
+    let live_only = query_assets_by_ids(db.conn(), &req_ids).unwrap();
+    assert_eq!(live_only.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec![live1.as_str()]);
+
+    let trashed_only = query_assets_by_ids_filtered(db.conn(), &req_ids, true).unwrap();
+    assert_eq!(
+        trashed_only.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        vec![trash2.as_str(), trash1.as_str()]
+    );
+}

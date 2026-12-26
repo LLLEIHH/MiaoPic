@@ -45,6 +45,10 @@ Item {
         return resolvedThumbRaw
     }
 
+    function isSafeHttpUrl(raw: string): bool {
+        return /^https?:\/\/[^\/\s]+/i.test(String(raw || "").trim())
+    }
+
     function monoMatrixCards(): var {
         if (inspectorRoot.hasDetail) {
             const d = inspectorRoot.detail
@@ -229,6 +233,9 @@ Item {
                         spacing: 4
                         TextInput {
                             id: inlineTitleInput
+                            property string editingAssetId: ""
+                            property string editingOrigName: ""
+                            property bool renamingCommitGuard: false
                             Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0
                             verticalAlignment: TextInput.AlignVCenter
                             readOnly: !inspectorRoot.hasDetail || LibraryController.readOnly; selectByMouse: true
@@ -240,13 +247,29 @@ Item {
                                     : (inspectorRoot.selectedCount > 1 ? ("已选 " + inspectorRoot.selectedCount + " 项") : inspectorRoot.assetTitle)
                                 when: !inlineTitleInput.activeFocus; restoreMode: Binding.RestoreNone
                             }
+                            onActiveFocusChanged: {
+                                if (activeFocus && inspectorRoot.hasDetail && !LibraryController.readOnly) {
+                                    editingAssetId = inspectorRoot.detailId
+                                    editingOrigName = String(inspectorRoot.detail.fileName || "")
+                                } else if (!activeFocus && !renamingCommitGuard) {
+                                    editingAssetId = ""
+                                    editingOrigName = ""
+                                }
+                            }
                             function commitInlineRename(): void {
-                                if (!inspectorRoot.hasDetail || LibraryController.readOnly) return
+                                if (renamingCommitGuard || !LibraryController.libraryOpen || LibraryController.readOnly) return
+                                const targetId = editingAssetId
+                                if (targetId.length === 0) return
+                                const origName = editingOrigName
                                 const next = text.trim()
-                                if (next.length > 0 && next !== String(inspectorRoot.detail.fileName)) {
-                                    AssetContextController.renameSingle(inspectorRoot.detailId, next)
-                                } else {
-                                    text = String(inspectorRoot.detail.fileName)
+                                renamingCommitGuard = true
+                                editingAssetId = ""
+                                editingOrigName = ""
+                                Qt.callLater(() => { inlineTitleInput.renamingCommitGuard = false })
+                                if (next.length > 0 && next !== origName) {
+                                    AssetContextController.renameSingle(targetId, next)
+                                } else if (inspectorRoot.hasDetail && inspectorRoot.detailId === targetId) {
+                                    text = origName
                                 }
                             }
                             onAccepted: {
@@ -255,9 +278,14 @@ Item {
                             }
                             onEditingFinished: commitInlineRename()
                             Keys.onEscapePressed: (ev) => {
-                                if (inspectorRoot.hasDetail) text = String(inspectorRoot.detail.fileName)
+                                renamingCommitGuard = true
+                                const origName = editingOrigName
+                                editingAssetId = ""
+                                editingOrigName = ""
+                                if (inspectorRoot.hasDetail) text = String(inspectorRoot.detail.fileName || origName)
                                 focus = false
                                 AppShellController.requestCanvasFocus()
+                                Qt.callLater(() => { inlineTitleInput.renamingCommitGuard = false })
                                 ev.accepted = true
                             }
                         }
@@ -326,6 +354,9 @@ Item {
 
                     MTextField {
                         id: urlInput
+                        property string editingAssetId: ""
+                        property string editingOrigUrl: ""
+                        property bool urlCommitGuard: false
                         fieldHeight: 28; radius: Theme.radiusSm; bgColor: Theme.bgInput
                         focusBorderColor: Theme.accentRing; textColor: Theme.syntaxText
                         monospace: true; fontSize: Theme.fontSizeXs; readOnly: LibraryController.readOnly
@@ -335,13 +366,68 @@ Item {
                             value: inspectorRoot.hasDetail && inspectorRoot.detail.sourceUrl ? String(inspectorRoot.detail.sourceUrl) : ""
                             when: !urlInput.inputFocused; restoreMode: Binding.RestoreNone
                         }
-                        onAccepted: { OrganizeController.updateSourceUrl(inspectorRoot.detailId, urlInput.text); urlInput.inputItem.focus = false }
+                        onInputFocusedChanged: {
+                            if (inputFocused && inspectorRoot.hasDetail && !LibraryController.readOnly) {
+                                editingAssetId = inspectorRoot.detailId
+                                editingOrigUrl = inspectorRoot.detail.sourceUrl ? String(inspectorRoot.detail.sourceUrl) : ""
+                            } else if (!inputFocused && !urlCommitGuard) {
+                                editingAssetId = ""
+                                editingOrigUrl = ""
+                            }
+                        }
+                        function commitSourceUrl(): void {
+                            if (urlCommitGuard || !LibraryController.libraryOpen || LibraryController.readOnly) return
+                            const targetId = editingAssetId
+                            if (targetId.length === 0) return
+                            const origUrl = editingOrigUrl
+                            const next = urlInput.text.trim()
+                            urlCommitGuard = true
+                            editingAssetId = ""
+                            editingOrigUrl = ""
+                            Qt.callLater(() => { urlInput.urlCommitGuard = false })
+                            if (next !== origUrl) {
+                                OrganizeController.updateSourceUrl(targetId, next)
+                            }
+                        }
+                        onAccepted: { urlInput.commitSourceUrl(); urlInput.inputItem.focus = false }
+                        onEditingFinished: urlInput.commitSourceUrl()
+                        onEscapePressed: {
+                            urlInput.urlCommitGuard = true
+                            const origUrl = urlInput.editingOrigUrl
+                            urlInput.editingAssetId = ""
+                            urlInput.editingOrigUrl = ""
+                            urlInput.text = (inspectorRoot.hasDetail && inspectorRoot.detail.sourceUrl) ? String(inspectorRoot.detail.sourceUrl) : origUrl
+                            urlInput.inputItem.focus = false
+                            AppShellController.requestCanvasFocus()
+                            Qt.callLater(() => { urlInput.urlCommitGuard = false })
+                        }
                     }
                     MIconButton {
                         objectName: "inspectorOpenSourceUrlBtn"
                         visible: inspectorRoot.hasDetail && inspectorRoot.detail.sourceUrl && String(inspectorRoot.detail.sourceUrl).length > 0
                         iconName: "globe"; iconSize: 14; tooltipText: "打开链接"; buttonSize: 26; circular: true
-                        onClicked: Qt.openUrlExternally(String(inspectorRoot.detail.sourceUrl))
+                        onClicked: {
+                            const rawUrl = String((inspectorRoot.detail && inspectorRoot.detail.sourceUrl) || "").trim()
+                            if (!inspectorRoot.isSafeHttpUrl(rawUrl)) {
+                                AppShellController.showToast("已拦截非网页链接（仅支持 http:// 或 https://）", "warn")
+                                return
+                            }
+                            Qt.openUrlExternally(rawUrl)
+                        }
+                    }
+                    Connections {
+                        target: OrganizeController
+                        function onDetailChanged(): void {
+                            const activeId = OrganizeController.activeDetailAssetId
+                            if (inlineTitleInput.activeFocus && inlineTitleInput.editingAssetId.length > 0 && activeId !== inlineTitleInput.editingAssetId) {
+                                inlineTitleInput.commitInlineRename()
+                                inlineTitleInput.focus = false
+                            }
+                            if (urlInput.inputFocused && urlInput.editingAssetId.length > 0 && activeId !== urlInput.editingAssetId) {
+                                urlInput.commitSourceUrl()
+                                urlInput.inputItem.focus = false
+                            }
+                        }
                     }
                 }
             }

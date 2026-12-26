@@ -28,6 +28,14 @@ const METHOD_DEFLATE: u16 = 8;
 const U32_MAX_U64: u64 = 0xFFFF_FFFF;
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 const MAX_CD_BYTES: u64 = 512 * 1024 * 1024;
+/// 元数据 JSON 条目（如 `manifest.json`）读取上限（64 MiB）。
+pub const MAX_JSON_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+/// `read_entry_bytes` 初始预分配封顶（1 MiB），防止伪造超大 `uncomp_size` 瞬时耗尽内存。
+const MAX_PREALLOC_BYTES: u64 = 1024 * 1024;
+/// 单条目流式解压默认上限（4 GiB），阻断高压缩比单文件 Zip Bomb。
+pub const MAX_SINGLE_EXTRACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// 整包累计流式解压默认预算（32 GiB），阻断多条目组合型 Zip Bomb。
+pub const MAX_ARCHIVE_EXTRACT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 struct CentralEntry {
     name: Vec<u8>,
@@ -420,6 +428,9 @@ pub struct ZipReader {
     file: File,
     file_len: u64,
     entries: HashMap<String, ZipEntryInfo>,
+    extracted_total_bytes: u64,
+    max_single_extract_bytes: u64,
+    max_total_extract_bytes: u64,
 }
 
 impl ZipReader {
@@ -469,7 +480,7 @@ impl ZipReader {
                 .map_err(|e| io_err("读取 ZIP64 Locator 失败", e))?;
             if read_u32_le(&loc, 0) == SIG_Z64_LOC {
                 let z64_off = read_u64_le(&loc, 8);
-                if z64_off + 56 > eocd_abs - 20 {
+                if z64_off.checked_add(56).is_none_or(|end| end > eocd_abs - 20) {
                     return Err(MiaoError::InvalidArgs("损坏的 .miaopack（ZIP64 偏移越界）".into()));
                 }
                 let mut z64 = [0u8; 56];
@@ -542,7 +553,20 @@ impl ZipReader {
             cursor = next_cursor;
         }
 
-        Ok(Self { file, file_len, entries })
+        Ok(Self {
+            file,
+            file_len,
+            entries,
+            extracted_total_bytes: 0,
+            max_single_extract_bytes: MAX_SINGLE_EXTRACT_BYTES,
+            max_total_extract_bytes: MAX_ARCHIVE_EXTRACT_BYTES,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_extract_limits(&mut self, max_single_bytes: u64, max_total_bytes: u64) {
+        self.max_single_extract_bytes = max_single_bytes;
+        self.max_total_extract_bytes = max_total_bytes;
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -553,28 +577,30 @@ impl ZipReader {
         self.entries.get(name)
     }
 
-    /// 读取单个条目全部字节到内存（带最大解压字节上限防 Zip Bomb，自动校验 CRC-32）。
+    /// 读取单个条目全部字节到内存（带最大解压字节上限防 Zip Bomb，初始预分配封顶 1 MiB 按流扩容，自动校验 CRC-32）。
     pub fn read_entry_bytes(&mut self, name: &str, max_bytes: u64) -> MiaoResult<Vec<u8>> {
+        let effective_max = max_bytes.min(MAX_JSON_ENTRY_BYTES);
         let info = self
             .entries
             .get(name)
             .cloned()
             .ok_or_else(|| MiaoError::InvalidArgs(format!("素材包缺少条目：{name}")))?;
-        if info.uncomp_size > max_bytes {
+        if info.uncomp_size > effective_max {
             return Err(MiaoError::InvalidArgs(format!(
-                "素材包条目 {name} 超过允许体积上限（{} > {max_bytes}）",
+                "素材包条目 {name} 超过允许体积上限（{} > {effective_max}）",
                 info.uncomp_size
             )));
         }
-        let mut out = Vec::with_capacity(info.uncomp_size as usize);
-        let (written, _) = self.stream_entry(&info, name, max_bytes, &mut out)?;
+        let prealloc = info.uncomp_size.min(effective_max).min(MAX_PREALLOC_BYTES) as usize;
+        let mut out = Vec::with_capacity(prealloc);
+        let (written, _) = self.stream_entry(&info, name, effective_max, &mut out)?;
         if written != info.uncomp_size {
             return Err(MiaoError::InvalidArgs(format!("素材包条目 {name} 长度不匹配")));
         }
         Ok(out)
     }
 
-    /// 将单个条目流式解压/提取到 `out`，同步计算并校验 CRC-32，返回 `(写入字节数, BLAKE3 十六进制)`。
+    /// 将单个条目流式解压/提取到 `out`（受单条目与整包解压字节上限守卫防 Zip Bomb），同步计算并校验 CRC-32，返回 `(写入字节数, BLAKE3 十六进制)`。
     pub fn extract_entry_to_writer(
         &mut self,
         name: &str,
@@ -585,7 +611,28 @@ impl ZipReader {
             .get(name)
             .cloned()
             .ok_or_else(|| MiaoError::InvalidArgs(format!("素材包缺少条目：{name}")))?;
-        self.stream_entry(&info, name, info.uncomp_size, out)
+        if info.uncomp_size > self.max_single_extract_bytes {
+            return Err(MiaoError::InvalidArgs(format!(
+                "素材包条目 {name} 解压体积超过单文件安全上限（{} > {}）",
+                info.uncomp_size, self.max_single_extract_bytes
+            )));
+        }
+        let remaining_budget = self
+            .max_total_extract_bytes
+            .saturating_sub(self.extracted_total_bytes);
+        if info.uncomp_size > remaining_budget {
+            return Err(MiaoError::InvalidArgs(format!(
+                "素材包累计解压体积超过安全预算上限（{}）",
+                self.max_total_extract_bytes
+            )));
+        }
+        let cap = info
+            .uncomp_size
+            .min(self.max_single_extract_bytes)
+            .min(remaining_budget);
+        let (written, hash) = self.stream_entry(&info, name, cap, out)?;
+        self.extracted_total_bytes = self.extracted_total_bytes.saturating_add(written);
+        Ok((written, hash))
     }
 
     fn stream_entry(

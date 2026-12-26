@@ -219,9 +219,12 @@
   function loadSettings() {
     api.storageGet(DEFAULT_SETTINGS).then((cfg) => {
       settings = Object.assign({}, DEFAULT_SETTINGS, cfg || {});
-      if (!settings.hoverBadgeEnabled && badgeBtn) {
-        clearBadgeTimers();
-        badgeBtn.style.display = "none";
+      if (!settings.hoverBadgeEnabled) {
+        hoveredImg = null;
+        if (badgeBtn) {
+          clearBadgeTimers();
+          badgeBtn.style.display = "none";
+        }
       }
     }).catch(() => {});
   }
@@ -231,9 +234,12 @@
     for (const [k, v] of Object.entries(changes || {})) {
       settings[k] = v.newValue;
     }
-    if (!settings.hoverBadgeEnabled && badgeBtn) {
-      clearBadgeTimers();
-      badgeBtn.style.display = "none";
+    if (!settings.hoverBadgeEnabled) {
+      hoveredImg = null;
+      if (badgeBtn) {
+        clearBadgeTimers();
+        badgeBtn.style.display = "none";
+      }
     }
   });
 
@@ -725,6 +731,12 @@
         scheduleHideBadge();
       }, 1300);
     });
+    btn.addEventListener("mouseenter", () => {
+      if (badgeHideTimer) {
+        clearTimeout(badgeHideTimer);
+        badgeHideTimer = null;
+      }
+    });
     document.documentElement.appendChild(btn);
     badgeBtn = btn;
     return btn;
@@ -734,6 +746,7 @@
     if (badgeHideTimer) clearTimeout(badgeHideTimer);
     badgeHideTimer = setTimeout(() => {
       badgeHideTimer = null;
+      hoveredImg = null;
       if (badgeBtn) badgeBtn.style.display = "none";
     }, 240);
   }
@@ -762,8 +775,21 @@
   document.addEventListener(
     "mouseout",
     (e) => {
-      if (!settings.hoverBadgeEnabled || !badgeBtn) return;
-      if (e.target && e.target.tagName === "IMG") scheduleHideBadge();
+      if (e.target && e.target.tagName === "IMG") {
+        if (!settings.hoverBadgeEnabled || !badgeBtn || badgeBtn.style.display === "none") {
+          if (hoveredImg === e.target) hoveredImg = null;
+          return;
+        }
+        if (e.relatedTarget === badgeBtn || (badgeBtn.contains && badgeBtn.contains(e.relatedTarget))) {
+          return;
+        }
+        scheduleHideBadge();
+      } else if (badgeBtn && (e.target === badgeBtn || (badgeBtn.contains && badgeBtn.contains(e.target)))) {
+        if (e.relatedTarget === hoveredImg || (badgeBtn.contains && badgeBtn.contains(e.relatedTarget))) {
+          return;
+        }
+        scheduleHideBadge();
+      }
     },
     true
   );

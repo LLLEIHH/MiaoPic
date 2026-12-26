@@ -193,6 +193,90 @@ private slots:
         library.shutdown();
         engine.shutdown();
     }
+
+    void indexedLibraryReplaceFolderSkipsUnreachableOfflineFiles() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString fixturePng = findFixturePng();
+        QVERIFY(!fixturePng.isEmpty());
+
+        const QString cfgDir = tmp.filePath(QStringLiteral("cfg-idx"));
+        const QString idxDir = tmp.filePath(QStringLiteral("indexed-root"));
+        const QString f1Dir = QDir(idxDir).filePath(QStringLiteral("FolderA"));
+        const QString f2Dir = QDir(idxDir).filePath(QStringLiteral("FolderB"));
+        QVERIFY(QDir().mkpath(f1Dir));
+        QVERIFY(QDir().mkpath(f2Dir));
+        const QString fileInF1 = QDir(f1Dir).filePath(QStringLiteral("offline_case.png"));
+        QVERIFY(QFile::copy(fixturePng, fileInF1));
+
+        miaopic::AppShellController shell(nullptr);
+        shell.initialize(cfgDir);
+        miaopic::EngineController engine(nullptr);
+        QVERIFY(engine.initialize());
+        miaopic::MediaRegistry registry(nullptr);
+        registry.setCacheRoot(tmp.filePath(QStringLiteral("cache-idx")));
+        miaopic::LibraryController library(nullptr);
+        library.initialize(&engine, &registry, &shell, cfgDir, false);
+        miaopic::ImportController importer(nullptr);
+        importer.initialize(&engine, &library, &shell);
+        miaopic::OrganizeController organize(nullptr);
+        organize.initialize(&engine, &library, &shell);
+        miaopic::BoardController board(nullptr);
+        board.initialize(&engine, &library, &registry, &shell);
+        miaopic::SyncController sync(nullptr);
+        sync.initialize(&engine, &library, &board, &registry, &shell, cfgDir);
+
+        QObject::connect(&sync, &miaopic::SyncController::indexedRootInitialized, &importer,
+                         [&importer](const QString&) { importer.rescanIndexedLibrary(false); });
+
+        sync.createIndexedLibrary(idxDir);
+        QTRY_VERIFY_WITH_TIMEOUT(library.libraryOpen(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.countAll(), 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(library.flatFolders().size() >= 2, 5000);
+
+        QString f1Id;
+        QString f2Id;
+        for (const QVariant& v : library.flatFolders()) {
+            const QVariantMap m = v.toMap();
+            if (m.value(QStringLiteral("name")).toString() == QStringLiteral("FolderA")) {
+                f1Id = m.value(QStringLiteral("id")).toString();
+            } else if (m.value(QStringLiteral("name")).toString() == QStringLiteral("FolderB")) {
+                f2Id = m.value(QStringLiteral("id")).toString();
+            }
+        }
+        QVERIFY(!f1Id.isEmpty() && !f2Id.isEmpty());
+        const QString assetId = library.cardAssetIdForIndex(0);
+        QVERIFY(!assetId.isEmpty());
+
+        // [P2-09] 停监听并模拟文件临时离线不可达，执行 replace 单目录归类不应将数据库归属强写到未迁移的 FolderB
+        library.stopAllWatchers();
+        const QString parkedPath = tmp.filePath(QStringLiteral("parked_offline.png"));
+        QVERIFY(QFile::rename(fileInF1, parkedPath));
+
+        QSignalSpy mutSpy(&organize, &miaopic::OrganizeController::mutationCompleted);
+        organize.assignFolders({assetId}, {f2Id}, QStringLiteral("replace"));
+        QTRY_COMPARE_WITH_TIMEOUT(mutSpy.count(), 1, 5000);
+
+        organize.loadAssetDetail(assetId);
+        QTRY_COMPARE_WITH_TIMEOUT(
+            organize.activeDetail().value(QStringLiteral("id")).toString(), assetId, 5000);
+        const QVariantList assigned =
+            organize.activeDetail().value(QStringLiteral("folders")).toList();
+        bool stillInF1 = false;
+        bool wronglyInF2 = false;
+        for (const QVariant& fv : assigned) {
+            const QString fid = fv.toMap().value(QStringLiteral("id")).toString();
+            if (fid == f1Id) stillInF1 = true;
+            if (fid == f2Id) wronglyInF2 = true;
+        }
+        QVERIFY(stillInF1);
+        QVERIFY(!wronglyInF2);
+
+        QVERIFY(QFile::rename(parkedPath, fileInF1));
+        library.shutdown();
+        engine.shutdown();
+    }
 };
 
 QTEST_MAIN(SyncLibraryTest)

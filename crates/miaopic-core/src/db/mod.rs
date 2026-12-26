@@ -49,8 +49,9 @@ pub use conn::{Db, OpenMode};
 pub use lock::{LibraryLock, LockOwner};
 pub use migrate::{migrate, MigrationReport, CURRENT_SCHEMA_VERSION};
 pub use query::{
-    count_assets, folder_tree, library_info, query_assets, AssetCard, AssetQuery, FolderNode,
-    LibraryInfo, SortField, SortOrder, TagMatchMode,
+    count_assets, folder_tree, library_info, query_assets, query_assets_by_ids,
+    query_assets_by_ids_filtered, AssetCard, AssetQuery, FolderNode, LibraryInfo, SortField,
+    SortOrder, TagMatchMode,
 };
 pub use smart_folders::SmartFolder;
 pub use tags::{

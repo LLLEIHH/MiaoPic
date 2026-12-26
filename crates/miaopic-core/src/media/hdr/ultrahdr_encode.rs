@@ -87,8 +87,30 @@ pub fn encode_ultrahdr_jpeg(
         alternate_hdr_headroom: max_boost,
     };
 
-    let (gainmap, meta) = compute_gainmap(&hdr_buf, &sdr_buf, &config, Unstoppable)
+    let (gainmap, mut meta) = compute_gainmap(&hdr_buf, &sdr_buf, &config, Unstoppable)
         .map_err(|e| MiaoError::DecodeFailed(format!("ultrahdr-core 计算增益图失败: {e}")))?;
+
+    // `ultrahdr-core` 对增益图像素编码时固定按 `[ln(config.min_boost), ln(config.max_boost)]` 归一化至 0..=255，
+    // 但返回的 `GainMapMetadata` 却填入实测极值 `actual_min_boost..actual_max_boost`（暗调下甚至出现 min > max 倒挂）。
+    // 此处强制对齐像素量化实际采用的对数上下界，确保 XMP 与 ISO 21496-1 APP2 解码增益精确无损且恒有 min <= max。
+    let quant_min_log2 = f64::from(config.min_boost.max(1e-6)).log2();
+    let quant_max_log2 = f64::from(config.max_boost.max(config.min_boost).max(1e-6))
+        .log2()
+        .max(quant_min_log2);
+    for ch in &mut meta.channels {
+        ch.min = quant_min_log2;
+        ch.max = quant_max_log2;
+    }
+    meta.base_hdr_headroom = f64::from(config.base_hdr_headroom.max(1e-6)).log2();
+    meta.alternate_hdr_headroom = f64::from(
+        config
+            .alternate_hdr_headroom
+            .max(config.max_boost)
+            .max(config.base_hdr_headroom)
+            .max(1e-6),
+    )
+    .log2()
+    .max(meta.base_hdr_headroom);
 
     let gm_quality = quality.clamp(70, 95);
     let gm_jpeg = encode_gainmap_jpeg(&gainmap, &meta, gm_quality)?;
@@ -122,7 +144,6 @@ fn encode_gainmap_jpeg(
     );
     let mut buf = Vec::new();
     let mut enc = Encoder::new(&mut buf, quality);
-    enc.set_optimized_huffman_tables(true);
 
     let xmp = build_gainmap_xmp_segment(meta);
     enc.add_app_segment(1, xmp)
@@ -163,7 +184,6 @@ fn encode_primary_jpeg(
 
     let mut primary = Vec::new();
     let mut enc = Encoder::new(&mut primary, quality);
-    enc.set_optimized_huffman_tables(true);
     if let Some(icc) = sdr_icc.filter(|b| !b.is_empty()) {
         enc.add_icc_profile(icc)
             .map_err(|e| MiaoError::DecodeFailed(format!("写入 UltraHDR 主图 ICC 失败: {e}")))?;
@@ -261,4 +281,100 @@ fn patch_mpf_offsets(primary: &mut [u8], gm_byte_len: usize) -> MiaoResult<()> {
     let patched = build_mpf_payload(primary_len, gm_len, gm_rel_off);
     primary[seg_start + 4..seg_start + 4 + MPF_PAYLOAD_LEN].copy_from_slice(&patched);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::convert_encode::scale_hdr_exposure_in_place;
+    use crate::media::hdr::ultrahdr::decode_ultrahdr_linear;
+    use crate::media::hdr::ultrahdr_meta::locate_gain_map;
+    use crate::media::hdr::HdrKind;
+
+    #[test]
+    fn ultrahdr_gainmap_metadata_aligns_with_quantization_range_and_preserves_peak() {
+        // 容器 max_nits = 10000 (config.max_boost = 16.0 => log2 = 4.0)，实际最亮区为 4.0x (812 nits)
+        let (w, h) = (32u32, 32u32);
+        let mut rgba16f = Vec::with_capacity((w * h * 4) as usize);
+        let mut sdr_rgba = Vec::with_capacity((w * h * 4) as usize);
+        let one = f16::from_f32(1.0).to_bits();
+        let four = f16::from_f32(4.0).to_bits();
+        for _y in 0..h {
+            for x in 0..w {
+                let v = if x < w / 2 { one } else { four };
+                rgba16f.extend_from_slice(&[v, v, v, one]);
+                sdr_rgba.extend_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let hdr = HdrLinearImage {
+            width: w,
+            height: h,
+            kind: HdrKind::DisplayPQ,
+            color_space: LinearColorSpace::ScRgb,
+            rgba16f,
+            bit_depth: 10,
+            max_nits: 10_000.0,
+            profile_label: "PQ".into(),
+        };
+        let sdr = DecodedImage::new_opaque(w, h, sdr_rgba).unwrap();
+
+        let jpg = encode_ultrahdr_jpeg(&hdr, &sdr, 95, None, false).unwrap();
+        let (params, _) = locate_gain_map(&jpg).expect("应能解析出 GainMap 元数据");
+        assert!(
+            (params.gain_map_min[0] - 0.0).abs() < 1e-4,
+            "gain_map_min 应为 0.0: {:?}",
+            params.gain_map_min
+        );
+        assert!(
+            (params.gain_map_max[0] - 4.0).abs() < 1e-3,
+            "gain_map_max 必须对齐量化上限 log2(16)=4.0，而非被实测峰值压低为 2.0: {:?}",
+            params.gain_map_max
+        );
+
+        let decoded = decode_ultrahdr_linear(&jpg, 1.0)
+            .unwrap()
+            .expect("应成功解码线性 UltraHDR");
+        let right_idx = ((16 * w + 24) * 4) as usize;
+        let reconstructed = f16::from_bits(decoded.rgba16f[right_idx]).to_f32();
+        assert!(
+            (reconstructed - 4.0).abs() < 0.25,
+            "右半区 4.0x (812 nits) 高光往返后不应塌缩为 ~2.0x，实际 {reconstructed}"
+        );
+    }
+
+    #[test]
+    fn dark_hdr_scene_never_emits_inverted_gainmap_min_gt_max_and_exposure_scales_hdr() {
+        let (w, h) = (16u32, 16u32);
+        let half_val = f16::from_f32(0.5).to_bits();
+        let one = f16::from_f32(1.0).to_bits();
+        let mut hdr = HdrLinearImage {
+            width: w,
+            height: h,
+            kind: HdrKind::SceneLinear,
+            color_space: LinearColorSpace::ScRgb,
+            rgba16f: [half_val, half_val, half_val, one].repeat((w * h) as usize),
+            bit_depth: 16,
+            max_nits: 600.0,
+            profile_label: "Linear".into(),
+        };
+        let sdr = DecodedImage::new_opaque(w, h, [255u8; 4].repeat((w * h) as usize)).unwrap();
+
+        // 全部像素 hdr(0.5) < sdr(1.0)，绝不允许出现 GainMapMin > GainMapMax 倒挂
+        let jpg = encode_ultrahdr_jpeg(&hdr, &sdr, 90, None, false).unwrap();
+        let (params, _) = locate_gain_map(&jpg).expect("应能解析暗调 UltraHDR 元数据");
+        for c in 0..3 {
+            assert!(
+                params.gain_map_min[c] <= params.gain_map_max[c],
+                "通道 {c} 出现 GainMapMin > GainMapMax 倒挂: min={}, max={}",
+                params.gain_map_min[c],
+                params.gain_map_max[c]
+            );
+        }
+
+        // 验证 +2 EV 曝光同步缩放线性辐射值 (0.5 * 4 = 2.0) 与峰值亮度
+        scale_hdr_exposure_in_place(&mut hdr, 2.0);
+        let scaled_r = f16::from_bits(hdr.rgba16f[0]).to_f32();
+        assert!((scaled_r - 2.0).abs() < 1e-3, "+2 EV 后 0.5 应缩放至 2.0，实际 {scaled_r}");
+        assert!((hdr.max_nits - 2400.0).abs() < 1.0);
+    }
 }

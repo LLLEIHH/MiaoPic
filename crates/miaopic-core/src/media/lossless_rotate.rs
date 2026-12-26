@@ -6,7 +6,9 @@ use crate::error::{MiaoError, MiaoResult};
 use crate::media::decode::{extract_exif_orientation, for_each_jpeg_marker};
 use crate::media::format::ImageFormat;
 
-use super::lossless_ops::{assemble_webp_riff, ensure_webp_vp8x, parse_webp_chunks};
+use super::lossless_ops::{
+    assemble_webp_riff, ensure_webp_vp8x, parse_webp_chunks, webp_chunks_dimensions,
+};
 
 /// 顺时针旋转角度（标准化为 0/90/180/270）在二面体群 $D_4$ 上与当前 EXIF Orientation（1..=8）复合。
 pub fn compose_exif_orientation(current: u16, rotate_cw_deg: i32) -> u16 {
@@ -115,11 +117,18 @@ fn patch_tiff_orientation_inplace(tiff: &mut [u8], new_orientation: u16) -> bool
     let Some(ifd_off) = rd32(tiff, 4).map(|v| v as usize) else { return false };
     let Some(count) = rd16(tiff, ifd_off).map(|c| (c as usize).min(256)) else { return false };
     for idx in 0..count {
-        let base = ifd_off + 2 + idx * 12;
-        if base + 12 > tiff.len() {
+        let Some(base) = ifd_off.checked_add(2).and_then(|v| v.checked_add(idx * 12)) else {
+            break;
+        };
+        if base.checked_add(12).is_none_or(|end| end > tiff.len()) {
             break;
         }
         if rd16(tiff, base) == Some(0x0112) {
+            // Orientation 必须为单元素内联条目（count == 1）；若 count > 1（尤其 SHORT count > 2 或 LONG count > 1），
+            // base + 8..base + 12 存储的是外部值区偏移指针而非内联值，必须拒绝原地盲写以防破坏 TIFF 结构。
+            if rd32(tiff, base + 4) != Some(1) {
+                return false;
+            }
             match rd16(tiff, base + 2) {
                 Some(3) => {
                     let bytes = if little {
@@ -254,23 +263,97 @@ fn rewrite_png_orientation(bytes: &[u8], next_orient: u16) -> MiaoResult<Vec<u8>
 }
 
 fn rewrite_webp_orientation(bytes: &[u8], next_orient: u16) -> MiaoResult<Vec<u8>> {
-    let (w, h) = crate::media::router::webp_dimensions(bytes).unwrap_or((1, 1));
     let mut chunks = parse_webp_chunks(bytes)?;
+    let (w, h) = webp_chunks_dimensions(&chunks)
+        .or_else(|| crate::media::router::webp_dimensions(bytes))
+        .ok_or_else(|| {
+            MiaoError::DecodeFailed("WebP 缺少有效图像块，无法提取真实画布尺寸".into())
+        })?;
     let mut patched_exif = false;
     for (fourcc, data) in &mut chunks {
         if fourcc == b"EXIF" {
             let prefix_len = if data.starts_with(b"Exif\0\0") { 6 } else { 0 };
             if !patch_tiff_orientation_inplace(&mut data[prefix_len..], next_orient) {
                 return Err(MiaoError::UnsupportedFormat(
-                    "WebP 现有 EXIF 缺少 Orientation (0x0112) 标签，拒绝整块覆盖以保护原有元数据".into(),
+                    "WebP 现有 EXIF 缺少合法内联 Orientation (0x0112) 标签，拒绝整块覆盖以保护原有元数据".into(),
                 ));
             }
             patched_exif = true;
         }
     }
-    ensure_webp_vp8x(&mut chunks, w, h, 0x08);
     if !patched_exif {
         chunks.push((*b"EXIF", build_minimal_exif_tiff(next_orient)));
     }
+    ensure_webp_vp8x(&mut chunks, w, h, 0x08);
     Ok(assemble_webp_riff(&chunks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::decode;
+    use crate::media::lossless_ops::inject_webp_icc;
+
+    #[test]
+    fn patch_tiff_orientation_rejects_out_of_line_count_gt_1_pointer() {
+        // 构造 count = 3 的 SHORT (type = 3) Orientation 条目，其 base+8..base+12 存放指向偏移 26 的指针
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Tag Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // Type SHORT
+        tiff.extend_from_slice(&3u32.to_le_bytes()); // Count = 3 (out-of-line: 6 bytes > 4)
+        tiff.extend_from_slice(&26u32.to_le_bytes()); // Value offset = 26
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // Next IFD = 0 (offset 22..26)
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // Actual value[0] = 1 at offset 26
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+
+        let snapshot = tiff.clone();
+        assert_eq!(decode::parse_tiff_orientation(&tiff), Some(1));
+        assert!(
+            !patch_tiff_orientation_inplace(&mut tiff, 6),
+            "count > 1 的外置偏移条目必须拒绝原地覆写"
+        );
+        assert_eq!(tiff, snapshot, "拒绝原地修补时不得篡改原始偏移指针字节");
+    }
+
+    #[test]
+    fn webp_lossless_rotate_and_icc_inject_handle_leading_junk_and_short_vp8x() {
+        // 生成 16x8 无损 WebP（左上红、其余蓝），前置一个 JUNK 辅助块验证不回退 (1, 1) 画布
+        let (w, h) = (16u32, 8u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 80, 220, 255]);
+        }
+        rgba[0..4].copy_from_slice(&[250, 10, 10, 255]);
+        let raw_webp = webp::Encoder::from_rgba(&rgba, w, h).encode_lossless().to_vec();
+
+        let mut chunks = parse_webp_chunks(&raw_webp).unwrap();
+        chunks.insert(0, (*b"JUNK", vec![0xAA; 6]));
+        let with_junk = assemble_webp_riff(&chunks);
+        assert_eq!(crate::media::router::webp_dimensions(&with_junk), Some((16, 8)));
+
+        // 无损顺时针旋转 90° 后必须可被 libwebp 正常解码，且旋转后尺寸变为 8x16
+        let rotated = lossless_rotate_orientation(ImageFormat::WebP, &with_junk, 90).unwrap();
+        let decoded = decode::decode(ImageFormat::WebP, &rotated).unwrap();
+        assert_eq!((decoded.width, decoded.height), (8, 16));
+
+        // 构造含截断 VP8X (< 10 字节) 且位于非首块的输入，验证 inject_webp_icc 规范化首块 10 字节 VP8X + 次块 ICCP
+        let mut bad_vp8x_chunks = parse_webp_chunks(&raw_webp).unwrap();
+        bad_vp8x_chunks.insert(0, (*b"JUNK", vec![0; 4]));
+        bad_vp8x_chunks.insert(1, (*b"VP8X", vec![0x00; 4])); // 损坏短 VP8X
+        let malformed = assemble_webp_riff(&bad_vp8x_chunks);
+        let p3_icc = crate::media::hdr_export::ExportColorSpace::DisplayP3.icc_bytes();
+        let injected = inject_webp_icc(&malformed, &p3_icc, 0, 0);
+        let out_chunks = parse_webp_chunks(&injected).unwrap();
+        assert_eq!(&out_chunks[0].0, b"VP8X");
+        assert_eq!(out_chunks[0].1.len(), 10);
+        assert_ne!(out_chunks[0].1[0] & 0x20, 0, "VP8X ICC 标志位必须置位");
+        assert_eq!(&out_chunks[1].0, b"ICCP");
+        let decoded_icc = decode::decode(ImageFormat::WebP, &injected).unwrap();
+        assert_eq!((decoded_icc.width, decoded_icc.height), (16, 8));
+    }
 }

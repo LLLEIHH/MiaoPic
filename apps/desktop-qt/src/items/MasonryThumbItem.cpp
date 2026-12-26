@@ -718,7 +718,7 @@ QSGNode* MasonryThumbItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData
     }
 
     if (!root->state->tex) {
-        if (m_ready && !m_gpuLostNeedsReload) {
+        if (m_ready && !m_gpuLostNeedsReload && !m_baseInFlight && m_pendingImage.isNull()) {
             m_gpuLostNeedsReload = true;
             QMetaObject::invokeMethod(this, &MasonryThumbItem::reloadAfterGpuReset,
                                       Qt::QueuedConnection);

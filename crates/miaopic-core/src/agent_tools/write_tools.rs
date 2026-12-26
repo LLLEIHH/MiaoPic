@@ -1169,6 +1169,7 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
         }
 
         // 阶段 2：纯 SQLite 回滚放入单一 SAVEPOINT（按操作逆序 seq DESC），失败时连同阶段 1 物理重命名一并补偿回滚
+        let mut pending_empty_dirs: Vec<std::path::PathBuf> = Vec::new();
         db.conn().execute_batch("SAVEPOINT undo_action_batch;")?;
         let run_res: MiaoResult<()> = (|| {
             for op in ops.iter().rev() {
@@ -1256,6 +1257,13 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
                     undone += 1;
                 }
                 "folder_create" => {
+                    if let Ok(Some(dir)) = crate::db::indexed_fs::resolve_indexed_folder_disk_dir(
+                        db.conn(),
+                        db_path,
+                        &op.target_id,
+                    ) {
+                        pending_empty_dirs.push(dir);
+                    }
                     let _ = folders::delete(db.conn(), &op.target_id);
                     scope_set.insert("folders".to_string());
                     undone += 1;
@@ -1313,27 +1321,51 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
                     undone += 1;
                 }
                 "stack_create" => {
-                    stacks::dissolve_stack(db.conn(), &op.target_id)?;
-                    scope_set.insert("assets".to_string());
-                    undone += 1;
-                }
-                "stack_add" => {
-                    let added_ids: Vec<String> = op
-                        .after_json
-                        .get("assetIds")
-                        .and_then(Value::as_array)
-                        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                        .unwrap_or_default();
-                    if !added_ids.is_empty() {
-                        stacks::remove_assets_from_stacks(db.conn(), &added_ids)?;
-                        assets_touched.extend(added_ids);
+                    if op.before_json.get("stacks").is_some() {
+                        stacks::restore_stacks_snapshot(
+                            db.conn(),
+                            &op.before_json,
+                            Some(&op.target_id),
+                        )?;
+                    } else {
+                        stacks::dissolve_stack(db.conn(), &op.target_id)?;
                     }
                     scope_set.insert("assets".to_string());
                     undone += 1;
                 }
-                "stack_cover_update" => {
-                    if let Some(prev_cover) =
-                        op.before_json.get("coverAssetId").and_then(Value::as_str).filter(|s| !s.is_empty())
+                "stack_add" => {
+                    if op.before_json.get("stacks").is_some() {
+                        stacks::restore_stacks_snapshot(db.conn(), &op.before_json, None)?;
+                    } else {
+                        let added_ids: Vec<String> = op
+                            .after_json
+                            .get("assetIds")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                            })
+                            .unwrap_or_default();
+                        if !added_ids.is_empty() {
+                            stacks::remove_assets_from_stacks(db.conn(), &added_ids)?;
+                            assets_touched.extend(added_ids);
+                        }
+                    }
+                    scope_set.insert("assets".to_string());
+                    undone += 1;
+                }
+                "stack_remove" | "stack_dissolve" => {
+                    stacks::restore_stacks_snapshot(db.conn(), &op.before_json, None)?;
+                    scope_set.insert("assets".to_string());
+                    undone += 1;
+                }
+                "stack_cover_update" | "stack_set_cover" => {
+                    if op.before_json.get("stacks").is_some() {
+                        stacks::restore_stacks_snapshot(db.conn(), &op.before_json, None)?;
+                    } else if let Some(prev_cover) = op
+                        .before_json
+                        .get("coverAssetId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                     {
                         let _ = stacks::set_stack_cover(db.conn(), &op.target_id, prev_cover)?;
                     }
@@ -1367,7 +1399,13 @@ pub fn undo_action_batch(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolO
         })();
 
         match run_res {
-            Ok(()) => db.conn().execute_batch("RELEASE SAVEPOINT undo_action_batch;")?,
+            Ok(()) => {
+                db.conn().execute_batch("RELEASE SAVEPOINT undo_action_batch;")?;
+                for dir in pending_empty_dirs {
+                    crate::watcher::suppress_path(&dir);
+                    let _ = std::fs::remove_dir(&dir);
+                }
+            }
             Err(e) => {
                 let _ = db
                     .conn()
@@ -1511,6 +1549,8 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
         let (mut res_val, affected, op, summary) = match p.action.trim().to_ascii_lowercase().as_str() {
             "create" => {
                 let kind = crate::db::stacks::StackKind::parse(p.kind.as_deref().unwrap_or("manual"))?;
+                let before_snap =
+                    crate::db::stacks::snapshot_stacks_for_mutation(conn, &[], &p.asset_ids)?;
                 let info = crate::db::stacks::create_stack(
                     conn,
                     kind,
@@ -1521,7 +1561,7 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
                 let op = NewActionOp {
                     op_type: "stack_create".into(),
                     target_id: info.id.clone(),
-                    before_json: Value::Null,
+                    before_json: before_snap,
                     after_json: json!({ "assetIds": p.asset_ids, "title": info.title }),
                 };
                 (
@@ -1534,11 +1574,13 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
             "add" => {
                 let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| MiaoError::InvalidArgs("add 操作缺少 stackId".into()))?;
+                let before_snap =
+                    crate::db::stacks::snapshot_stacks_for_mutation(conn, &[sid], &p.asset_ids)?;
                 let info = crate::db::stacks::add_assets_to_stack(conn, sid, &p.asset_ids)?;
                 let op = NewActionOp {
                     op_type: "stack_add".into(),
                     target_id: sid.to_string(),
-                    before_json: Value::Null,
+                    before_json: before_snap,
                     after_json: json!({ "assetIds": p.asset_ids }),
                 };
                 (
@@ -1549,11 +1591,22 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
                 )
             }
             "remove" => {
+                let explicit: Vec<&str> = p
+                    .stack_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .into_iter()
+                    .collect();
+                let before_snap = crate::db::stacks::snapshot_stacks_for_mutation(
+                    conn,
+                    &explicit,
+                    &p.asset_ids,
+                )?;
                 let removed = crate::db::stacks::remove_assets_from_stacks(conn, &p.asset_ids)?;
                 let op = NewActionOp {
                     op_type: "stack_remove".into(),
                     target_id: p.stack_id.clone().unwrap_or_else(|| "batch".into()),
-                    before_json: json!({ "assetIds": p.asset_ids }),
+                    before_json: before_snap,
                     after_json: json!({ "removed": removed }),
                 };
                 (
@@ -1566,11 +1619,13 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
             "dissolve" => {
                 let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| MiaoError::InvalidArgs("dissolve 操作缺少 stackId".into()))?;
+                let before_snap =
+                    crate::db::stacks::snapshot_stacks_for_mutation(conn, &[sid], &[])?;
                 let dissolved = crate::db::stacks::dissolve_stack(conn, sid)?;
                 let op = NewActionOp {
                     op_type: "stack_dissolve".into(),
                     target_id: sid.to_string(),
-                    before_json: json!({ "stackId": sid }),
+                    before_json: before_snap,
                     after_json: json!({ "dissolved": dissolved }),
                 };
                 (
@@ -1585,18 +1640,13 @@ pub fn manage_asset_stack(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<Tool
                     .ok_or_else(|| MiaoError::InvalidArgs("set_cover 操作缺少 stackId".into()))?;
                 let cid = p.cover_asset_id.as_deref().filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| MiaoError::InvalidArgs("set_cover 操作缺少 coverAssetId".into()))?;
-                let prev_cover: Option<String> = conn
-                    .query_row(
-                        "SELECT cover_asset_id FROM asset_stacks WHERE id = ?1",
-                        [sid],
-                        |r| r.get(0),
-                    )
-                    .ok();
+                let before_snap =
+                    crate::db::stacks::snapshot_stacks_for_mutation(conn, &[sid], &[])?;
                 let info = crate::db::stacks::set_stack_cover(conn, sid, cid)?;
                 let op = NewActionOp {
-                    op_type: "stack_cover_update".into(),
+                    op_type: "stack_set_cover".into(),
                     target_id: sid.to_string(),
-                    before_json: json!({ "coverAssetId": prev_cover }),
+                    before_json: before_snap,
                     after_json: json!({ "coverAssetId": cid }),
                 };
                 (
@@ -1956,6 +2006,12 @@ mod tests {
     fn undo_action_batch_does_not_mark_undone_when_disk_rename_fails() {
         let (tmp, db_path) = setup_test_library();
         let lib_dir = tmp.path().join("lib");
+        // 索引库模式下物理重命名遇到已占用目标文件时必须报错且不误标 undone
+        pool::with_rw(&db_path, |db| {
+            db.conn().execute("UPDATE library_roots SET mode = 'indexed' WHERE id = 'r1'", [])?;
+            Ok(())
+        })
+        .unwrap();
         // 同时创建源文件 one.png 与已占用的目标冲突文件 orig.png，触发真实物理重命名失败
         std::fs::write(lib_dir.join("one.png"), b"source-bytes").unwrap();
         std::fs::write(lib_dir.join("orig.png"), b"collision-bytes").unwrap();
@@ -2003,5 +2059,99 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(batch.status, "undone");
+    }
+
+    #[test]
+    fn undo_restores_stack_dissolve_remove_and_cleans_indexed_empty_folder_and_managed_rename_keeps_cas() {
+        let (tmp, db_path) = setup_test_library();
+        let lib_dir = tmp.path().join("lib");
+        let perms = PermissionConfig {
+            approval_mode: "trust".into(),
+            ..PermissionConfig::default()
+        };
+        let ui = UiContextSnapshot {
+            desktop_online: true,
+            ..UiContextSnapshot::default()
+        };
+        let ctx = ToolContext {
+            db_path: Some(&db_path),
+            read_only: false,
+            source: ActionSource::Sidebar,
+            client_name: "Test",
+            permissions: &perms,
+            ui_context: &ui,
+            confirm_hook: None,
+            write_guard: None,
+        };
+
+        // 1) [P1-10] 托管库含点号单图重命名：保留 .png 扩展名与 CAS 物理路径，同桶不同资产改同名不冲突
+        std::fs::write(lib_dir.join("one.png"), b"cas1").unwrap();
+        std::fs::write(lib_dir.join("two.png"), b"cas2").unwrap();
+        pool::with_rw(&db_path, |db| {
+            let r1 = asset_ctx::rename_assets(db.conn(), &["a1".into()], false, "角色设定 v1.2", "", 1)?;
+            assert_eq!(r1.renamed, 1);
+            assert_eq!(r1.items[0].file_name, "角色设定 v1.2.png");
+            assert_eq!(r1.items[0].ext, "png");
+            let r2 = asset_ctx::rename_assets(db.conn(), &["a2".into()], false, "角色设定 v1.2", "", 1)?;
+            assert_eq!(r2.renamed, 1, "托管库同桶不同素材逻辑重命名为同名不得报磁盘文件冲突");
+            let rel1: String = db.conn().query_row("SELECT rel_path FROM assets WHERE id = 'a1'", [], |r| r.get(0))?;
+            assert_eq!(rel1, "one.png", "托管库物理路径必须保持不变");
+            Ok(())
+        })
+        .unwrap();
+
+        // 2) [P2-21] 素材叠 remove（触发 2 图叠自动解散）与 dissolve 的撤销均须完整恢复原叠
+        let created = manage_asset_stack(
+            &ctx,
+            json!({ "action": "create", "title": "精选组", "assetIds": ["a1", "a2"], "coverAssetId": "a2" }),
+        )
+        .unwrap();
+        let stack_id = created.data["stack"]["id"].as_str().unwrap().to_string();
+
+        let rem_out = manage_asset_stack(
+            &ctx,
+            json!({ "action": "remove", "stackId": stack_id, "assetIds": ["a2"] }),
+        )
+        .unwrap();
+        let rem_bid = rem_out.mutation.unwrap().batch_id;
+        undo_action_batch(&ctx, json!({ "batchId": rem_bid })).unwrap();
+        let restored = pool::with_ro(&db_path, |db| stacks::get_stack_info(db.conn(), &stack_id))
+            .unwrap()
+            .expect("撤销 stack_remove 后已解散的 2 图叠必须恢复");
+        assert_eq!(restored.title, "精选组");
+        assert_eq!(restored.cover_asset_id.as_deref(), Some("a2"));
+        assert_eq!(restored.item_count, 2);
+
+        let dis_out = manage_asset_stack(
+            &ctx,
+            json!({ "action": "dissolve", "stackId": stack_id }),
+        )
+        .unwrap();
+        let dis_bid = dis_out.mutation.unwrap().batch_id;
+        undo_action_batch(&ctx, json!({ "batchId": dis_bid })).unwrap();
+        let restored2 = pool::with_ro(&db_path, |db| stacks::get_stack_info(db.conn(), &stack_id))
+            .unwrap()
+            .expect("撤销 stack_dissolve 后素材叠必须完整恢复");
+        assert_eq!(restored2.item_count, 2);
+
+        // 3) [P2-21] LocalIndexed 库新建文件夹并撤销时，应同步清理刚创建的空物理目录
+        pool::with_rw(&db_path, |db| {
+            db.conn().execute("UPDATE library_roots SET mode = 'indexed' WHERE id = 'r1'", [])?;
+            crate::db::indexed_fs::persist_library_kind(
+                db.conn(),
+                crate::db::indexed_fs::LibraryKind::LocalIndexed,
+                Some("r1"),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let f_out = create_folder(&ctx, json!({ "name": "临时空目录" })).unwrap();
+        assert!(lib_dir.join("临时空目录").is_dir());
+        let f_bid = f_out.mutation.unwrap().batch_id;
+        undo_action_batch(&ctx, json!({ "batchId": f_bid })).unwrap();
+        assert!(
+            !lib_dir.join("临时空目录").exists(),
+            "索引库撤销新建空文件夹后必须同步移除磁盘空目录，防止扫盘复活"
+        );
     }
 }

@@ -503,3 +503,54 @@ fn zip_writer_rolls_back_and_truncates_on_mid_file_read_error() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn zip_reader_rejects_zip64_locator_u64_overflow_and_enforces_extract_budgets() {
+    let base = make_temp_dir("zip64_overflow_and_bomb");
+
+    // 1) 构造 100 字节含 ZIP64 Locator 且 z64_off = u64::MAX 的畸形包：Debug/Release 均须安全报错，绝不溢出 panic 或回绕
+    let overflow_zip = base.join("z64_overflow.miaopack");
+    let mut raw = vec![0u8; 100];
+    raw[58..62].copy_from_slice(&0x0706_4b50u32.to_le_bytes());
+    raw[66..74].copy_from_slice(&u64::MAX.to_le_bytes());
+    raw[78..82].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    fs::write(&overflow_zip, &raw).unwrap();
+    let err = match ZipReader::open(&overflow_zip) {
+        Ok(_) => panic!("ZIP64 偏移溢出包必须报错拒绝"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code(), crate::error::ERR_INVALID_ARGS);
+
+    // 2) 验证 read_entry_bytes 的 64 MiB JSON 硬上限以及 extract_entry_to_writer 单条目与整包累计预算拦截
+    let budget_zip = base.join("budget.miaopack");
+    let payload_a = vec![b'A'; 4096];
+    let payload_b = vec![b'B'; 4096];
+    {
+        let f = fs::File::create(&budget_zip).unwrap();
+        let mut zw = ZipWriter::create(f);
+        zw.add_deflated_bytes("blobs/a.bin", &payload_a).unwrap();
+        zw.add_deflated_bytes("blobs/b.bin", &payload_b).unwrap();
+        zw.add_deflated_bytes("manifest.json", br#"{"v":1}"#).unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut zr = ZipReader::open(&budget_zip).unwrap();
+    // 单条目上限 2048 < 4096：立即拒绝解压
+    zr.set_extract_limits(2048, 65536);
+    assert!(zr
+        .extract_entry_to_writer("blobs/a.bin", &mut Vec::new())
+        .is_err());
+
+    // 单条目允许 4096，但整包累计预算 6000：第 1 个成功，第 2 个累计超预算被拦截
+    zr.set_extract_limits(4096, 6000);
+    let mut out_a = Vec::new();
+    zr.extract_entry_to_writer("blobs/a.bin", &mut out_a).unwrap();
+    assert_eq!(out_a.len(), 4096);
+    assert!(
+        zr.extract_entry_to_writer("blobs/b.bin", &mut Vec::new())
+            .is_err(),
+        "第 2 个条目超出整包累计解压预算时必须被拦截"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

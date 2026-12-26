@@ -221,7 +221,9 @@ fn main() {
         let install_dir = exe_path.parent().map(Path::to_path_buf).unwrap_or_else(default_install_dir);
         let (state, auto_start) =
             build_gui_uninstall_state(install_dir, has_flag(&args, "--autouninstall"));
-        let _ = window::run_gui(state, exe_path, None, auto_start);
+        if window::run_gui(state, exe_path, None, auto_start).is_err() {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -235,7 +237,9 @@ fn main() {
     if let Some(v) = arg_after(&args, "--startmenu") {
         state.create_start_menu = v != "0";
     }
-    let _ = window::run_gui(state, exe_path, trailer, has_flag(&args, "--autoinstall"));
+    if window::run_gui(state, exe_path, trailer, has_flag(&args, "--autoinstall")).is_err() {
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -311,5 +315,43 @@ mod tests {
         assert!(ok_auto);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_mid_file_extraction_preserves_existing_target_binary_without_truncation() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("miaopic-inst-atomic-{nonce}"));
+        let (src_dir, dst_dir) = (root.join("src"), root.join("dst"));
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let stub_path = root.join("stub.exe");
+        fs::write(&stub_path, b"MZ_STUB").unwrap();
+        // 大于单次 64 KiB 解压分块（256 KiB），使进度回调能在文件写出中途置位 cancel
+        let new_payload: Vec<u8> = (0..262_144u32).map(|i| ((i * 31) % 251) as u8).collect();
+        fs::write(src_dir.join("MiaoPic.exe"), &new_payload).unwrap();
+        fs::write(dst_dir.join("MiaoPic.exe"), b"EXISTING_VALID_V1_BINARY").unwrap();
+
+        let out_exe = root.join("Setup.exe");
+        pack_installer(&stub_path, &src_dir, &out_exe).unwrap();
+        let trailer = read_trailer(&out_exe).unwrap().unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let res = extract_payload(&out_exe, &trailer, &dst_dir, &cancel, |p| {
+            if p.extracted_bytes > 0 {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert!(res.is_err(), "mid-file cancel must abort extraction");
+        assert_eq!(
+            fs::read(dst_dir.join("MiaoPic.exe")).unwrap(),
+            b"EXISTING_VALID_V1_BINARY",
+            "existing target binary must never be truncated on mid-file cancel"
+        );
+        assert!(
+            !dst_dir.join(".MiaoPic.exe.miaopic-inst.tmp").exists(),
+            "temporary staging file must be cleaned up on cancel"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

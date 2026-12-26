@@ -1559,6 +1559,16 @@ struct MiaoFfiResult miaopic_update_download_async(const struct MiaoEngineHandle
                                                    MiaoFfiAsyncCallback callback,
                                                    void *user_data);
 
+struct MiaoFfiResult miaopic_update_download_verified_async(const struct MiaoEngineHandle *handle,
+                                                            uint64_t request_id,
+                                                            const char *download_url,
+                                                            const char *source_mode,
+                                                            const char *dest_path,
+                                                            uint64_t expected_size,
+                                                            const char *expected_sha256,
+                                                            MiaoFfiAsyncCallback callback,
+                                                            void *user_data);
+
 /**
  * 异步在引擎 Tokio 阻塞池中为全部在线 `indexed` 根目录启动多槽目录监听（引擎拥有生命周期，彻底消除退出竞态 UAF）。
  */

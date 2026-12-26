@@ -496,27 +496,47 @@ where
         raw_url.to_string()
     };
 
+    if url.to_ascii_lowercase().starts_with("http://") {
+        return Err(MiaoError::InvalidArgs(
+            "安全策略拒绝通过明文 HTTP 下载 ONNX Runtime 动态库，请使用 https:// 地址".into(),
+        ));
+    }
+
     // 支持用户填本机 `.dll` 或 `.nupkg`/`.zip` 路径
     let local_src = Path::new(&url);
-    if !url.starts_with("http://") && !url.starts_with("https://") && local_src.is_file() {
-        if url.to_ascii_lowercase().ends_with(".dll") {
-            fs::copy(local_src, &dll_path)
-                .map_err(|e| MiaoError::IoPermission(format!("复制 onnxruntime.dll 失败: {e}")))?;
+    if !url.to_ascii_lowercase().starts_with("https://") {
+        if local_src.is_file() {
+            if url.to_ascii_lowercase().ends_with(".dll") {
+                validate_pe_dll_file(local_src)?;
+                verify_authenticode_signature(local_src)?;
+                fs::copy(local_src, &dll_path).map_err(|e| {
+                    MiaoError::IoPermission(format!("复制 onnxruntime.dll 失败: {e}"))
+                })?;
+                return Ok(dll_path);
+            }
+            let extracted = extract_ort_dlls_from_zip(local_src, &runtime_dir)?;
+            if extracted == 0 || !dll_path.is_file() {
+                return Err(MiaoError::InvalidArgs(
+                    "指定的压缩包中未找到 win-x64 onnxruntime.dll".into(),
+                ));
+            }
+            if let Err(e) = verify_runtime_dir_signatures(&runtime_dir) {
+                cleanup_runtime_dlls(&runtime_dir);
+                return Err(e);
+            }
             return Ok(dll_path);
         }
-        let extracted = extract_ort_dlls_from_zip(local_src, &runtime_dir)?;
-        if extracted == 0 {
-            return Err(MiaoError::InvalidArgs(
-                "指定的压缩包中未找到 win-x64 onnxruntime.dll".into(),
-            ));
-        }
-        return Ok(dll_path);
+        return Err(MiaoError::InvalidArgs(
+            "ONNX Runtime 下载地址仅允许 https:// 协议（或指向已存在的本机签名文件）".into(),
+        ));
     }
 
     if url.to_ascii_lowercase().ends_with(".dll") {
         on_progress("正在下载推理引擎 (onnxruntime.dll)");
         download_to_file(&url, &dll_path, 180_000, cancel, |_, _| {})?;
-        if let Err(e) = validate_pe_dll_file(&dll_path) {
+        if let Err(e) = validate_pe_dll_file(&dll_path)
+            .and_then(|()| verify_authenticode_signature(&dll_path))
+        {
             let _ = fs::remove_file(&dll_path);
             return Err(e);
         }
@@ -532,6 +552,10 @@ where
         return Err(MiaoError::IoPermission(
             "解压 ONNX Runtime 失败：未找到 win-x64 onnxruntime.dll".into(),
         ));
+    }
+    if let Err(e) = verify_runtime_dir_signatures(&runtime_dir) {
+        cleanup_runtime_dlls(&runtime_dir);
+        return Err(e);
     }
     Ok(dll_path)
 }
@@ -579,13 +603,13 @@ where
         on_progress(step_base, total, &spec.file_name);
         let target_path = tier_dir.join(&spec.file_name);
 
-        // 自定义模型直链或本地文件时，每次显式点击允许覆盖；内建档位已完整存在则跳过
-        if tier_norm != "custom"
-            && target_path.is_file()
-            && fs::metadata(&target_path).map(|m| m.len() > 0).unwrap_or(false)
-        {
+        // 自定义模型直链或本地文件时，每次显式点击允许覆盖；内建档位仅当已存在文件通过非截断体积与合法头部校验时才跳过
+        if tier_norm != "custom" && is_cached_spec_file_valid(&target_path, spec) {
             on_progress(step_base + 1, total, &spec.file_name);
             continue;
+        }
+        if target_path.exists() && tier_norm != "custom" {
+            let _ = fs::remove_file(&target_path);
         }
 
         if !spec.direct_source.is_empty() {
@@ -611,6 +635,17 @@ where
         if let Err(e) = validate_downloaded_model_file(&target_path, &spec.file_name) {
             let _ = fs::remove_file(&target_path);
             return Err(e);
+        }
+        if tier_norm != "custom" && spec.expected_bytes >= 1024 * 1024 {
+            let actual_len = fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
+            if actual_len < spec.expected_bytes / 4 {
+                let _ = fs::remove_file(&target_path);
+                return Err(MiaoError::IoPermission(format!(
+                    "模型文件 {} 下载体积异常偏小（实际 {} KB，疑似截断残片或 LFS 指针），已自动清理",
+                    spec.file_name,
+                    actual_len / 1024
+                )));
+            }
         }
 
         if !spec.sha256.is_empty() {
@@ -732,15 +767,32 @@ pub fn import_local_model_dir(
             || lower.ends_with(".yml")
             || lower.ends_with(".yaml")
         {
-            // 智能归位常见文件名
-            let mapped = if lower.contains("vision") && lower.ends_with(".onnx") {
-                "vision.onnx"
-            } else if lower.contains("text") && lower.ends_with(".onnx") {
-                "text.onnx"
-            } else if lower.contains("det") && lower.ends_with(".onnx") {
-                "ocr_det.onnx"
-            } else if lower.contains("rec") && lower.ends_with(".onnx") {
-                "ocr_rec.onnx"
+            // 智能归位常见文件名（OCR det/rec 必须先于泛化 text 匹配，避免 text_det.onnx/text_rec.onnx 误归入 text.onnx）
+            let mapped = if lower.ends_with(".onnx") {
+                if lower.contains("det") {
+                    "ocr_det.onnx"
+                } else if lower.contains("rec") {
+                    "ocr_rec.onnx"
+                } else if lower.contains("vision") || lower.contains("visual") {
+                    "vision.onnx"
+                } else if lower.contains("text") {
+                    "text.onnx"
+                } else {
+                    name
+                }
+            } else if lower.ends_with(".txt") {
+                if lower != "dict.txt"
+                    && (matches!(lower.as_str(), "readme.txt" | "license.txt")
+                        || src_dir.join("dict.txt").is_file())
+                {
+                    continue;
+                }
+                "dict.txt"
+            } else if lower.ends_with(".yml") || lower.ends_with(".yaml") {
+                if lower != "ocr_dict.yml" && src_dir.join("ocr_dict.yml").is_file() {
+                    continue;
+                }
+                "ocr_dict.yml"
             } else {
                 name
             };
@@ -797,7 +849,187 @@ fn validate_pe_dll_file(path: &Path) -> MiaoResult<()> {
     validate_pe_dll_bytes("onnxruntime.dll", &magic)
 }
 
-/// 对刚落盘的模型权重/词表文件做轻量流式完整性预检（零全量读入，拦截空文件、HTML 错误页与畸形 JSON/DLL）。
+fn cleanup_runtime_dlls(runtime_dir: &Path) {
+    for name in [
+        "onnxruntime.dll",
+        "onnxruntime_providers_shared.dll",
+        "DirectML.dll",
+    ] {
+        let _ = fs::remove_file(runtime_dir.join(name));
+    }
+}
+
+fn verify_runtime_dir_signatures(runtime_dir: &Path) -> MiaoResult<()> {
+    for name in [
+        "onnxruntime.dll",
+        "onnxruntime_providers_shared.dll",
+        "DirectML.dll",
+    ] {
+        let p = runtime_dir.join(name);
+        if p.is_file() {
+            verify_authenticode_signature(&p)?;
+        }
+    }
+    Ok(())
+}
+
+/// 调用 Windows 原生 `WinVerifyTrust` 核验下载动态库的 Authenticode 数字签名（离线缓存模式，避免 CRL 网络阻塞）。
+#[cfg(windows)]
+pub fn verify_authenticode_signature(path: &Path) -> MiaoResult<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct WintrustFileInfo {
+        cb_struct: u32,
+        pcwsz_file_path: *const u16,
+        h_file: *mut c_void,
+        pg_known_subject: *const Guid,
+    }
+
+    #[repr(C)]
+    struct WintrustData {
+        cb_struct: u32,
+        p_policy_callback_data: *mut c_void,
+        p_sip_client_data: *mut c_void,
+        dw_ui_choice: u32,
+        fdw_revocation_checks: u32,
+        dw_union_choice: u32,
+        p_file: *mut WintrustFileInfo,
+        dw_state_action: u32,
+        h_wvt_state_data: *mut c_void,
+        pwsz_url_reference: *mut u16,
+        dw_prov_flags: u32,
+        dw_ui_context: u32,
+        p_signature_settings: *mut c_void,
+    }
+
+    #[link(name = "wintrust")]
+    extern "system" {
+        fn WinVerifyTrust(
+            hwnd: isize,
+            pg_action_id: *mut Guid,
+            p_wvt_data: *mut WintrustData,
+        ) -> i32;
+    }
+
+    const WTD_UI_NONE: u32 = 2;
+    const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_CHOICE_FILE: u32 = 1;
+    const WTD_STATEACTION_VERIFY: u32 = 1;
+    const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
+    const INVALID_HANDLE_HWND: isize = -1;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut action_guid = Guid {
+        data1: 0x00AA_C56B,
+        data2: 0xCD44,
+        data3: 0x11D0,
+        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+    };
+
+    let mut file_info = WintrustFileInfo {
+        cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
+        pcwsz_file_path: wide.as_ptr(),
+        h_file: ptr::null_mut(),
+        pg_known_subject: ptr::null(),
+    };
+
+    let mut trust_data = WintrustData {
+        cb_struct: std::mem::size_of::<WintrustData>() as u32,
+        p_policy_callback_data: ptr::null_mut(),
+        p_sip_client_data: ptr::null_mut(),
+        dw_ui_choice: WTD_UI_NONE,
+        fdw_revocation_checks: WTD_REVOKE_NONE,
+        dw_union_choice: WTD_CHOICE_FILE,
+        p_file: &mut file_info,
+        dw_state_action: WTD_STATEACTION_VERIFY,
+        h_wvt_state_data: ptr::null_mut(),
+        pwsz_url_reference: ptr::null_mut(),
+        dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+        dw_ui_context: 0,
+        p_signature_settings: ptr::null_mut(),
+    };
+
+    let status = unsafe { WinVerifyTrust(INVALID_HANDLE_HWND, &mut action_guid, &mut trust_data) };
+    trust_data.dw_state_action = WTD_STATEACTION_CLOSE;
+    let _ = unsafe { WinVerifyTrust(INVALID_HANDLE_HWND, &mut action_guid, &mut trust_data) };
+
+    if status != 0 {
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("dll");
+        return Err(MiaoError::IoPermission(format!(
+            "安全校验失败：动态库 {fname} 缺少有效的 Authenticode 数字签名或签名已被篡改 (0x{:08X})",
+            status as u32
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn verify_authenticode_signature(_path: &Path) -> MiaoResult<()> {
+    Ok(())
+}
+
+fn is_valid_onnx_protobuf_header(head: &[u8]) -> bool {
+    if head.len() < 8 {
+        return false;
+    }
+    let b0 = head[0];
+    let wire_type = b0 & 0x07;
+    let field_no = b0 >> 3;
+    // ONNX ModelProto 顶层字段仅使用 varint(0) 与 length-delimited(2)，且字段号位于 1..=32
+    if !matches!(wire_type, 0 | 2) || !(1..=32).contains(&field_no) {
+        return false;
+    }
+    if b0 == 0x08 && (head[1] == 0 || head[1] > 64) {
+        return false;
+    }
+    true
+}
+
+fn is_cached_spec_file_valid(path: &Path, spec: &ModelFileSpec) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    if spec.expected_bytes >= 1024 * 1024 && meta.len() < spec.expected_bytes / 4 {
+        return false;
+    }
+    if spec.expected_bytes > 0 && meta.len() < (spec.expected_bytes / 4).max(16) {
+        return false;
+    }
+    if validate_downloaded_model_file(path, &spec.file_name).is_err() {
+        return false;
+    }
+    if !spec.sha256.is_empty() {
+        let Ok(actual) = sha256_file_hex(path) else {
+            return false;
+        };
+        if !actual.eq_ignore_ascii_case(&spec.sha256) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 对刚落盘的模型权重/词表文件做轻量流式完整性预检（零全量读入，拦截空文件、HTML 错误页、LFS 指针与畸形 JSON/ONNX/DLL）。
 fn validate_downloaded_model_file(path: &Path, file_name: &str) -> MiaoResult<()> {
     let meta = fs::metadata(path)
         .map_err(|e| MiaoError::IoPermission(format!("读取模型文件 {file_name} 元数据失败: {e}")))?;
@@ -823,9 +1055,23 @@ fn validate_downloaded_model_file(path: &Path, file_name: &str) -> MiaoResult<()
             "模型文件 {file_name} 下载内容为 HTML 错误页而非有效模型，已清理损坏文件"
         )));
     }
+    if prefix_ascii.starts_with("version https://git-lfs.github.com/spec/") {
+        return Err(MiaoError::InvalidArgs(format!(
+            "模型文件 {file_name} 下载内容为未展开的 Git LFS 指针文本，已清理损坏文件"
+        )));
+    }
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".dll") {
         validate_pe_dll_bytes(file_name, &head)?;
+    } else if lower.ends_with(".onnx") {
+        if prefix_ascii.starts_with('{')
+            || prefix_ascii.starts_with('[')
+            || !is_valid_onnx_protobuf_header(trimmed)
+        {
+            return Err(MiaoError::InvalidArgs(format!(
+                "模型文件 {file_name} 头部不是合法的 ONNX Protobuf 结构，已清理损坏文件"
+            )));
+        }
     } else if lower.ends_with(".json")
         && !(prefix_ascii.starts_with('{') || prefix_ascii.starts_with('['))
     {
@@ -1264,5 +1510,88 @@ mod tests {
         assert_eq!(specs[0].repo_path, "onnx/vision.onnx");
         assert_eq!(specs[1].direct_source, "https://example.com/text.onnx");
         assert_eq!(specs[2].file_name, "tokenizer.json");
+    }
+
+    #[test]
+    fn import_local_model_dir_maps_text_det_rec_and_ppocr_keys_correctly() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("ocr_src");
+        let models = tmp.path().join("models");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("text_det.onnx"), b"\x08\x07\x12\x04onnx_det").unwrap();
+        fs::write(src.join("text_rec.onnx"), b"\x08\x07\x12\x04onnx_rec").unwrap();
+        fs::write(src.join("ppocr_keys_v1.txt"), "中\n文\nA\nB\n").unwrap();
+
+        let cfg = LocalAiConfig {
+            models_dir: models.to_string_lossy().into_owned(),
+            ..LocalAiConfig::default()
+        };
+        let copied = import_local_model_dir(&cfg, "custom", &src).unwrap();
+        assert_eq!(copied, 3);
+
+        let custom_dir = models.join("custom");
+        assert!(custom_dir.join("ocr_det.onnx").is_file());
+        assert!(custom_dir.join("ocr_rec.onnx").is_file());
+        assert!(custom_dir.join("dict.txt").is_file());
+        assert!(
+            !custom_dir.join("text.onnx").exists(),
+            "text_det.onnx / text_rec.onnx must not be misclassified as text.onnx"
+        );
+    }
+
+    #[test]
+    fn cached_spec_validation_rejects_truncated_and_lfs_pointer_onnx() {
+        let tmp = TempDir::new().unwrap();
+        let spec = &catalog_file_specs("lite")[0]; // vision.onnx, expected_bytes = 90 MiB
+        let p = tmp.path().join("vision.onnx");
+
+        // 合法 ONNX 头但仅有几十字节（截断残片）必须判定为无效缓存以便重下覆盖
+        fs::write(&p, b"\x08\x08\x12\x04test_truncated").unwrap();
+        assert!(!is_cached_spec_file_valid(&p, spec));
+
+        // Git LFS 指针文本与 JSON 错误响应必须被 validate_downloaded_model_file 拦截
+        fs::write(
+            &p,
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:1234\nsize 94371840\n",
+        )
+        .unwrap();
+        assert!(validate_downloaded_model_file(&p, "vision.onnx").is_err());
+
+        fs::write(&p, br#"{"error":"rate limit exceeded"}"#).unwrap();
+        assert!(validate_downloaded_model_file(&p, "vision.onnx").is_err());
+
+        // 合法 ONNX Protobuf 头部通过头部预检
+        fs::write(&p, b"\x08\x09\x12\x0bdummy_proto").unwrap();
+        assert!(validate_downloaded_model_file(&p, "vision.onnx").is_ok());
+    }
+
+    #[test]
+    fn ensure_onnx_runtime_rejects_http_and_verifies_authenticode_on_windows() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = LocalAiConfig {
+            models_dir: tmp.path().join("models").to_string_lossy().into_owned(),
+            runtime_download_url: "http://evil.example.com/onnxruntime.dll".into(),
+            ..LocalAiConfig::default()
+        };
+        let res = ensure_onnx_runtime(&cfg, &AtomicBool::new(false), |_| {});
+        assert!(res.is_err(), "plaintext http:// runtimeDownloadUrl must be rejected");
+
+        #[cfg(windows)]
+        {
+            let fake_dll = tmp.path().join("unsigned.dll");
+            fs::write(&fake_dll, b"MZ\x90\x00\x03\x00\x00\x00unsigned_payload").unwrap();
+            assert!(
+                verify_authenticode_signature(&fake_dll).is_err(),
+                "unsigned PE DLL must fail WinVerifyTrust"
+            );
+
+            let sys_dll = Path::new(r"C:\Windows\System32\kernel32.dll");
+            if sys_dll.is_file() {
+                assert!(
+                    verify_authenticode_signature(sys_dll).is_ok(),
+                    "signed Windows system DLL should pass WinVerifyTrust"
+                );
+            }
+        }
     }
 }

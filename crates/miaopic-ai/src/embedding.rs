@@ -1206,6 +1206,43 @@ pub fn search_by_image_path(
     )
 }
 
+const MAX_DIRECT_IPC_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const HOST_PRESCALE_TARGET_EDGE: u32 = 512;
+
+/// 对超过 4 MiB 的原始图片字节流先行在宿主侧降采样并重编码为轻量 PNG，
+/// 防止 `48..=64 MiB` 大体积位图经 Base64 `4/3` 膨胀后突破 Worker `64 MiB` IPC 安全上限。
+fn normalize_ipc_search_image_bytes(
+    image_bytes: &[u8],
+    source_label: &str,
+) -> MiaoResult<(Vec<u8>, String)> {
+    let clean_hint = if source_label.trim().is_empty() {
+        "clipboard.png"
+    } else {
+        source_label.trim()
+    };
+    if image_bytes.len() <= MAX_DIRECT_IPC_IMAGE_BYTES {
+        return Ok((image_bytes.to_vec(), clean_hint.to_string()));
+    }
+    let (_, decoded) = miaopic_core::media::Router::decode_bytes_for_target(
+        Path::new(clean_hint),
+        image_bytes,
+        HOST_PRESCALE_TARGET_EDGE,
+    )?;
+    let mut png_out = Vec::with_capacity(256 * 1024);
+    {
+        let mut enc = png::Encoder::new(&mut png_out, decoded.width, decoded.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc
+            .write_header()
+            .map_err(|e| MiaoError::DecodeFailed(format!("编码缩放搜图缓冲失败: {e}")))?;
+        writer
+            .write_image_data(&decoded.rgba)
+            .map_err(|e| MiaoError::DecodeFailed(format!("写入缩放搜图缓冲失败: {e}")))?;
+    }
+    Ok((png_out, "prescaled_search.png".to_string()))
+}
+
 /// 通过图片字节流（剪贴板截图/编码字节）执行整图视觉搜图。
 pub fn search_by_image_bytes(
     store: &AiConfigStore,
@@ -1216,15 +1253,25 @@ pub fn search_by_image_bytes(
     current_folder_id: Option<&str>,
     limit: usize,
 ) -> MiaoResult<ImageVisualSearchResult> {
-    search_by_image_png_inner(
+    if image_bytes.is_empty() {
+        return Err(MiaoError::InvalidArgs("以图搜图输入图片内容为空".into()));
+    }
+    let (ipc_bytes, ipc_file_hint) = normalize_ipc_search_image_bytes(image_bytes, source_label)?;
+    let mut res = search_by_image_png_inner(
         store,
         db_path,
-        image_bytes,
-        source_label,
+        &ipc_bytes,
+        &ipc_file_hint,
         omni_query,
         current_folder_id,
         limit,
-    )
+    )?;
+    res.source_label = if source_label.trim().is_empty() {
+        "粘贴图片".to_string()
+    } else {
+        source_label.trim().to_string()
+    };
+    Ok(res)
 }
 
 /// 混合多轨检索（返回详细命中轨道、模型信息与回退提示，供 `?` 视觉搜图 UI 准确呈现）。
@@ -1350,32 +1397,47 @@ pub fn hybrid_semantic_search_detailed(
                     } else {
                         Some("directml")
                     };
-                    if let Ok(emb) = embed_text_local(&global_cfg.local_ai, sq, backend_override) {
-                        let raw_hits = pool::with_ro(db_path, |db| {
-                            embeddings::search_knn_cosine_track(
-                                db.conn(),
-                                EmbeddingTrack::Visual,
-                                &emb.vector,
-                                Some(&emb.model_key),
-                                candidate_set.as_ref(),
-                                None,
-                                knn_limit,
-                            )
-                        })?;
-                        let (filtered, low_conf) =
-                            filter_text_visual_hits(raw_hits, &emb.engine, vec_cap);
-                        if !filtered.is_empty() {
-                            used_visual = true;
-                            low_confidence = low_conf;
-                            if low_conf {
+                    match embed_text_local(&global_cfg.local_ai, sq, backend_override) {
+                        Ok(emb) if emb.model_key == expected_mk => {
+                            let raw_hits = pool::with_ro(db_path, |db| {
+                                embeddings::search_knn_cosine_track(
+                                    db.conn(),
+                                    EmbeddingTrack::Visual,
+                                    &emb.vector,
+                                    Some(&emb.model_key),
+                                    candidate_set.as_ref(),
+                                    None,
+                                    knn_limit,
+                                )
+                            })?;
+                            let (filtered, low_conf) =
+                                filter_text_visual_hits(raw_hits, &emb.engine, vec_cap);
+                            if !filtered.is_empty() {
+                                used_visual = true;
+                                low_confidence = low_conf;
+                                if low_conf {
+                                    notice = format!(
+                                        "未找到高度匹配的画面，已展示最接近的前 {} 张",
+                                        filtered.len()
+                                    );
+                                }
+                                engine = emb.engine;
+                                model_key = emb.model_key;
+                                visual_ids = filtered.into_iter().map(|h| h.asset_id).collect();
+                            }
+                        }
+                        Ok(emb) => {
+                            if notice.is_empty() {
                                 notice = format!(
-                                    "未找到高度匹配的画面，已展示最接近的前 {} 张",
-                                    filtered.len()
+                                    "当前文本编码模型 ({}) 与已建视觉索引模型 ({expected_mk}) 不匹配，请在 AI 设置中检查离线模型包完整性",
+                                    emb.model_key
                                 );
                             }
-                            engine = emb.engine;
-                            model_key = emb.model_key;
-                            visual_ids = filtered.into_iter().map(|h| h.asset_id).collect();
+                        }
+                        Err(e) => {
+                            if notice.is_empty() {
+                                notice = e.to_string();
+                            }
                         }
                     }
                 } else {
@@ -1761,5 +1823,45 @@ mod tests {
         assert!(hyb.used_visual);
         assert_eq!(hyb.asset_ids.len(), 559);
         assert_eq!(hyb.cards.len(), INITIAL_EMBEDDED_CARDS_CAP);
+    }
+
+    #[test]
+    fn large_50mb_image_bytes_are_prescaled_below_worker_ipc_limit() {
+        // 构造一张 > 48 MiB（约 50.3 MiB）的合法 24-bit 未压缩 BMP（4200 × 4200 × 3 = 52,920,000 B）
+        let w: u32 = 4200;
+        let h: u32 = 4200;
+        let row_bytes = (w * 3) as usize; // 12600 已按 4 字节对齐
+        let pixel_bytes = row_bytes * (h as usize);
+        let file_size = 54 + pixel_bytes;
+        assert!(
+            file_size > 48 * 1024 * 1024 && file_size <= 64 * 1024 * 1024,
+            "test image must sit in the 48..=64 MiB regression window"
+        );
+
+        let mut bmp = vec![0u8; file_size];
+        bmp[0] = b'B';
+        bmp[1] = b'M';
+        bmp[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        // 填充渐变色块确保非退化图像
+        for i in (54..file_size).step_by(3) {
+            bmp[i] = 40;
+            bmp[i + 1] = 120;
+            bmp[i + 2] = 220;
+        }
+
+        let (prescaled, hint) = normalize_ipc_search_image_bytes(&bmp, "剪贴板图片").unwrap();
+        assert_eq!(hint, "prescaled_search.png");
+        assert!(
+            prescaled.len() < 1024 * 1024,
+            "50 MiB BMP should shrink below 1 MiB PNG for safe JSON-RPC transport (got {} bytes)",
+            prescaled.len()
+        );
     }
 }

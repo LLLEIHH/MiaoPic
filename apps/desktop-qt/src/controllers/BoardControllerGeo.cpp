@@ -250,9 +250,16 @@ void BoardController::flushDirtyPatchSync() {
             ? m_boardDbPath
             : (m_libraryCtrl != nullptr ? m_libraryCtrl->currentDbPath() : QString());
     if (targetDb.isEmpty()) return;
-    if (m_libraryCtrl != nullptr && m_libraryCtrl->libraryEpoch() == m_boardLibraryEpoch &&
-        m_libraryCtrl->readOnly()) {
-        return;
+    if (m_libraryCtrl != nullptr) {
+        if (m_libraryCtrl->libraryEpoch() != m_boardLibraryEpoch) {
+            // 旧库锁已在切库成功时移交新库（开库前已通过 libraryFlushBeforeSwitchRequested 刷盘），丢弃残余脏标记避免无锁写旧库
+            m_dirty.clear();
+            m_patchPending = false;
+            return;
+        }
+        if (m_libraryCtrl->readOnly()) {
+            return;
+        }
     }
 
     const uint64_t syncSeq = nextBoardPatchSeq();
@@ -808,6 +815,83 @@ void BoardController::checkAssetBoardReferences(const QStringList& assetIds) {
         },
         [](const FfiCallResult&) {}, m_libraryCtrl->currentDbPath().toUtf8().constData(),
         JsonUtil::toCompact(QJsonArray::fromStringList(assetIds)).constData());
+}
+
+void BoardController::reloadBoardFromExternalMutation(const QString& boardId) {
+    if (!m_boardOpen || boardId.isEmpty() || m_boardId != boardId) return;
+    // 外部 AI / MCP 已直接变更或删除数据库中的该白板：停止本地防抖并丢弃可能反向覆写或复活已删节点的陈旧脏集合
+    m_dirtyFlushTimer.stop();
+    m_dirty.clear();
+    m_inFlightDirty.clear();
+    m_patchPending = false;
+    if (m_patchInFlight && m_patchBoardId == boardId) {
+        m_patchSeq = nextBoardPatchSeq();
+        m_patchInFlight = false;
+    }
+    m_transformBefore.clear();
+    m_styleBefore.clear();
+    openBoard(boardId);
+}
+
+void BoardController::onAssetsPermanentlyRemoved(const QStringList& assetIds) {
+    QSet<QString> removedSet(assetIds.cbegin(), assetIds.cend());
+    removedSet.remove(QString());
+    if (removedSet.isEmpty()) return;
+
+    auto scrubNode = [&removedSet](BoardNodeItemData& n) -> bool {
+        if (!n.assetId.isEmpty() && removedSet.contains(n.assetId)) {
+            n.assetId.clear();
+            n.assetAbsPath.clear();
+            n.assetFileHash.clear();
+            n.assetOffline = false;
+            n.assetTrashed = false;
+            return true;
+        }
+        return false;
+    };
+
+    for (BoardNodeItemData& n : m_nodeClipboard) {
+        scrubNode(n);
+    }
+
+    if (!m_boardOpen) return;
+
+    bool anyActiveNodeChanged = false;
+    for (BoardNodeItemData& n : m_nodes) {
+        if (scrubNode(n)) {
+            anyActiveNodeChanged = true;
+        }
+    }
+    for (auto it = m_transformBefore.begin(); it != m_transformBefore.end(); ++it) {
+        scrubNode(it.value());
+    }
+    for (auto it = m_styleBefore.begin(); it != m_styleBefore.end(); ++it) {
+        scrubNode(it.value());
+    }
+    for (BoardUndoEntry& entry : m_undoStack) {
+        for (auto it = entry.beforeNodes.begin(); it != entry.beforeNodes.end(); ++it) {
+            scrubNode(it.value());
+        }
+        for (auto it = entry.afterNodes.begin(); it != entry.afterNodes.end(); ++it) {
+            scrubNode(it.value());
+        }
+    }
+    for (BoardUndoEntry& entry : m_redoStack) {
+        for (auto it = entry.beforeNodes.begin(); it != entry.beforeNodes.end(); ++it) {
+            scrubNode(it.value());
+        }
+        for (auto it = entry.afterNodes.begin(); it != entry.afterNodes.end(); ++it) {
+            scrubNode(it.value());
+        }
+    }
+
+    if (anyActiveNodeChanged) {
+        rebuildNodesVariant();
+        emit activeImageStateChanged();
+        if (!m_selectedIds.isEmpty()) {
+            emit selectionChanged();
+        }
+    }
 }
 
 void BoardController::clearReverseRefBoards() {

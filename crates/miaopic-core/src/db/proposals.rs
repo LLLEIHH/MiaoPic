@@ -1099,18 +1099,36 @@ pub fn approve_proposal(
             "rename_asset" => {
                 let aid = item.payload.get("assetId").and_then(Value::as_str).unwrap_or("");
                 let new_name = item.payload.get("newFileName").and_then(Value::as_str).unwrap_or("");
-                let old_name = item.before.get("fileName").and_then(Value::as_str).unwrap_or("");
-                let old_abs: Option<std::path::PathBuf> = conn
+                let snap_old_name = item.before.get("fileName").and_then(Value::as_str).unwrap_or("");
+                let live_row: Option<(String, std::path::PathBuf)> = conn
                     .query_row(
-                        "SELECT r.root_path, a.rel_path
+                        "SELECT a.file_name, r.root_path, a.rel_path
                          FROM assets a JOIN library_roots r ON r.id = a.root_id
                          WHERE a.id = ?1",
                         [aid],
-                        |r| Ok(asset_ctx::join_root_rel(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)),
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                asset_ctx::join_root_rel(
+                                    &r.get::<_, String>(1)?,
+                                    &r.get::<_, String>(2)?,
+                                ),
+                            ))
+                        },
                     )
                     .optional()?;
+                let old_name = live_row
+                    .as_ref()
+                    .map(|(n, _)| n.as_str())
+                    .unwrap_or(snap_old_name);
+                let old_abs = live_row.as_ref().map(|(_, p)| p.clone());
                 match asset_ctx::rename_assets(conn, &[aid.to_string()], false, new_name, "", 1) {
                     Ok(rep) if rep.renamed > 0 => {
+                        let actual_new_name = rep
+                            .items
+                            .first()
+                            .map(|it| it.file_name.clone())
+                            .unwrap_or_else(|| new_name.to_string());
                         if let (Some(prev), Some(first)) = (old_abs, rep.items.first()) {
                             let next = std::path::PathBuf::from(&first.abs_path);
                             if prev != next {
@@ -1121,7 +1139,7 @@ pub fn approve_proposal(
                             op_type: "asset_rename".into(),
                             target_id: aid.to_string(),
                             before_json: json!({ "fileName": old_name }),
-                            after_json: json!({ "fileName": new_name }),
+                            after_json: json!({ "fileName": actual_new_name }),
                         });
                         scopes_set.insert("assets".into());
                         touched_assets.push(aid.to_string());
@@ -1178,11 +1196,13 @@ pub fn approve_proposal(
                 let stack_res: MiaoResult<()> = match act {
                     "create" => {
                         let k = StackKind::parse(kind_str)?;
+                        let before_snap =
+                            stacks::snapshot_stacks_for_mutation(conn, &[], &asset_ids)?;
                         let info = stacks::create_stack(conn, k, title, &asset_ids, cover)?;
                         audit_ops.push(NewActionOp {
                             op_type: "stack_create".into(),
                             target_id: info.id.clone(),
-                            before_json: json!({ "existed": false }),
+                            before_json: before_snap,
                             after_json: json!({ "stackId": info.id, "assetIds": asset_ids }),
                         });
                         Ok(())
@@ -1190,17 +1210,42 @@ pub fn approve_proposal(
                     "add" => {
                         let sid = stack_id
                             .ok_or_else(|| MiaoError::InvalidArgs("manage_stack.add 缺少 stackId".into()))?;
+                        let before_snap =
+                            stacks::snapshot_stacks_for_mutation(conn, &[sid], &asset_ids)?;
                         stacks::add_assets_to_stack(conn, sid, &asset_ids)?;
+                        audit_ops.push(NewActionOp {
+                            op_type: "stack_add".into(),
+                            target_id: sid.to_string(),
+                            before_json: before_snap,
+                            after_json: json!({ "assetIds": asset_ids }),
+                        });
                         Ok(())
                     }
                     "remove" => {
-                        stacks::remove_assets_from_stacks(conn, &asset_ids)?;
+                        let explicit: Vec<&str> = stack_id.into_iter().collect();
+                        let before_snap =
+                            stacks::snapshot_stacks_for_mutation(conn, &explicit, &asset_ids)?;
+                        let removed = stacks::remove_assets_from_stacks(conn, &asset_ids)?;
+                        audit_ops.push(NewActionOp {
+                            op_type: "stack_remove".into(),
+                            target_id: stack_id.unwrap_or("batch").to_string(),
+                            before_json: before_snap,
+                            after_json: json!({ "removed": removed }),
+                        });
                         Ok(())
                     }
                     "dissolve" => {
                         let sid = stack_id
                             .ok_or_else(|| MiaoError::InvalidArgs("manage_stack.dissolve 缺少 stackId".into()))?;
-                        stacks::dissolve_stack(conn, sid)?;
+                        let before_snap =
+                            stacks::snapshot_stacks_for_mutation(conn, &[sid], &[])?;
+                        let dissolved = stacks::dissolve_stack(conn, sid)?;
+                        audit_ops.push(NewActionOp {
+                            op_type: "stack_dissolve".into(),
+                            target_id: sid.to_string(),
+                            before_json: before_snap,
+                            after_json: json!({ "dissolved": dissolved }),
+                        });
                         Ok(())
                     }
                     "set_cover" => {
@@ -1209,7 +1254,15 @@ pub fn approve_proposal(
                         let cid = cover.ok_or_else(|| {
                             MiaoError::InvalidArgs("manage_stack.set_cover 缺少 coverAssetId".into())
                         })?;
+                        let before_snap =
+                            stacks::snapshot_stacks_for_mutation(conn, &[sid], &[])?;
                         stacks::set_stack_cover(conn, sid, cid)?;
+                        audit_ops.push(NewActionOp {
+                            op_type: "stack_set_cover".into(),
+                            target_id: sid.to_string(),
+                            before_json: before_snap,
+                            after_json: json!({ "coverAssetId": cid }),
+                        });
                         Ok(())
                     }
                     other => Err(MiaoError::InvalidArgs(format!("未知叠放动作: {other}"))),
@@ -1582,6 +1635,59 @@ mod tests {
         assert!(
             tmp.path().join("新参考目录").is_dir(),
             "索引库审批 CreateFolder 后必须在磁盘创建对应目录"
+        );
+
+        // 3) 审批无后缀 rename_asset 与 manage_stack(dissolve) 均必须记录精确落盘文件名与可撤销审计日志
+        db.conn()
+            .execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash, natural_width, natural_height, aspect_ratio, rating, mtime_ms, imported_at, updated_at)
+                 VALUES ('a2', 'r1', 'sub.png', 'sub.png', 'png', 9, 'h2', 8, 8, 1.0, 0, 1, 1, 1)",
+                [],
+            )
+            .unwrap();
+        let st = stacks::create_stack(
+            db.conn(),
+            StackKind::Manual,
+            "提案叠",
+            &["a1".into(), "a2".into()],
+            Some("a1"),
+        )
+        .unwrap();
+        let stack_prop = create_proposal(
+            db.conn(),
+            false,
+            ActionSource::McpHttp,
+            "Test",
+            "改名与解叠审计",
+            "",
+            &[
+                ProposalOpInput::RenameAsset {
+                    asset_id: "a1".into(),
+                    new_file_name: "主视觉 v2.0".into(),
+                },
+                ProposalOpInput::ManageStack {
+                    action: "dissolve".into(),
+                    stack_id: Some(st.id.clone()),
+                    asset_ids: Vec::new(),
+                    cover_asset_id: None,
+                    kind: None,
+                    title: None,
+                },
+            ],
+        )
+        .unwrap();
+        let approved = approve_proposal(db.conn_mut(), &stack_prop.id, None, false).unwrap();
+        let bid = approved.batch_id.expect("manage_stack 与 rename 必须生成可撤销 batch_id");
+        let (_, recorded_ops) = ai_audit::load_batch_with_ops(db.conn(), &bid).unwrap().unwrap();
+        assert_eq!(recorded_ops.len(), 2);
+        // load_batch_with_ops 按 seq DESC 返回：seq=1 为 stack_dissolve，seq=0 为 asset_rename
+        assert_eq!(recorded_ops[0].op_type, "stack_dissolve");
+        assert!(recorded_ops[0].before_json["stacks"].is_array());
+        assert_eq!(recorded_ops[1].op_type, "asset_rename");
+        assert_eq!(
+            recorded_ops[1].after_json["fileName"].as_str(),
+            Some("主视觉 v2.0.png"),
+            "after_json 必须记录补齐扩展名后的真实落盘文件名"
         );
     }
 }

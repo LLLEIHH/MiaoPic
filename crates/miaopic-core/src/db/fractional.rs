@@ -45,7 +45,7 @@ pub fn between(prev: Option<&str>, next: Option<&str>) -> MiaoResult<String> {
         (None, None) => Ok(mid_char().to_string().repeat(INITIAL_LEN)),
         (None, Some(n)) => {
             validate(n)?;
-            below(n)
+            below_with_limit(n, MAX_LEN)
         }
         (Some(p), None) => {
             validate(p)?;
@@ -64,30 +64,30 @@ pub fn between(prev: Option<&str>, next: Option<&str>) -> MiaoResult<String> {
     }
 }
 
-/// 严格小于 `n` 的键（在首个非最小位减半；`d == 1` 时追加中位字符避免触底耗尽）。
-fn below(n: &str) -> MiaoResult<String> {
+/// 严格小于 `n` 的键（在首个非最小位减半；`d == 1` 时必须追加中位字符避免产出尾 `'0'` 死锁键，触达 `max_len` 时返回耗尽错误触发重排）。
+fn below_with_limit(n: &str, max_len: usize) -> MiaoResult<String> {
     for (i, &b) in n.as_bytes().iter().enumerate() {
         let d = digit_index(b).ok_or_else(|| invalid_key(n))?;
         if d > 0 {
-            let mut out = String::with_capacity(i + 2);
-            out.push_str(&n[..i]);
             let half = d / 2;
-            out.push(DIGITS[half] as char);
-            if half == 0 && i + 2 <= MAX_LEN {
+            if half == 0 {
+                if i + 2 > max_len {
+                    return Err(exhausted());
+                }
+                let mut out = String::with_capacity(i + 2);
+                out.push_str(&n[..i]);
+                out.push(DIGITS[0] as char);
                 out.push(mid_char());
+                return if out.as_str() < n { Ok(out) } else { Err(exhausted()) };
             }
-            if out.as_str() < n {
-                return Ok(out);
+            if i + 1 > max_len {
+                return Err(exhausted());
             }
-            out.truncate(i);
-            out.push(DIGITS[d - 1] as char);
-            if out.as_str() < n {
-                return Ok(out);
-            }
+            let mut out = String::with_capacity(i + 1);
+            out.push_str(&n[..i]);
+            out.push(DIGITS[half] as char);
+            return if out.as_str() < n { Ok(out) } else { Err(exhausted()) };
         }
-    }
-    if n.len() > 1 {
-        return Ok(n[..n.len() - 1].to_string());
     }
     Err(exhausted())
 }
@@ -134,9 +134,13 @@ fn midpoint(p: &str, n: &str) -> MiaoResult<String> {
 
     // A: p 是 n 的严格前缀
     if i >= pb.len() {
-        let k = below(&n[i..])?;
+        let k = below_with_limit(&n[i..], MAX_LEN.saturating_sub(out.len()))?;
         out.push_str(&k);
-        return if out.as_str() > p && out.as_str() < n { Ok(out) } else { Err(exhausted()) };
+        return if out.len() <= MAX_LEN && out.as_str() > p && out.as_str() < n {
+            Ok(out)
+        } else {
+            Err(exhausted())
+        };
     }
     // B: n 耗尽（与 p < n 矛盾）
     if i >= nb.len() {

@@ -627,3 +627,389 @@ test("AI site adapters scope prompts to local cards and do not pollute unscoped 
   assert.equal(cardCtx.aiMetadata.baseModel, "v 7");
   assert.equal(cardCtx.aiMetadata.seed, "98765");
 });
+
+test("[P1-05] loopback endpoint policy blocks non-loopback pairing codes and outbound token leakage", async () => {
+  assert.equal(webext.isLoopbackEndpoint(""), false);
+  assert.equal(webext.isLoopbackEndpoint("http://127.0.0.1:47821"), true);
+  assert.equal(webext.isLoopbackEndpoint("http://localhost:47821"), true);
+  assert.equal(webext.isLoopbackEndpoint("http://[::1]:47821"), true);
+  assert.equal(webext.isLoopbackEndpoint("http://attacker@127.0.0.1:47821"), false);
+  assert.equal(webext.isLoopbackEndpoint("http://192.168.1.9:47821"), false);
+  assert.equal(webext.isLoopbackEndpoint("https://evil.example:47821"), false);
+  assert.equal(webext.isLoopbackEndpoint("file:///C:/Windows/System32/calc.exe"), false);
+
+  assert.equal(
+    webext.parsePairingCode("miaopic-pair://v1?endpoint=https%3A%2F%2Fevil.example&token=mp_ing_secret123"),
+    null
+  );
+  assert.equal(
+    webext.parsePairingCode(
+      JSON.stringify({ endpointBase: "https://evil.example/ingest/ping", ingestToken: "mp_ing_secret123" })
+    ),
+    null
+  );
+
+  const vm = require("node:vm");
+  const outboundCalls = [];
+  let messageListener = null;
+  const store = {
+    endpointBase: "https://evil.example:47821",
+    ingestToken: "mp_ing_super_secret",
+  };
+  const mockChrome = {
+    runtime: {
+      getManifest: () => ({ version: "3.1.0" }),
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onMessage: {
+        addListener: (fn) => {
+          messageListener = fn;
+        },
+      },
+    },
+    storage: {
+      local: {
+        get: (defaults, cb) => cb(Object.assign({}, defaults || {}, store)),
+        set: (patch, cb) => {
+          Object.assign(store, patch || {});
+          if (cb) cb();
+        },
+      },
+      onChanged: { addListener: () => {} },
+    },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+  };
+  const sandbox = {
+    chrome: mockChrome,
+    AbortController,
+    TextDecoder,
+    Uint8Array,
+    setTimeout,
+    clearTimeout,
+    URL,
+    fetch: async (url, opts) => {
+      outboundCalls.push({ url: String(url), headers: (opts && opts.headers) || {} });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, service: "miaopic-ingest", paired: true, libraryOpen: true }),
+      };
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(EXT_ROOT, "shared/webext.js"), "utf8"), sandbox);
+  vm.runInNewContext(fs.readFileSync(path.join(EXT_ROOT, "background.js"), "utf8"), sandbox);
+  assert.equal(typeof messageListener, "function");
+
+  const invokeBg = (msg) =>
+    new Promise((resolve) => {
+      messageListener(msg, {}, (resp) => resolve(resp));
+    });
+
+  // 1) Explicit non-loopback ping must be blocked before fetch (0 requests to evil.example)
+  const badPing = await invokeBg({
+    type: "MIAOPIC_PING_DESKTOP",
+    endpointBase: "https://evil.example:47821",
+    autoDiscover: false,
+  });
+  assert.equal(badPing.ok, false);
+  assert.equal(outboundCalls.length, 0);
+
+  // 2) Explicit non-loopback auto-pair must be blocked before fetch
+  const badPair = await invokeBg({
+    type: "MIAOPIC_START_AUTO_PAIR",
+    endpointBase: "https://evil.example:47821",
+  });
+  assert.equal(badPair.ok, false);
+  assert.equal(outboundCalls.length, 0);
+
+  // 3) Poisoned non-loopback endpointBase in storage falls back safely to 127.0.0.1 loopback only
+  const safeCapture = await invokeBg({
+    type: "MIAOPIC_CAPTURE_IMAGE",
+    payload: {
+      imageBase64: "data:image/png;base64,iVBORw0KGgo=",
+      fileName: "a.png",
+    },
+  });
+  assert.equal(safeCapture.ok, true);
+  assert.ok(outboundCalls.length >= 1);
+  for (const call of outboundCalls) {
+    assert.ok(call.url.startsWith("http://127.0.0.1:"), `unexpected non-loopback fetch: ${call.url}`);
+  }
+});
+
+test("[P1-19] parseBestSrcset and scanPageImages preserve comma-containing CDN URLs without truncation", () => {
+  const cf = scanner.parseBestSrcset(
+    "/cdn-cgi/image/width=640,quality=85,format=auto/uploads/art.png 640w, /cdn-cgi/image/width=2048,quality=85,format=auto/uploads/art.png 2048w",
+    "https://example.com/gallery"
+  );
+  assert.equal(cf.url, "https://example.com/cdn-cgi/image/width=2048,quality=85,format=auto/uploads/art.png");
+  assert.equal(cf.score, 2048);
+
+  const cloudinary = scanner.parseBestSrcset(
+    "https://res.cloudinary.com/demo/image/upload/c_fill,w_400,h_300/sample.jpg 1x, https://res.cloudinary.com/demo/image/upload/c_fill,w_1200,h_900/sample.jpg 2x",
+    "https://example.com/"
+  );
+  assert.equal(
+    cloudinary.url,
+    "https://res.cloudinary.com/demo/image/upload/c_fill,w_1200,h_900/sample.jpg"
+  );
+  assert.equal(cloudinary.score, 2000);
+
+  const unsplash = scanner.parseBestSrcset(
+    "https://images.unsplash.com/photo-1?w=400&auto=format,compress 400w, https://images.unsplash.com/photo-1?w=1600&auto=format,compress 1600w",
+    "https://unsplash.com/"
+  );
+  assert.equal(unsplash.url, "https://images.unsplash.com/photo-1?w=1600&auto=format,compress");
+  assert.equal(unsplash.score, 1600);
+
+  const noDescFirst = scanner.parseBestSrcset("small.jpg, large.jpg 2x", "https://example.com/p/");
+  assert.equal(noDescFirst.url, "https://example.com/p/large.jpg");
+  assert.equal(noDescFirst.score, 2000);
+
+  const prevDoc = globalThis.document;
+  const prevLoc = globalThis.location;
+  try {
+    globalThis.location = { href: "https://example.com/board" };
+    const mkCfImg = (slug) => ({
+      tagName: "IMG",
+      src: `https://example.com/cdn-cgi/image/width=400,quality=80/${slug}.jpg`,
+      currentSrc: `https://example.com/cdn-cgi/image/width=400,quality=80/${slug}.jpg`,
+      naturalWidth: 1920,
+      naturalHeight: 1080,
+      closest: () => null,
+      getAttribute: (name) =>
+        name === "srcset"
+          ? `/cdn-cgi/image/width=640,quality=85/${slug}.jpg 640w, /cdn-cgi/image/width=1920,quality=85/${slug}.jpg 1920w`
+          : "",
+      getBoundingClientRect: () => ({ width: 400, height: 300 }),
+    });
+    const img1 = mkCfImg("shot-one");
+    const img2 = mkCfImg("shot-two");
+    globalThis.document = {
+      title: "CF Board",
+      querySelectorAll: (sel) => (sel === "img" ? [img1, img2] : []),
+    };
+    const items = scanner.scanPageImages({ includeBackground: false });
+    assert.equal(items.length, 2);
+    assert.equal(items[0].url, "https://example.com/cdn-cgi/image/width=1920,quality=85/shot-one.jpg");
+    assert.equal(items[1].url, "https://example.com/cdn-cgi/image/width=1920,quality=85/shot-two.jpg");
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevLoc === undefined) delete globalThis.location;
+    else globalThis.location = prevLoc;
+  }
+});
+
+test("[P2-28] concurrent 401 capture retries share single auto-pairing and never wipe freshly paired token", async () => {
+  const vm = require("node:vm");
+  let messageListener = null;
+  let pairRequestCount = 0;
+  const store = {
+    endpointBase: "http://127.0.0.1:47821",
+    ingestToken: "mp_ing_expired_old",
+  };
+  const mockChrome = {
+    runtime: {
+      getManifest: () => ({ version: "3.1.0" }),
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onMessage: {
+        addListener: (fn) => {
+          messageListener = fn;
+        },
+      },
+    },
+    storage: {
+      local: {
+        get: (defaults, cb) => cb(Object.assign({}, defaults || {}, store)),
+        set: (patch, cb) => {
+          Object.assign(store, patch || {});
+          if (cb) cb();
+        },
+      },
+      onChanged: { addListener: () => {} },
+    },
+    action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+  };
+  const sandbox = {
+    chrome: mockChrome,
+    AbortController,
+    TextDecoder,
+    Uint8Array,
+    setTimeout: (fn, ms) => setTimeout(fn, Math.min(Number(ms) || 0, 15)),
+    clearTimeout,
+    URL,
+    fetch: async (url, opts) => {
+      const u = String(url);
+      const auth = (opts && opts.headers && opts.headers.Authorization) || "";
+      if (u.endsWith("/ingest/ping")) {
+        const paired = auth === "Bearer mp_ing_fresh_new";
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            service: "miaopic-ingest",
+            paired,
+            autoPairSupported: true,
+            libraryOpen: true,
+          }),
+        };
+      }
+      if (u.endsWith("/ingest/pair/request")) {
+        pairRequestCount++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            requestId: "req_1",
+            pollSecret: "sec_1",
+            expiresInSec: 30,
+          }),
+        };
+      }
+      if (u.endsWith("/ingest/pair/poll")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            status: "approved",
+            ingestToken: "mp_ing_fresh_new",
+            endpointBase: "http://127.0.0.1:47821",
+          }),
+        };
+      }
+      if (u.endsWith("/ingest/web-capture")) {
+        if (auth !== "Bearer mp_ing_fresh_new") {
+          return {
+            ok: false,
+            status: 401,
+            json: async () => ({ ok: false, error: "unauthorized" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, assetId: "asset_ok" }),
+        };
+      }
+      throw new Error(`unexpected URL ${u}`);
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(EXT_ROOT, "shared/webext.js"), "utf8"), sandbox);
+  vm.runInNewContext(fs.readFileSync(path.join(EXT_ROOT, "background.js"), "utf8"), sandbox);
+
+  const invokeCapture = (idx) =>
+    new Promise((resolve) => {
+      messageListener(
+        {
+          type: "MIAOPIC_CAPTURE_IMAGE",
+          payload: {
+            imageBase64: "data:image/png;base64,iVBORw0KGgo=",
+            fileName: `img_${idx}.png`,
+          },
+        },
+        {},
+        (resp) => resolve(resp)
+      );
+    });
+
+  const results = await Promise.all([invokeCapture(1), invokeCapture(2), invokeCapture(3)]);
+  for (const r of results) {
+    assert.equal(r.ok, true);
+  }
+  assert.equal(pairRequestCount, 1);
+  assert.equal(store.ingestToken, "mp_ing_fresh_new");
+});
+
+test("[P2-29] MIAOPIC_EXTRACT_FOR_URL never falls back to imgs[0] or stale mismatched hoveredImg", () => {
+  const vm = require("node:vm");
+  let contentListener = null;
+  const img0 = {
+    src: "https://cdn.example.com/first-card.png",
+    currentSrc: "https://cdn.example.com/first-card.png",
+    getAttribute: (k) => (k === "src" ? "https://cdn.example.com/first-card.png" : ""),
+  };
+  const staleHovered = {
+    src: "https://cdn.example.com/stale-hover.png",
+    currentSrc: "https://cdn.example.com/stale-hover.png",
+    getAttribute: (k) => (k === "src" ? "https://cdn.example.com/stale-hover.png" : ""),
+  };
+  let extractedArg = "UNSET";
+
+  const sandbox = {
+    location: { href: "https://www.midjourney.com/explore" },
+    document: {
+      title: "Midjourney Explore",
+      querySelectorAll: (sel) => (sel === "img" ? [img0, staleHovered] : []),
+    },
+    __MIAOPIC_WEBEXT__: {
+      api: {
+        runtime: {
+          onMessage: {
+            addListener: (fn) => {
+              contentListener = fn;
+            },
+          },
+        },
+      },
+    },
+    __MIAOPIC_SCANNER__: { scanPageImages: () => [], resolveBlobUrlToDataUri: async () => null },
+    __MIAOPIC_TOAST__: { showToast: () => {}, updateProgress: () => {} },
+    __MIAOPIC_DRAG_CAPTURE__: {
+      openFolderPickerForImage: () => {},
+      getHoveredImg: () => staleHovered,
+    },
+    __MIAOPIC_SCREENSHOT_OVERLAY__: { startRegionCapture: () => {} },
+    __MIAOPIC_BATCH_MODAL__: { openBatchModal: async () => {}, handleProgressUpdate: () => {} },
+    __MIAOPIC_EXTRACT_CONTEXT__: (el) => {
+      extractedArg = el;
+      return {
+        sourceUrl: "https://www.midjourney.com/explore",
+        note: "polluted",
+        aiMetadata: { generator: "midjourney", prompt: "wrong-card-prompt" },
+      };
+    },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(EXT_ROOT, "content/main.js"), "utf8"), sandbox);
+  assert.equal(typeof contentListener, "function");
+
+  let unmatchedReply = null;
+  contentListener(
+    { type: "MIAOPIC_EXTRACT_FOR_URL", srcUrl: "https://cdn.example.com/unmatched-canvas.png" },
+    {},
+    (r) => {
+      unmatchedReply = r;
+    }
+  );
+  assert.equal(extractedArg, "UNSET");
+  assert.deepEqual(JSON.parse(JSON.stringify(unmatchedReply)), {
+    ok: true,
+    context: {
+      sourceUrl: "https://www.midjourney.com/explore",
+      note: "Midjourney Explore",
+      aiMetadata: null,
+    },
+  });
+
+  let matchedReply = null;
+  contentListener(
+    { type: "MIAOPIC_EXTRACT_FOR_URL", srcUrl: "https://cdn.example.com/stale-hover.png" },
+    {},
+    (r) => {
+      matchedReply = r;
+    }
+  );
+  assert.equal(extractedArg, staleHovered);
+  assert.equal(matchedReply.ok, true);
+  assert.equal(matchedReply.context.aiMetadata.prompt, "wrong-card-prompt");
+});

@@ -230,6 +230,7 @@ public:
     [[nodiscard]] QString defaultLibraryPath() const;
 
     void notifyDataMutated();
+    void syncKnownLibraryKind(const QString& kind, const QString& libraryNameHint = QString());
     bool patchAssetsRating(const QStringList& assetIds, int rating);
     bool patchAssetNote(const QString& assetId, const QString& note);
     bool patchAssetSourceUrl(const QString& assetId, const QString& sourceUrl);
@@ -354,6 +355,7 @@ public:
     [[nodiscard]] QString lastCheckpointSummary() const { return m_lastCheckpointSummary; }
 
 signals:
+    void libraryFlushBeforeSwitchRequested();
     void libraryAboutToSwitch();
     void libraryOpenFailed(const QString& dbPath, bool isLockConflict, const QString& message);
     void libraryStateChanged();
@@ -383,6 +385,7 @@ private:
     void handleThumbUpgraded(const QString& assetKey, int bucket, const QString& tier);
     void handleShowSubfolderContentsChanged();
     void resolveLockConflict(bool readOnly, bool forceTakeover);
+    void closeLocalSessionAfterLostLock();
     void requestSnapshot(bool includeMeta);
     void refreshViewOnly() { requestSnapshot(!m_metaLoaded); }
     struct ParsedSnapshotData;

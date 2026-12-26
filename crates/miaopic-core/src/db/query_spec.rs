@@ -341,9 +341,19 @@ pub(crate) fn run_query_with_total(
 
 /// 按指定素材 ID 列表精确查询卡片（分片 `IN (...)` 并严格保持输入顺序，自动过滤回收站）。
 pub fn query_assets_by_ids(conn: &Connection, asset_ids: &[String]) -> MiaoResult<Vec<AssetCard>> {
+    query_assets_by_ids_filtered(conn, asset_ids, false)
+}
+
+/// 按指定素材 ID 列表精确查询卡片（分片 `IN (...)` 并严格保持输入顺序，按 `only_trashed` 筛选常规或回收站素材）。
+pub fn query_assets_by_ids_filtered(
+    conn: &Connection,
+    asset_ids: &[String],
+    only_trashed: bool,
+) -> MiaoResult<Vec<AssetCard>> {
     if asset_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let trash_flag = if only_trashed { 1 } else { 0 };
     let mut by_id = HashMap::with_capacity(asset_ids.len());
     for chunk in asset_ids.chunks(SQL_IN_CHUNK) {
         let ph = in_placeholders(1, chunk.len());
@@ -351,7 +361,7 @@ pub fn query_assets_by_ids(conn: &Connection, asset_ids: &[String]) -> MiaoResul
         let mut stmt = conn.prepare(&format!(
             "SELECT {CARD_COLS}
              FROM assets a JOIN library_roots r ON r.id = a.root_id
-             WHERE a.is_trashed = 0 AND a.id IN ({ph})"
+             WHERE a.is_trashed = {trash_flag} AND a.id IN ({ph})"
         ))?;
         for row in stmt.query_map(binds.as_slice(), map_card)? {
             let card = row?;

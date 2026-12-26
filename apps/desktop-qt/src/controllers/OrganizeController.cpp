@@ -23,6 +23,11 @@ void OrganizeController::initialize(EngineController* engineCtrl, LibraryControl
     m_libraryCtrl = libraryCtrl;
     m_shellCtrl = shellCtrl;
     if (m_libraryCtrl != nullptr) {
+        connect(m_libraryCtrl, &LibraryController::libraryFlushBeforeSwitchRequested, this,
+                [this]() {
+                    if (m_shellCtrl != nullptr) m_shellCtrl->blurActiveTextInput();
+                    flushNoteSync();
+                });
         connect(m_libraryCtrl, &LibraryController::libraryAboutToSwitch, this, [this]() {
             if (m_shellCtrl != nullptr) m_shellCtrl->blurActiveTextInput();
             flushNoteSync();
@@ -192,8 +197,14 @@ void OrganizeController::flushNoteSync() {
     if (!m_hasPendingNote || m_pendingNoteDbPath.isEmpty() || m_pendingNoteAssetId.isEmpty()) {
         return;
     }
-    if (m_libraryCtrl != nullptr && m_libraryCtrl->readOnly()) {
+    if (m_libraryCtrl != nullptr &&
+        (m_libraryCtrl->readOnly() ||
+         (!m_libraryCtrl->currentDbPath().isEmpty() &&
+          m_libraryCtrl->currentDbPath() != m_pendingNoteDbPath))) {
         m_hasPendingNote = false;
+        m_pendingNoteDbPath.clear();
+        m_pendingNoteAssetId.clear();
+        m_pendingNoteText.clear();
         return;
     }
     const QByteArray dbUtf8 = m_pendingNoteDbPath.toUtf8();

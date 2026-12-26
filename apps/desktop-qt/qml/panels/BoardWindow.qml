@@ -16,7 +16,8 @@ Window {
 
     readonly property bool editingText: boardWin.activeFocusItem !== null
         && (boardWin.activeFocusItem instanceof TextInput || boardWin.activeFocusItem instanceof TextEdit)
-    readonly property bool boardOk: !boardWin.editingText && !AppShellController.shortcutRecording && BoardController.boardOpen
+    readonly property bool boardOk: !boardWin.editingText && !AppShellController.shortcutRecording
+        && BoardController.boardOpen && !detachedBoardView.cropOverlayActive
     readonly property string currentBoardTitle: {
         const bn = BoardController.boardName === "新建情绪板" ? "新建白板" : BoardController.boardName
         return bn.length > 0 ? bn : "自由白板"
@@ -158,7 +159,7 @@ Window {
         focus: true
 
         Keys.onPressed: (ev) => {
-            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && !boardWin.editingText) {
+            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && !boardWin.editingText && !detachedBoardView.cropOverlayActive) {
                 boardWin.boardSpaceHeld = true
                 boardWin.boardSpacePanned = false
             }

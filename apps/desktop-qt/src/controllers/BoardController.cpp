@@ -39,6 +39,12 @@ void BoardController::initialize(EngineController* engineCtrl, LibraryController
     m_mediaRegistry = mediaRegistry;
     m_shellCtrl = shellCtrl;
     if (m_libraryCtrl != nullptr) {
+        connect(m_libraryCtrl, &LibraryController::libraryFlushBeforeSwitchRequested, this,
+                [this]() {
+                    if (m_boardOpen) {
+                        flushDirtyPatchSync();
+                    }
+                });
         connect(m_libraryCtrl, &LibraryController::libraryAboutToSwitch, this, [this]() {
             if (m_boardOpen) {
                 closeBoard();
@@ -203,7 +209,18 @@ void BoardController::openBoard(const QString& boardId) {
             emit historyChanged();
             emit boardLoaded(m_boardId);
         },
-        [this](const FfiCallResult& res) {
+        [this, boardId](const FfiCallResult& res) {
+            const bool notFound =
+                (res.code == MiaoFfiErrorCode_AssetNotFound) ||
+                (res.codeStr == QStringLiteral("ERR_ASSET_NOT_FOUND"));
+            if (notFound && m_boardOpen && m_boardId == boardId) {
+                m_dirtyFlushTimer.stop();
+                m_dirty.clear();
+                m_inFlightDirty.clear();
+                m_patchPending = false;
+                m_patchInFlight = false;
+                closeBoard();
+            }
             showToast(QStringLiteral("加载白板失败：") + res.message, QStringLiteral("error"));
         },
         targetDbPath.toUtf8().constData(), boardId.toUtf8().constData());

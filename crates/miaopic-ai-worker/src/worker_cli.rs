@@ -97,6 +97,9 @@ struct InferenceCache {
     vision_init_attempted: bool,
     text_init_attempted: bool,
     ocr_init_attempted: bool,
+    runtime_init_error: Option<String>,
+    vision_init_error: Option<String>,
+    text_init_error: Option<String>,
 }
 
 impl InferenceCache {
@@ -114,6 +117,9 @@ impl InferenceCache {
             vision_init_attempted: false,
             text_init_attempted: false,
             ocr_init_attempted: false,
+            runtime_init_error: None,
+            vision_init_error: None,
+            text_init_error: None,
         }
     }
 
@@ -123,8 +129,14 @@ impl InferenceCache {
             if let Some(dll) = &probe.dll_path {
                 match OrtRuntime::load_with_library(dll, probe.probed_library()) {
                     Ok(rt) => self.runtime = Some(rt),
-                    Err(e) => eprintln!("[miaopic-ai-worker] 初始化 ONNX Runtime 失败: {e}"),
+                    Err(e) => {
+                        eprintln!("[miaopic-ai-worker] 初始化 ONNX Runtime 失败: {e}");
+                        self.runtime_init_error = Some(e);
+                    }
                 }
+            } else {
+                self.runtime_init_error =
+                    Some("未找到 ONNX Runtime 动态库 (onnxruntime.dll)".to_string());
             }
         }
         self.runtime.as_ref()
@@ -148,8 +160,13 @@ impl InferenceCache {
                     let rt = self.runtime.as_ref().unwrap();
                     match rt.create_session(&model_path, prefer_dml) {
                         Ok(sess) => self.vision_session = Some(sess),
-                        Err(e) => eprintln!("[miaopic-ai-worker] 加载 vision.onnx 失败: {e}"),
+                        Err(e) => {
+                            eprintln!("[miaopic-ai-worker] 加载 vision.onnx 失败: {e}");
+                            self.vision_init_error = Some(e);
+                        }
                     }
+                } else {
+                    self.vision_init_error = self.runtime_init_error.clone();
                 }
             }
         }
@@ -174,11 +191,19 @@ impl InferenceCache {
                             let rt = self.runtime.as_ref().unwrap();
                             match rt.create_session(&model_path, prefer_dml) {
                                 Ok(sess) => self.text_session = Some(sess),
-                                Err(e) => eprintln!("[miaopic-ai-worker] 加载 text.onnx 失败: {e}"),
+                                Err(e) => {
+                                    eprintln!("[miaopic-ai-worker] 加载 text.onnx 失败: {e}");
+                                    self.text_init_error = Some(e);
+                                }
                             }
+                        } else {
+                            self.text_init_error = self.runtime_init_error.clone();
                         }
                     }
-                    Err(e) => eprintln!("[miaopic-ai-worker] 加载分词器失败: {e}"),
+                    Err(e) => {
+                        eprintln!("[miaopic-ai-worker] 加载分词器失败: {e}");
+                        self.text_init_error = Some(format!("加载分词器失败: {e}"));
+                    }
                 }
             }
         }
@@ -669,37 +694,44 @@ fn handle_embed_image(
     cache: &mut InferenceCache,
 ) -> Result<Value, String> {
     let img = load_decoded_image(params, 512)?;
+    let is_builtin_tier = cfg.tier.eq_ignore_ascii_case("builtin");
+    let vision_path = cfg.models_dir.join(&cfg.tier).join("vision.onnx");
 
-    if let Some((sess, spec)) = cache.ensure_vision(cfg, probe) {
+    if !is_builtin_tier && vision_path.is_file() {
+        let Some((sess, spec)) = cache.ensure_vision(cfg, probe) else {
+            let reason = cache
+                .vision_init_error
+                .as_deref()
+                .unwrap_or("无法初始化 ONNX 视觉会话（请检查 onnxruntime.dll 与模型完整性）");
+            return Err(format!("加载离线视觉模型 vision.onnx 失败: {reason}"));
+        };
         let tensor = prepare_vision_nchw(&img, spec);
-        match sess.run_f32(
-            Some("pixel_values"),
-            &tensor,
-            &[1, 3, spec.height as i64, spec.width as i64],
-        ) {
-            Ok(outputs) => {
-                if let Some(vec) = extract_pooled_embedding(
-                    &outputs,
-                    &["pooler_output", "image_embeds", "image_features", "embeddings"],
-                ) {
-                    let dims = vec.len();
-                    let engine = if sess.used_directml {
-                        "onnx-directml"
-                    } else {
-                        "onnx-cpu"
-                    };
-                    return Ok(json!({
-                        "vector": vec,
-                        "dimensions": dims,
-                        "modelKey": model_key_for_cfg(cfg, true),
-                        "engine": engine,
-                    }));
-                }
-            }
-            Err(e) => {
-                eprintln!("[miaopic-ai-worker] ONNX 视觉推理失败，回退内置编码器: {e}");
-            }
-        }
+        let outputs = sess
+            .run_f32(
+                Some("pixel_values"),
+                &tensor,
+                &[1, 3, spec.height as i64, spec.width as i64],
+            )
+            .map_err(|e| format!("ONNX 视觉模型推理失败: {e}"))?;
+        let vec = extract_pooled_embedding(
+            &outputs,
+            &["pooler_output", "image_embeds", "image_features", "embeddings"],
+        )
+        .ok_or_else(|| {
+            "ONNX 视觉模型输出张量维度不支持（需为 [1, D]、[D] 或 [1, N, D] 特征向量）".to_string()
+        })?;
+        let dims = vec.len();
+        let engine = if sess.used_directml {
+            "onnx-directml"
+        } else {
+            "onnx-cpu"
+        };
+        return Ok(json!({
+            "vector": vec,
+            "dimensions": dims,
+            "modelKey": model_key_for_cfg(cfg, true),
+            "engine": engine,
+        }));
     }
 
     let vec = encode_image_builtin(&img);
@@ -725,33 +757,56 @@ fn handle_embed_text(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "文本查询不能为空".to_string())?;
 
-    if let Some((sess, tok)) = cache.ensure_text(cfg, probe) {
+    let is_builtin_tier = cfg.tier.eq_ignore_ascii_case("builtin");
+    let tier_dir = cfg.models_dir.join(&cfg.tier);
+    let text_path = tier_dir.join("text.onnx");
+    let vision_path = tier_dir.join("vision.onnx");
+
+    if !is_builtin_tier && text_path.is_file() {
+        let Some((sess, tok)) = cache.ensure_text(cfg, probe) else {
+            let reason = cache
+                .text_init_error
+                .as_deref()
+                .unwrap_or("无法初始化 ONNX 文本会话或分词器");
+            return Err(format!("加载离线文本编码模型 text.onnx 失败: {reason}"));
+        };
         let ids = tok.encode_fixed(text);
         let len = ids.len() as i64;
-        match sess.run_i64(Some("input_ids"), &ids, &[1, len]) {
-            Ok(outputs) => {
-                if let Some(vec) = extract_pooled_embedding(
-                    &outputs,
-                    &["pooler_output", "text_embeds", "text_features", "embeddings"],
-                ) {
-                    let dims = vec.len();
-                    let engine = if sess.used_directml {
-                        "onnx-directml"
-                    } else {
-                        "onnx-cpu"
-                    };
-                    return Ok(json!({
-                        "vector": vec,
-                        "dimensions": dims,
-                        "modelKey": model_key_for_cfg(cfg, true),
-                        "engine": engine,
-                    }));
-                }
-            }
-            Err(e) => {
-                eprintln!("[miaopic-ai-worker] ONNX 文本推理失败，回退内置编码器: {e}");
-            }
+        let outputs = sess
+            .run_i64(Some("input_ids"), &ids, &[1, len])
+            .map_err(|e| format!("ONNX 文本模型推理失败: {e}"))?;
+        let vec = extract_pooled_embedding(
+            &outputs,
+            &["pooler_output", "text_embeds", "text_features", "embeddings"],
+        )
+        .ok_or_else(|| {
+            "ONNX 文本模型输出张量维度不支持（需为 [1, D]、[D] 或 [1, N, D] 特征向量）".to_string()
+        })?;
+        let dims = vec.len();
+        let engine = if sess.used_directml {
+            "onnx-directml"
+        } else {
+            "onnx-cpu"
+        };
+        return Ok(json!({
+            "vector": vec,
+            "dimensions": dims,
+            "modelKey": model_key_for_cfg(cfg, true),
+            "engine": engine,
+        }));
+    }
+
+    if !is_builtin_tier && vision_path.is_file() {
+        if cfg.tier.eq_ignore_ascii_case("custom") {
+            return Err(
+                "当前自定义视觉模型未配置文本塔 text.onnx，暂不支持文本跨模态搜图（可使用以图搜图）"
+                    .to_string(),
+            );
         }
+        return Err(format!(
+            "当前 {} 离线模型包缺少文本编码模型 text.onnx，请在 AI 设置中重新下载完整模型包",
+            cfg.tier
+        ));
     }
 
     let vec = encode_text_builtin(text);
@@ -797,4 +852,54 @@ fn handle_ocr_image(
         "height": img.height,
         "notice": "尚未下载离线识字模型，请在「偏好设置 → AI 设置」中点击下载离线模型"
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_vision_onnx_and_missing_custom_text_onnx_return_explicit_errors() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("miaopic_worker_cli_ut_{nonce}"));
+        let custom_dir = root.join("custom");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        // 放置损坏的 vision.onnx 且不提供 text.onnx
+        std::fs::write(custom_dir.join("vision.onnx"), b"corrupt_onnx_bytes").unwrap();
+
+        let cfg = WorkerConfig {
+            models_dir: root.clone(),
+            tier: "custom".into(),
+            backend: "cpu".into(),
+            idle_secs: 30,
+        };
+        let probe = OnnxRuntimeProbe::probe(&cfg.models_dir, &cfg.tier, &cfg.backend);
+        let mut cache = InferenceCache::new(&custom_dir, &cfg.tier);
+
+        // 1) custom 存在 vision.onnx 但缺少 text.onnx：必须明确报错而非静默回退 256 维内置特征
+        let txt_err = handle_embed_text(&json!({ "text": "蓝色海滩" }), &cfg, &probe, &mut cache)
+            .expect_err("custom vision-only model without text.onnx must return clear error");
+        assert!(txt_err.contains("text.onnx"));
+
+        // 2) 磁盘存在 vision.onnx 但加载失败：必须明确报错，严禁混写 local:builtin-visual-v1
+        // 构造最小 1x1 BMP 字节流用于触发图像解码后进入 ONNX 会话检查
+        let bmp_1x1: [u8; 58] = [
+            b'B', b'M', 58, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+            1, 0, 24, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            255, 0, 0, 0,
+        ];
+        let img_err = handle_embed_image(
+            &json!({ "imageBase64": BASE64.encode(bmp_1x1), "fileName": "t.bmp" }),
+            &cfg,
+            &probe,
+            &mut cache,
+        )
+        .expect_err("corrupt or unrunnable vision.onnx on disk must fail explicitly");
+        assert!(img_err.contains("vision.onnx"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

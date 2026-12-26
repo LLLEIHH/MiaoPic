@@ -38,12 +38,12 @@ else()
 endif()
 
 if(MIAOPIC_IS_MULTI_CONFIG)
-    set(_miaopic_is_rust_release "$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>")
+    set(_miaopic_is_rust_release "$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>")
     set(MIAOPIC_RUST_PROFILE_DIR "$<IF:${_miaopic_is_rust_release},release,debug>")
     set(MIAOPIC_CARGO_PROFILE_ARGS "$<${_miaopic_is_rust_release}:--release>")
     set(_miaopic_rust_profile_label "multi-config")
 else()
-    if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
+    if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
         set(MIAOPIC_RUST_PROFILE_DIR "release")
         set(MIAOPIC_CARGO_PROFILE_ARGS "--release")
     else()
@@ -94,8 +94,8 @@ if(MIAOPIC_IS_MULTI_CONFIG)
         IMPORTED_IMPLIB "${_miaopic_rust_debug_dir}/${_miaopic_ffi_implib_name}"
         IMPORTED_LOCATION_DEBUG "${_miaopic_rust_debug_dir}/${_miaopic_ffi_dll_name}"
         IMPORTED_IMPLIB_DEBUG "${_miaopic_rust_debug_dir}/${_miaopic_ffi_implib_name}"
-        IMPORTED_LOCATION_MINSIZEREL "${_miaopic_rust_debug_dir}/${_miaopic_ffi_dll_name}"
-        IMPORTED_IMPLIB_MINSIZEREL "${_miaopic_rust_debug_dir}/${_miaopic_ffi_implib_name}"
+        IMPORTED_LOCATION_MINSIZEREL "${_miaopic_rust_release_dir}/${_miaopic_ffi_dll_name}"
+        IMPORTED_IMPLIB_MINSIZEREL "${_miaopic_rust_release_dir}/${_miaopic_ffi_implib_name}"
         IMPORTED_LOCATION_RELEASE "${_miaopic_rust_release_dir}/${_miaopic_ffi_dll_name}"
         IMPORTED_IMPLIB_RELEASE "${_miaopic_rust_release_dir}/${_miaopic_ffi_implib_name}"
         IMPORTED_LOCATION_RELWITHDEBINFO "${_miaopic_rust_release_dir}/${_miaopic_ffi_dll_name}"

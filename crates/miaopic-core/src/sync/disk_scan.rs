@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -891,6 +891,41 @@ fn cleanup_deleted_empty_folders(
         }
         tx.commit()?;
         Ok(removed)
+    })
+}
+
+/// 仅读取文件首部（最高 64 KB）轻量探测格式、宽高与色彩/HDR 元信息（用于已校验完哈希的大文件补齐元数据，零整文件重读）。
+pub(crate) fn probe_header_meta_only(path: &Path, known_hash: &str) -> Option<MediaMetadata> {
+    let mut file = File::open(path).ok()?;
+    let mut header =
+        Vec::with_capacity(crate::media::mem_budget::HEADER_PRECHECK_BYTES.min(8192));
+    (&mut file)
+        .take(crate::media::mem_budget::HEADER_PRECHECK_BYTES as u64)
+        .read_to_end(&mut header)
+        .ok()?;
+    if header.is_empty() {
+        return None;
+    }
+    let probe_slice = &header[..header.len().min(MAGIC_PROBE_LEN)];
+    let fmt = crate::media::format::detect_format(path, probe_slice).ok()?;
+    let (width, height) = probe_dimensions_lightweight(path, fmt, &header).unwrap_or((0, 0));
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let hdr_meta = crate::media::hdr::probe_hdr_metadata(fmt, &ext, &header);
+    let (color_mode, bit_depth, hdr_type, icc_profile) =
+        crate::media::router::color_meta(fmt, &header, hdr_meta.as_ref());
+    Some(MediaMetadata {
+        hash: known_hash.to_string(),
+        format: fmt,
+        width,
+        height,
+        color_mode,
+        bit_depth,
+        hdr_type,
+        icc_profile,
     })
 }
 

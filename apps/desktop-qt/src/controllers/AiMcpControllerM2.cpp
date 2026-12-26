@@ -200,6 +200,10 @@ void AiMcpController::sendChatMessage(const QString& text, bool attachImages) {
 
 void AiMcpController::sendChatToSession(const QString& sessionId, const QString& text,
                                         bool attachImages) {
+    // 发送内置 AI 对话前强制同步最新 UI 选区、当前文件夹与白板节点上下文（兼容本地 HTTP MCP 服务未运行场景）
+    m_uiContextSyncTimer.stop();
+    pushUiContextToRust(true);
+
     // 先在本地消息流乐观插入用户气泡
     QVariantMap userBubble;
     userBubble.insert(QStringLiteral("id"), QStringLiteral("pending_user"));

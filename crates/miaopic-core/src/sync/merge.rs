@@ -659,12 +659,18 @@ pub fn apply_op(conn: &Connection, managed_root_id: &str, op: &OpEntry) -> MiaoR
 }
 
 /// 将单条远端 OpLog 合并到本地 SQLite，区分 `Applied` / `Skipped` / `Deferred`。
+#[derive(Default)]
+struct DeferredStackRepairs {
+    shrunk: HashSet<String>,
+    cover_only: HashSet<String>,
+}
+
 pub fn apply_op_outcome(
     conn: &Connection,
     managed_root_id: &str,
     op: &OpEntry,
 ) -> MiaoResult<ApplyOutcome> {
-    apply_op_outcome_inner(conn, managed_root_id, op, None)
+    apply_op_outcome_inner(conn, managed_root_id, op, None, None)
 }
 
 fn apply_op_outcome_inner(
@@ -672,6 +678,7 @@ fn apply_op_outcome_inner(
     managed_root_id: &str,
     op: &OpEntry,
     mut deferred_fts: Option<&mut HashSet<String>>,
+    mut deferred_stacks: Option<&mut DeferredStackRepairs>,
 ) -> MiaoResult<ApplyOutcome> {
     let ts = system_now_ms() as i64;
     match &op.kind {
@@ -1384,6 +1391,11 @@ fn apply_op_outcome_inner(
             .execute(params![id, norm_kind, title, effective_cover.as_deref(), ts])?;
             clear_tombstone(conn, "stack", id)?;
             write_claim_field(conn, "stack", id, "__row", &op.hlc)?;
+            if let Some(ds) = deferred_stacks.as_deref_mut() {
+                ds.cover_only.insert(id.clone());
+            } else {
+                crate::db::stacks::repair_stack_cover_without_dissolve(conn, id, ts)?;
+            }
             Ok(ApplyOutcome::Applied)
         }
 
@@ -1405,6 +1417,13 @@ fn apply_op_outcome_inner(
             {
                 return Ok(ApplyOutcome::Skipped);
             }
+            let prev_stack_id: Option<String> = conn
+                .query_row(
+                    "SELECT stack_id FROM asset_stack_items WHERE asset_id = ?1",
+                    params![&target_asset],
+                    |r| r.get(0),
+                )
+                .optional()?;
             if *present {
                 let s_miss = require_parent(conn, EntityTable::Stacks, "stack", "__row", stack_id)?;
                 let a_miss = require_parent(conn, EntityTable::Assets, "asset", "__base", &target_asset)?;
@@ -1421,11 +1440,31 @@ fn apply_op_outcome_inner(
                        stack_id = excluded.stack_id, sort_order = excluded.sort_order",
                 )?
                 .execute(params![stack_id, &target_asset, sort_order, ts])?;
+                if let Some(prev_sid) = prev_stack_id.as_deref().filter(|s| *s != stack_id) {
+                    if let Some(ds) = deferred_stacks.as_deref_mut() {
+                        ds.shrunk.insert(prev_sid.to_string());
+                    } else {
+                        crate::db::stacks::repair_or_dissolve_stack(conn, prev_sid, ts)?;
+                    }
+                }
+                if let Some(ds) = deferred_stacks.as_deref_mut() {
+                    ds.cover_only.insert(stack_id.clone());
+                } else {
+                    crate::db::stacks::repair_stack_cover_without_dissolve(conn, stack_id, ts)?;
+                }
             } else {
-                conn.prepare_cached(
-                    "DELETE FROM asset_stack_items WHERE stack_id = ?1 AND asset_id = ?2",
-                )?
-                .execute(params![stack_id, &target_asset])?;
+                let deleted = conn
+                    .prepare_cached(
+                        "DELETE FROM asset_stack_items WHERE stack_id = ?1 AND asset_id = ?2",
+                    )?
+                    .execute(params![stack_id, &target_asset])?;
+                if deleted > 0 {
+                    if let Some(ds) = deferred_stacks.as_deref_mut() {
+                        ds.shrunk.insert(stack_id.clone());
+                    } else {
+                        crate::db::stacks::repair_or_dissolve_stack(conn, stack_id, ts)?;
+                    }
+                }
             }
             write_claim_field(conn, "stack_item", stack_id, &target_asset, &op.hlc)?;
             Ok(ApplyOutcome::Applied)
@@ -1546,6 +1585,17 @@ fn merge_asset_relations_into_existing(
     old_id: &str,
     target_id: &str,
 ) -> MiaoResult<()> {
+    let mut affected_stacks: Vec<String> = conn
+        .prepare(
+            "SELECT stack_id FROM asset_stack_items WHERE asset_id IN (?1, ?2)
+             UNION
+             SELECT id FROM asset_stacks WHERE cover_asset_id IN (?1, ?2)",
+        )?
+        .query_map(params![old_id, target_id], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    affected_stacks.sort();
+    affected_stacks.dedup();
+
     conn.execute(
         "UPDATE assets SET rel_path = ?2 WHERE id = ?1",
         params![old_id, format!("__merge_tmp__{old_id}")],
@@ -1555,6 +1605,9 @@ fn merge_asset_relations_into_existing(
     }
     crate::db::fts::delete_row(conn, old_id)?;
     conn.execute("DELETE FROM assets WHERE id = ?1", params![old_id])?;
+    if !affected_stacks.is_empty() {
+        crate::db::stacks::repair_stacks(conn, &affected_stacks, system_now_ms() as i64)?;
+    }
     crate::color::index::invalidate_conn(conn);
     crate::vector::index::invalidate_conn(conn);
     Ok(())
@@ -1867,6 +1920,7 @@ pub fn apply_remote_batch(
 
     let mut total_applied = 0u32;
     let mut dirty_fts_ids = HashSet::new();
+    let mut dirty_stacks = DeferredStackRepairs::default();
     let mut pending = ready_queue;
     for _ in 0..MAX_CONVERGENCE_PASSES {
         if pending.is_empty() {
@@ -1875,7 +1929,13 @@ pub fn apply_remote_batch(
         let mut next_pending = Vec::new();
         let mut applied_this_pass = 0u32;
         for (op, retries) in pending {
-            match apply_op_outcome_inner(conn, target_root_id, &op, Some(&mut dirty_fts_ids))? {
+            match apply_op_outcome_inner(
+                conn,
+                target_root_id,
+                &op,
+                Some(&mut dirty_fts_ids),
+                Some(&mut dirty_stacks),
+            )? {
                 ApplyOutcome::Applied => {
                     applied_this_pass += 1;
                     total_applied += 1;
@@ -1887,6 +1947,24 @@ pub fn apply_remote_batch(
         pending = next_pending;
         if applied_this_pass == 0 {
             break;
+        }
+    }
+
+    let repair_ts = system_now_ms() as i64;
+    if !dirty_stacks.shrunk.is_empty() {
+        let mut sids: Vec<String> = dirty_stacks.shrunk.iter().cloned().collect();
+        sids.sort();
+        crate::db::stacks::repair_stacks(conn, &sids, repair_ts)?;
+    }
+    if !dirty_stacks.cover_only.is_empty() {
+        let mut cids: Vec<String> = dirty_stacks
+            .cover_only
+            .into_iter()
+            .filter(|id| !dirty_stacks.shrunk.contains(id))
+            .collect();
+        cids.sort();
+        for cid in &cids {
+            crate::db::stacks::repair_stack_cover_without_dissolve(conn, cid, repair_ts)?;
         }
     }
 

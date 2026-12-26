@@ -494,22 +494,43 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    #[test]
-    fn cancelled_high_jobs_clear_foreground_work_and_still_invoke_cancel_callback() {
-        let sched = ThumbScheduler::new(2);
-        let cancelled_hits = Arc::new(AtomicUsize::new(0));
-        // 占满工作线程以便排队任务保持在队列中
+    struct GateReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for GateReleaseGuard {
+        fn drop(&mut self) {
+            let mut open = self.0.0.lock();
+            *open = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    fn occupy_workers(sched: &ThumbScheduler, count: usize) -> (Arc<(Mutex<bool>, Condvar)>, GateReleaseGuard) {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        for _ in 0..2 {
+        let guard = GateReleaseGuard(Arc::clone(&gate));
+        let entered = Arc::new(AtomicUsize::new(0));
+        for _ in 0..count {
             let g = Arc::clone(&gate);
+            let e = Arc::clone(&entered);
             sched.submit(ThumbPriority::High, move |_, _| {
+                e.fetch_add(1, Ordering::Release);
                 let mut open = g.0.lock();
                 while !*open {
                     g.1.wait(&mut open);
                 }
             });
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while entered.load(Ordering::Acquire) < count && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(entered.load(Ordering::Acquire), count);
+        (gate, guard)
+    }
+
+    #[test]
+    fn cancelled_high_jobs_clear_foreground_work_and_still_invoke_cancel_callback() {
+        let sched = ThumbScheduler::new(2);
+        let (gate, _gate_guard) = occupy_workers(&sched, 2);
+        let cancelled_hits = Arc::new(AtomicUsize::new(0));
 
         let mut ids = Vec::new();
         for _ in 0..20 {
@@ -539,17 +560,7 @@ mod tests {
     #[test]
     fn external_atomic_cancel_before_scheduler_cancel_or_pop_never_leaks_live_count() {
         let sched = ThumbScheduler::new(2);
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        for _ in 0..2 {
-            let g = Arc::clone(&gate);
-            sched.submit(ThumbPriority::High, move |_, _| {
-                let mut open = g.0.lock();
-                while !*open {
-                    g.1.wait(&mut open);
-                }
-            });
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (gate, _gate_guard) = occupy_workers(&sched, 2);
 
         // 1) 外部先置位原子后再调用 cancel(id)：live_high 必须立即精确减 1
         let c1 = Arc::new(AtomicBool::new(false));

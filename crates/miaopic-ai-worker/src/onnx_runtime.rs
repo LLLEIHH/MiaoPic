@@ -99,7 +99,14 @@ impl OnnxRuntimeProbe {
     }
 
     pub fn probe(models_dir: &Path, tier: &str, requested_backend: &str) -> Self {
-        let tier_dir = models_dir.join(tier);
+        let abs_models_dir = if models_dir.is_absolute() {
+            models_dir.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(models_dir))
+                .unwrap_or_else(|_| models_dir.to_path_buf())
+        };
+        let tier_dir = abs_models_dir.join(tier);
         let vision_model_ready = tier_dir.join("vision.onnx").is_file();
         let text_model_ready = tier_dir.join("text.onnx").is_file();
         let tokenizer_ready =
@@ -110,11 +117,18 @@ impl OnnxRuntimeProbe {
             && tier_dir.join("ocr_rec.onnx").is_file()
             && ocr_dict_ready;
 
-        let dll_candidates = [
-            models_dir.join("runtime").join("onnxruntime.dll"),
+        // 仅允许从受控锚定绝对路径加载 onnxruntime.dll，严禁回退裸文件名 "onnxruntime.dll" 触发 CWD/PATH DLL 劫持
+        let mut dll_candidates = vec![
+            abs_models_dir.join("runtime").join("onnxruntime.dll"),
             tier_dir.join("onnxruntime.dll"),
-            PathBuf::from("onnxruntime.dll"),
         ];
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|p| p.is_absolute())
+        {
+            dll_candidates.push(exe_dir.join("onnxruntime.dll"));
+        }
 
         let mut dll_path = None;
         let mut ort_version = None;
@@ -122,7 +136,7 @@ impl OnnxRuntimeProbe {
         let mut probed_lib = None;
 
         for cand in dll_candidates {
-            if !cand.is_file() && cand != Path::new("onnxruntime.dll") {
+            if !cand.is_absolute() || !cand.is_file() {
                 continue;
             }
             if let Ok(lib) = load_ort_library(&cand) {
@@ -200,22 +214,32 @@ pub struct OrtRuntime {
 fn load_ort_library(dll_path: &Path) -> Result<Library, libloading::Error> {
     #[cfg(windows)]
     {
-        // Windows 绝对路径优先启用 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS，
-        // 确保同目录 DirectML.dll 等伴生依赖不会被系统目录旧版本或 PATH 误解析
+        // Windows 强制要求绝对路径并固定搜索目录（DLL 所在目录 + 宿主程序目录 + System32），
+        // 严禁回退默认 Library::new 搜索当前工作目录（CWD）与用户 PATH 造成 DLL 劫持。
         const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
-        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
-        if dll_path.is_absolute() {
-            if let Ok(win_lib) = unsafe {
-                libloading::os::windows::Library::load_with_flags(
-                    dll_path,
-                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-                )
-            } {
-                return Ok(Library::from(win_lib));
-            }
-        }
+        const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let abs = if dll_path.is_absolute() {
+            dll_path.to_path_buf()
+        } else if let Ok(canon) = std::fs::canonicalize(dll_path) {
+            canon
+        } else {
+            PathBuf::new()
+        };
+        let win_lib = unsafe {
+            libloading::os::windows::Library::load_with_flags(
+                &abs,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                    | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                    | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )?
+        };
+        Ok(Library::from(win_lib))
     }
-    unsafe { Library::new(dll_path) }
+    #[cfg(not(windows))]
+    {
+        unsafe { Library::new(dll_path) }
+    }
 }
 
 impl OrtRuntime {
@@ -829,4 +853,34 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
         sign | ((exp + (127 - 15)) << 23) | (frac << 13)
     };
     f32::from_bits(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_ignores_untrusted_cwd_dll_when_models_dir_has_no_runtime() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("miaopic_ort_probe_test_{nonce}"));
+        let empty_models = dir.join("models");
+        let fake_cwd = dir.join("cwd");
+        std::fs::create_dir_all(&empty_models).unwrap();
+        std::fs::create_dir_all(&fake_cwd).unwrap();
+        std::fs::write(fake_cwd.join("onnxruntime.dll"), b"MZ_untrusted_cwd_dll").unwrap();
+
+        let probe = OnnxRuntimeProbe::probe(&empty_models, "lite", "auto");
+        // 不得回退拼接裸相对路径 PathBuf::from("onnxruntime.dll")
+        assert!(
+            probe
+                .dll_path
+                .as_ref()
+                .is_none_or(|p| p.is_absolute() && !p.starts_with(&fake_cwd))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

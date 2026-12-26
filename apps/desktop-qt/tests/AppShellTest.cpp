@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <memory>
+#include <thread>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -962,6 +963,17 @@ private slots:
             QVERIFY(!ctrl2.canAutoCheckToday(QDateTime(QDate(2026, 12, 26), QTime(18, 0))));
             QVERIFY(ctrl2.canAutoCheckToday(QDateTime(QDate(2026, 12, 27), QTime(9, 0))));
         }
+
+        // [P1-06] 高频初始化/关闭/析构生命周期压力测试，验证 SafeEventHandle 绑定与注销线程安全
+        for (int i = 0; i < 16; ++i) {
+            auto ctrl = std::make_unique<miaopic::UpdateController>(nullptr);
+            ctrl->initialize(nullptr, nullptr, cfgDir.path());
+            std::thread canceller([]() { miaopic_update_cancel_download(); });
+            ctrl->shutdown();
+            ctrl.reset();
+            canceller.join();
+        }
+        QCoreApplication::processEvents();
     }
 };
 

@@ -162,6 +162,38 @@ Item {
         cropRoot.nodeId = ""
     }
 
+    Connections {
+        target: BoardController
+        function onBoardStateChanged(): void {
+            if (!BoardController.boardOpen && cropRoot.active) {
+                cropRoot.cancelCrop()
+            }
+        }
+        function onBoardLoaded(): void {
+            if (cropRoot.active) {
+                cropRoot.cancelCrop()
+            }
+        }
+        function onNodesChanged(): void {
+            if (!cropRoot.active) return
+            const m = BoardController.nodeById(cropRoot.nodeId)
+            if (!m || !m.id || String(m.nodeType) !== "image") {
+                cropRoot.cancelCrop()
+            } else {
+                cropRoot.nodeMeta = m
+            }
+        }
+        function onActiveImageStateChanged(): void {
+            if (!cropRoot.active) return
+            const m = BoardController.nodeById(cropRoot.nodeId)
+            if (!m || !m.id || String(m.nodeType) !== "image") {
+                cropRoot.cancelCrop()
+            } else {
+                cropRoot.nodeMeta = m
+            }
+        }
+    }
+
     visible: cropRoot.active
     anchors.fill: parent
     focus: cropRoot.active

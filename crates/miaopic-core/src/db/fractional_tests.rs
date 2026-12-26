@@ -16,10 +16,11 @@
 
     #[test]
     fn key_before_next() {
-        for next in ["V", "1", "z", "a0", "V0", "00", "000", "a1", "az"] {
+        for next in ["V", "1", "z", "a0", "V0", "a1", "az"] {
             let k = between(None, Some(next)).unwrap();
             assert!(k.as_str() < next, "{k:?} 应小于 {next:?}");
             assert!(!k.is_empty());
+            assert!(!k.ends_with('0'), "生成的前插键不得以 '0' 结尾: {k:?}");
         }
     }
 
@@ -72,9 +73,11 @@
     }
 
     #[test]
-    fn all_min_chars_use_prefix_trim() {
-        assert_eq!(between(None, Some("00")).unwrap(), "0");
-        assert_eq!(between(None, Some("000")).unwrap(), "00");
+    fn all_min_chars_report_exhaustion_to_trigger_renumber() {
+        for zero_key in ["0", "00", "000"] {
+            let err = between(None, Some(zero_key)).unwrap_err();
+            assert_eq!(err.code(), crate::error::ERR_INVALID_ARGS);
+        }
     }
 
     #[test]
@@ -318,4 +321,30 @@
         }
         all.reverse();
         assert!(is_strictly_sorted(&all), "100 次连续头部插入结果必须严格升序");
+    }
+
+    #[test]
+    fn prepend_exhaustion_at_max_len_returns_err_without_all_zero_deadlock() {
+        let mut cur = between(None, None).unwrap();
+        let mut generated = vec![cur.clone()];
+        let mut exhausted_at = None;
+        for step in 1..=400 {
+            match between(None, Some(&cur)) {
+                Ok(next) => {
+                    assert!(next.len() <= MAX_LEN);
+                    assert!(!next.ends_with('0'), "step {step} 不得产出尾 '0' 死锁键: {next:?}");
+                    assert!(next < cur);
+                    cur = next.clone();
+                    generated.push(next);
+                }
+                Err(e) => {
+                    assert_eq!(e.code(), crate::error::ERR_INVALID_ARGS);
+                    exhausted_at = Some(step);
+                    break;
+                }
+            }
+        }
+        assert_eq!(exhausted_at, Some(320), "应在触达 MAX_LEN=64 边界时立即报错触发重排");
+        generated.reverse();
+        assert!(is_strictly_sorted(&generated));
     }

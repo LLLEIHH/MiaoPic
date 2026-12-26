@@ -217,7 +217,13 @@ pub fn rebind_local_indexed_root_to_dir(conn: &Connection, library_dir: &Path) -
             primary_id
                 .as_deref()
                 .and_then(|rid| super::roots::get(conn, rid).ok().flatten())
-                .filter(|r| r.mode == super::roots::RootMode::Indexed)
+                .filter(|r| {
+                    r.mode == super::roots::RootMode::Indexed
+                        && !super::indexed_fs::is_external_eagle_root_path(
+                            &r.root_path,
+                            Some(library_dir),
+                        )
+                })
         } else {
             None
         }
@@ -225,7 +231,7 @@ pub fn rebind_local_indexed_root_to_dir(conn: &Connection, library_dir: &Path) -
         None
     };
 
-    // 2) 历史旧索引库（尚未写入 library_kind）：仅在旧路径已失效且非托管布局、且目录与库资产吻合时自动重绑
+    // 2) 历史旧索引库（尚未写入 library_kind）：仅在旧路径已失效且非托管布局、非外部 Eagle 引用根且目录与库资产吻合时自动重绑
     let target_root = match explicit_target {
         Some(r) => Some(r),
         None => {
@@ -236,7 +242,12 @@ pub fn rebind_local_indexed_root_to_dir(conn: &Connection, library_dir: &Path) -
             } else {
                 super::roots::list(conn)?
                     .into_iter()
-                    .next()
+                    .find(|r| {
+                        !super::indexed_fs::is_external_eagle_root_path(
+                            &r.root_path,
+                            Some(library_dir),
+                        )
+                    })
                     .filter(|r| {
                         r.mode == super::roots::RootMode::Indexed
                             && normalize_path_key(Path::new(&r.root_path)) != dir_key
@@ -414,6 +425,14 @@ pub fn open_library_with_gen(
         } else if create_if_missing {
             let mut db = Db::open(db_path, OpenMode::ReadWrite)?;
             let report = migrate(db.conn_mut())?;
+            if super::indexed_fs::read_persisted_library_kind(db.conn())?.is_none()
+                && super::roots::list(db.conn())?.is_empty()
+            {
+                super::indexed_fs::set_library_kind(
+                    db.conn(),
+                    super::indexed_fs::LibraryKind::Managed,
+                )?;
+            }
             db.wal_checkpoint_truncate()?;
             db.close()?;
             Ok((report.applied, 0))

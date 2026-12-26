@@ -49,6 +49,7 @@ private slots:
     void contextMenuActionsTransformsGroupingAndCollageExport();
     void dropImageNodesAndImportedAssetsIntoFrames();
     void imageDockBarStateRotatedBoundsAndBatchReset();
+    void permanentDeleteScrubsOpenBoardFailedSwitchPreservesSessionAndDeletedReloadCloses();
 };
 
 void BoardTest::bundledFontWeightGlyphConsistency() {
@@ -879,6 +880,126 @@ void BoardTest::imageDockBarStateRotatedBoundsAndBatchReset() {
 
     board.flushDirtyPatchSync();
     board.closeBoard();
+    lib.shutdown();
+    engine.shutdown();
+}
+
+void BoardTest::permanentDeleteScrubsOpenBoardFailedSwitchPreservesSessionAndDeletedReloadCloses() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("board-fk-safety/library.db"));
+    const QString imgDir = tmp.filePath(QStringLiteral("imgs"));
+    QDir().mkpath(imgDir);
+    QVERIFY(writePng(imgDir + QStringLiteral("/a.png"), 160, 120, QColor(50, 130, 220)));
+    QVERIFY(writePng(imgDir + QStringLiteral("/b.png"), 120, 160, QColor(220, 90, 60)));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+    miaopic::BoardController board(nullptr);
+    board.initialize(&engine, &lib, &registry, &shell);
+    QObject::connect(&org, &miaopic::OrganizeController::assetsPermanentlyRemoved, &board,
+                     &miaopic::BoardController::onAssetsPermanentlyRemoved);
+
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({imgDir}, QStringLiteral("managed"));
+    QTRY_COMPARE_WITH_TIMEOUT(impSpy.count(), 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 2, 5000);
+    const QString a0 = lib.cardAssetIdForIndex(0);
+    const QString a1 = lib.cardAssetIdForIndex(1);
+    QVERIFY(!a0.isEmpty() && !a1.isEmpty());
+
+    QSignalSpy loadedSpy(&board, &miaopic::BoardController::boardLoaded);
+    board.createBoard(QStringLiteral("外键与切库保护板"), QStringLiteral("dots"), true);
+    QTRY_COMPARE_WITH_TIMEOUT(loadedSpy.count(), 1, 5000);
+    const QString b1Id = board.boardId();
+    QVERIFY(!b1Id.isEmpty());
+
+    board.addImageNodes({a0, a1}, 100.0, 100.0);
+    QCOMPARE(board.nodeCount(), 2);
+    QString n0Id;
+    for (const QVariant& v : board.nodes()) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("assetId")).toString() == a0) {
+            n0Id = m.value(QStringLiteral("id")).toString();
+        }
+    }
+    QVERIFY(!n0Id.isEmpty());
+
+    // 先做一次位移产生包含 a0 的撤销快照并同步落盘
+    board.beginTransform({n0Id});
+    board.moveNodesInMemory({n0Id}, 30.0, 20.0);
+    board.finishTransform(false);
+    board.flushDirtyPatchSync();
+    QVERIFY(board.canUndo());
+
+    // 1) [P1-07] 白板保持打开期间永久删除 a0：节点与撤销栈应立即清洗为缺失占位，后续编辑与落盘不触发外键回滚
+    QSignalSpy mutSpy(&org, &miaopic::OrganizeController::mutationCompleted);
+    org.removeAssets({a0}, QStringLiteral("permanent"));
+    QTRY_COMPARE_WITH_TIMEOUT(mutSpy.count(), 1, 5000);
+
+    QCOMPARE(board.nodeById(n0Id).value(QStringLiteral("assetId")).toString(), QString());
+    QCOMPARE(board.nodeById(n0Id).value(QStringLiteral("missingAsset")).toBool(), true);
+
+    board.undo();
+    QCOMPARE(board.nodeById(n0Id).value(QStringLiteral("assetId")).toString(), QString());
+    board.redo();
+    board.beginTransform({n0Id});
+    board.moveNodesInMemory({n0Id}, 12.0, 18.0);
+    board.finishTransform(false);
+    const QString txtId =
+        board.addTextNode(QStringLiteral("删图后新增文字不丢失"), 420.0, 260.0, 220.0, 80.0);
+    QVERIFY(!txtId.isEmpty());
+    board.flushDirtyPatchSync();
+    board.closeBoard();
+
+    loadedSpy.clear();
+    board.openBoard(b1Id);
+    QTRY_COMPARE_WITH_TIMEOUT(loadedSpy.count(), 1, 5000);
+    QCOMPARE(board.nodeCount(), 3);
+    QVERIFY(!board.nodeById(txtId).isEmpty());
+    QCOMPARE(board.nodeById(n0Id).value(QStringLiteral("missingAsset")).toBool(), true);
+
+    // 2) [P2-03] 尝试切换至无效目标库失败时，原库打开中的白板与撤销历史必须完整保留
+    board.beginTransform({txtId});
+    board.moveNodesInMemory({txtId}, 25.0, -10.0);
+    board.finishTransform(false);
+    QVERIFY(board.canUndo());
+
+    const QString invalidDbDir = tmp.filePath(QStringLiteral("broken-target/library.db"));
+    QVERIFY(QDir().mkpath(invalidDbDir));  // 目录冒充 .db 文件触发 SQLite 打开失败
+    QSignalSpy openFailSpy(&lib, &miaopic::LibraryController::libraryOpenFailed);
+    lib.openLibrary(invalidDbDir, false, false);
+    QTRY_COMPARE_WITH_TIMEOUT(openFailSpy.count(), 1, 5000);
+    QVERIFY(lib.libraryOpen());
+    QVERIFY(board.boardOpen());
+    QCOMPARE(board.boardId(), b1Id);
+    QVERIFY(board.canUndo());
+
+    // 3) [P2-05] 外部/AI 已删除当前白板后触发 reloadBoardFromExternalMutation：不反向刷脏且自动关板
+    board.setViewportInMemory(120.0, 80.0, 1.5, true);
+    miaopic::BoardController externalActor(nullptr);
+    externalActor.initialize(&engine, &lib, &registry, &shell);
+    externalActor.deleteBoard(b1Id);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.boards().size(), 0, 5000);
+
+    board.reloadBoardFromExternalMutation(b1Id);
+    QTRY_VERIFY_WITH_TIMEOUT(!board.boardOpen(), 5000);
+    QVERIFY(board.boardId().isEmpty());
+
     lib.shutdown();
     engine.shutdown();
 }

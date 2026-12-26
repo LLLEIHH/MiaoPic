@@ -99,7 +99,10 @@ void SyncController::ensureManagedRoot(const QString& nameHint) {
             if (obj.contains(QStringLiteral("status"))) {
                 applyStatusObject(obj.value(QStringLiteral("status")).toObject());
             }
-            if (m_library != nullptr) m_library->refreshSnapshot();
+            if (m_library != nullptr) {
+                m_library->syncKnownLibraryKind(QStringLiteral("managed"));
+                m_library->refreshSnapshot();
+            }
             showToast(QStringLiteral("托管素材根目录已就绪，可开启跨端增量同步"),
                       QStringLiteral("success"));
         },
@@ -117,6 +120,7 @@ void SyncController::ensureIndexedRoot(const QString& nameHint) {
                 applyStatusObject(obj.value(QStringLiteral("status")).toObject());
             }
             if (m_library != nullptr) {
+                m_library->syncKnownLibraryKind(QStringLiteral("indexed"), libName);
                 m_library->refreshSnapshot();
                 m_library->refreshOffline();
             }
@@ -144,6 +148,7 @@ void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nam
             recordRecentLibrary(dbPath, libName, obj.value(QStringLiteral("nasRootPath")).toString(),
                                 true, obj.value(QStringLiteral("libraryId")).toString());
             if (m_library != nullptr) {
+                m_library->syncKnownLibraryKind(QStringLiteral("nas_shared"), libName);
                 m_library->refreshSnapshot();
                 m_library->refreshOffline();
             }

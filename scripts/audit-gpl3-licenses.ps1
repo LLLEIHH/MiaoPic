@@ -52,18 +52,48 @@ Get-ChildItem -Path $V3Root -Recurse -File -ErrorAction SilentlyContinue | Where
 
 Write-Host "==> 2. 检查 Cargo.lock 禁止依赖（AGPL / lcms2 / ultrahdr-rs / zenjpeg / zentone）" -ForegroundColor Cyan
 $bannedCrates = @("lcms2", "lcms2-sys", "ultrahdr-rs", "zenjpeg", "zentone")
-$lockText = Get-Content -Path $LockFile -Raw
-$lockMatches = [regex]::Matches($lockText, '(?m)^name = "([^"]+)"')
+$workspaceCrates = @(
+    "miaopic-codec-abi",
+    "miaopic-codec-reference",
+    "miaopic-core",
+    "miaopic-ai",
+    "miaopic-ai-worker",
+    "miaopic-mcp",
+    "miaopic-ffi",
+    "miaopic-plugin-sdk",
+    "miaopic-installer"
+)
+$lockText = Get-Content -Path $LockFile -Raw -Encoding UTF8
+$pkgBlocks = [regex]::Split($lockText, '(?m)^\[\[package\]\]\s*$') | Select-Object -Skip 1
 $activeCrates = New-Object System.Collections.Generic.HashSet[string]
-foreach ($m in $lockMatches) {
-    $name = $m.Groups[1].Value
+$thirdPartyPackages = New-Object System.Collections.Generic.List[object]
+$seenPkgKeys = New-Object System.Collections.Generic.HashSet[string]
+
+foreach ($block in $pkgBlocks) {
+    $nameM = [regex]::Match($block, '(?m)^name\s*=\s*"([^"]+)"')
+    $verM  = [regex]::Match($block, '(?m)^version\s*=\s*"([^"]+)"')
+    if (-not $nameM.Success -or -not $verM.Success) { continue }
+    $name = $nameM.Groups[1].Value
+    $ver  = $verM.Groups[1].Value
+    $hasSource = [regex]::IsMatch($block, '(?m)^source\s*=\s*"')
     [void]$activeCrates.Add($name)
     if ($bannedCrates -contains $name) {
-        $errors.Add("Cargo.lock 包含禁止依赖 crate: $name")
+        $errors.Add("Cargo.lock 包含禁止依赖 crate: $name@$ver")
+    }
+    if (-not $hasSource -or ($workspaceCrates -contains $name)) {
+        continue
+    }
+    $pkgKey = "$name@$ver"
+    if ($seenPkgKeys.Add($pkgKey)) {
+        $thirdPartyPackages.Add([pscustomobject]@{
+            Name    = $name
+            Version = $ver
+            Key     = $pkgKey
+        })
     }
 }
 
-Write-Host "==> 3. 审计当前活跃 crate 的 SPDX 许可证（对照 deny.toml 白名单）" -ForegroundColor Cyan
+Write-Host "==> 3. 审计当前活跃第三方 crate 的 SPDX 许可证（对照 deny.toml 白名单）" -ForegroundColor Cyan
 $forbiddenLicensePatterns = @(
     '(?i)\bAGPL-',
     '(?i)\bGPL-2\.0-only\b',
@@ -71,21 +101,65 @@ $forbiddenLicensePatterns = @(
     '(?i)\bBSL-1\.1\b',
     '(?i)\bProprietary\b'
 )
-if (Test-Path $VendorDir) {
-    foreach ($crateName in ($activeCrates | Sort-Object)) {
-        $crateToml = Join-Path (Join-Path $VendorDir $crateName) "Cargo.toml"
-        if (-not (Test-Path $crateToml)) { continue }
-        $tomlText = Get-Content -Path $crateToml -Raw
+$cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+    $env:CARGO_HOME
+} else {
+    Join-Path $env:USERPROFILE ".cargo"
+}
+$registrySrcRoot = Join-Path $cargoHome "registry\src"
+$registryIndexDirs = @()
+if (Test-Path -LiteralPath $registrySrcRoot) {
+    $registryIndexDirs = @(Get-ChildItem -LiteralPath $registrySrcRoot -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+}
+
+if ((Test-Path -LiteralPath $VendorDir) -or ($registryIndexDirs.Count -gt 0)) {
+    foreach ($pkg in ($thirdPartyPackages | Sort-Object Name, Version)) {
+        $crateToml = ""
+        if (Test-Path -LiteralPath $VendorDir) {
+            $versionedDir = Join-Path $VendorDir "$($pkg.Name)-$($pkg.Version)"
+            $plainDir = Join-Path $VendorDir $pkg.Name
+            if (Test-Path -LiteralPath (Join-Path $versionedDir "Cargo.toml")) {
+                $crateToml = Join-Path $versionedDir "Cargo.toml"
+            } elseif (Test-Path -LiteralPath (Join-Path $plainDir "Cargo.toml")) {
+                $plainToml = Join-Path $plainDir "Cargo.toml"
+                $plainText = Get-Content -Path $plainToml -Raw -Encoding UTF8
+                $plainVerM = [regex]::Match($plainText, '(?m)^version\s*=\s*"([^"]+)"')
+                if (-not $plainVerM.Success -or $plainVerM.Groups[1].Value -eq $pkg.Version) {
+                    $crateToml = $plainToml
+                }
+            }
+        }
+        if ([string]::IsNullOrEmpty($crateToml)) {
+            foreach ($idxDir in $registryIndexDirs) {
+                $candToml = Join-Path (Join-Path $idxDir "$($pkg.Name)-$($pkg.Version)") "Cargo.toml"
+                if (Test-Path -LiteralPath $candToml) {
+                    $crateToml = $candToml
+                    break
+                }
+            }
+        }
+        if ([string]::IsNullOrEmpty($crateToml)) {
+            $errors.Add("未在 .cargo-vendor 或本地 Cargo registry 缓存中找到第三方依赖 '$($pkg.Key)' 对应版本的 Cargo.toml，拒绝跳过审计")
+            continue
+        }
+        $tomlText = Get-Content -Path $crateToml -Raw -Encoding UTF8
         $licMatch = [regex]::Match($tomlText, '(?m)^license\s*=\s*"([^"]+)"')
         if ($licMatch.Success) {
             $lic = $licMatch.Groups[1].Value
             foreach ($pat in $forbiddenLicensePatterns) {
                 if ($lic -match $pat) {
-                    $errors.Add("Crate '$crateName' 含不兼容许可证: $lic")
+                    $errors.Add("Crate '$($pkg.Key)' 含不兼容许可证: $lic")
                 }
+            }
+        } else {
+            $licFileMatch = [regex]::Match($tomlText, '(?m)^license-file\s*=\s*"([^"]+)"')
+            if (-not $licFileMatch.Success) {
+                $errors.Add("Crate '$($pkg.Key)' 缺少 license 与 license-file 元数据声明")
             }
         }
     }
+} elseif (-not (Get-Command cargo-deny -ErrorAction SilentlyContinue)) {
+    $errors.Add("未找到 .cargo-vendor、本地 Cargo registry 缓存或 cargo-deny，无法完成离线许可证合规审计")
 }
 
 if (Get-Command cargo-deny -ErrorAction SilentlyContinue) {

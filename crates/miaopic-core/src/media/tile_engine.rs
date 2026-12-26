@@ -402,16 +402,22 @@ fn probe_file_dimensions(path: &Path) -> MiaoResult<(u32, u32, ImageFormat)> {
     let fmt = format::detect_format(path, &probe)?;
     let (w, h) = match fmt {
         ImageFormat::Png => {
-            let f = File::open(path)?;
-            let dec = png::Decoder::new(BufReader::with_capacity(32 * 1024, f));
-            let r = dec.read_info().map_err(|e| MiaoError::DecodeFailed(format!("PNG 头部解析失败: {e}")))?;
+            let mut f = File::open(path)?;
+            let mut reader_buf = BufReader::with_capacity(32 * 1024, &mut f);
+            let r = png::Decoder::new(&mut reader_buf)
+                .read_info()
+                .map_err(|e| MiaoError::DecodeFailed(format!("PNG 头部解析失败: {e}")))?;
             let (rw, rh) = (r.info().width, r.info().height);
-            let orient = r
+            let pre_exif = r
                 .info()
                 .exif_metadata
                 .as_deref()
                 .and_then(decode::parse_tiff_orientation)
-                .filter(|o| (1..=8).contains(o))
+                .filter(|o| (1..=8).contains(o));
+            drop(r);
+            drop(reader_buf);
+            let orient = pre_exif
+                .or_else(|| super::tile_codecs::probe_png_exif_orientation_stream(&mut f))
                 .unwrap_or(1);
             if matches!(orient, 5..=8) { (rh, rw) } else { (rw, rh) }
         }
@@ -466,7 +472,9 @@ fn probe_jpeg_dimensions_stream(path: &Path) -> MiaoResult<(u32, u32)> {
     let mut head = Vec::with_capacity(64 * 1024);
     (&mut f).take(64 * 1024).read_to_end(&mut head)?;
     let scan = decode::scan_jpeg_headers_once(&head);
-    if scan.width > 0 && scan.height > 0 {
+    let reached_sos_in_head = head.len() < 64 * 1024
+        || decode::for_each_jpeg_marker(&head, |_| std::ops::ControlFlow::Continue(())).is_some();
+    if scan.width > 0 && scan.height > 0 && reached_sos_in_head {
         return Ok(if matches!(scan.exif_orientation, 5..=8) {
             (scan.height, scan.width)
         } else {
@@ -474,7 +482,7 @@ fn probe_jpeg_dimensions_stream(path: &Path) -> MiaoResult<(u32, u32)> {
         });
     }
 
-    // 罕见超大 APP/XMP/ICC 头部超出 64 KB：直接按标记段流式 seek 定位 SOF 与 APP1 EXIF
+    // 超大 APP/XMP/ICC 头部超出 64 KB：按标记段流式 seek 同时定位 SOF 与 APP1 EXIF（含位于 SOF 之后的 APP1 EXIF）
     f.seek(SeekFrom::Start(0))?;
     let mut soi = [0u8; 2];
     f.read_exact(&mut soi)
@@ -483,8 +491,9 @@ fn probe_jpeg_dimensions_stream(path: &Path) -> MiaoResult<(u32, u32)> {
         return Err(MiaoError::DecodeFailed("JPEG 缺少 SOI 标记".into()));
     }
 
-    let mut orient = scan.exif_orientation;
-    let mut dims: Option<(u32, u32)> = None;
+    let mut exif_orient: Option<u16> = None;
+    let mut dims: Option<(u32, u32)> = (scan.width > 0 && scan.height > 0)
+        .then_some((scan.width, scan.height));
     let mut b = [0u8; 1];
     for _ in 0..512 {
         loop {
@@ -518,22 +527,33 @@ fn probe_jpeg_dimensions_stream(path: &Path) -> MiaoResult<(u32, u32)> {
         }
         let payload_len = seg_len - 2;
         let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
-        if is_sof && payload_len >= 5 {
+        if is_sof && dims.is_none() && payload_len >= 5 {
             let mut sof = [0u8; 5];
             f.read_exact(&mut sof)
                 .map_err(|e| MiaoError::DecodeFailed(format!("JPEG SOF 读取失败: {e}")))?;
             let rh = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
             let rw = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
             dims = Some((rw, rh));
-            break;
-        } else if marker == 0xE1 && orient == 1 && (14..=256 * 1024).contains(&payload_len) {
+            if exif_orient.is_some() {
+                break;
+            }
+            let rem = payload_len - 5;
+            if rem > 0 && f.seek(SeekFrom::Current(rem as i64)).is_err() {
+                break;
+            }
+        } else if marker == 0xE1 && exif_orient.is_none() && (14..=256 * 1024).contains(&payload_len) {
             let mut payload = vec![0u8; payload_len];
             if f.read_exact(&mut payload).is_err() {
                 break;
             }
             if let Some(tiff) = payload.strip_prefix(b"Exif\0\0") {
-                if let Some(o) = decode::parse_tiff_orientation(tiff).filter(|&o| (1..=8).contains(&o)) {
-                    orient = o;
+                exif_orient = Some(
+                    decode::parse_tiff_orientation(tiff)
+                        .filter(|&o| (1..=8).contains(&o))
+                        .unwrap_or(1),
+                );
+                if dims.is_some() {
+                    break;
                 }
             }
         } else if f.seek(SeekFrom::Current(payload_len as i64)).is_err() {
@@ -541,6 +561,7 @@ fn probe_jpeg_dimensions_stream(path: &Path) -> MiaoResult<(u32, u32)> {
         }
     }
 
+    let orient = exif_orient.unwrap_or(scan.exif_orientation);
     let (rw, rh) = dims.filter(|&(w, h)| w > 0 && h > 0)
         .ok_or_else(|| MiaoError::DecodeFailed("JPEG 缺少尺寸".into()))?;
     Ok(if matches!(orient, 5..=8) { (rh, rw) } else { (rw, rh) })
@@ -577,4 +598,148 @@ fn probe_webp_exif_orientation_stream(f: &mut File) -> Option<u16> {
         pos = data_end.checked_add(len & 1)?;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jpeg_encoder::{ColorType, Encoder};
+
+    fn minimal_exif_tiff_orientation_6() -> Vec<u8> {
+        let mut t = Vec::with_capacity(26);
+        t.extend_from_slice(b"II");
+        t.extend_from_slice(&42u16.to_le_bytes());
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x0112u16.to_le_bytes());
+        t.extend_from_slice(&3u16.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&6u16.to_le_bytes());
+        t.extend_from_slice(&0u16.to_le_bytes());
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+
+    fn png_crc32_test(ctype: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in ctype.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn jpeg_stream_probe_reads_exif_after_sof_past_64kb_header() {
+        clear_tile_session_cache();
+        // 构造原始 32x16 JPEG，在 SOF 前注入 >64 KB 的两段 APP2 块，并将 APP1 Exif(Orientation=6) 放在 SOF 之后、SOS 之前
+        let mut raw_jpg = Vec::new();
+        let enc = Encoder::new(&mut raw_jpg, 90);
+        enc.encode(&[200u8, 100, 50].repeat(32 * 16), 32, 16, ColorType::Rgb)
+            .unwrap();
+
+        let mut sof_end = None;
+        let _ = decode::for_each_jpeg_marker(&raw_jpg, |seg| {
+            if matches!(seg.marker, 0xC0..=0xC3) {
+                sof_end = Some(seg.payload_start + seg.payload.len());
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        let split_at = sof_end.expect("应找到 SOF0 段尾");
+
+        let mut crafted = Vec::with_capacity(raw_jpg.len() + 80_000);
+        crafted.extend_from_slice(&[0xFF, 0xD8]);
+        // 两段各 36 KB 的填充 APP2 段（总计 72 KB > 64 KB 快路径窗口）
+        for _ in 0..2 {
+            let pad = vec![0x42u8; 36 * 1024];
+            crafted.extend_from_slice(&[0xFF, 0xE2]);
+            crafted.extend_from_slice(&((pad.len() + 2) as u16).to_be_bytes());
+            crafted.extend_from_slice(&pad);
+        }
+        // 写入原头部直至 SOF0 结束
+        crafted.extend_from_slice(&raw_jpg[2..split_at]);
+        // 在 SOF0 之后、SOS 之前写入 APP1 Exif (Orientation = 6 -> 顺时针 90°，宽高应交换为 16x32)
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&minimal_exif_tiff_orientation_6());
+        crafted.extend_from_slice(&[0xFF, 0xE1]);
+        crafted.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        crafted.extend_from_slice(&app1);
+        // 写入剩余头部（DHT/SOS）与熵流
+        crafted.extend_from_slice(&raw_jpg[split_at..]);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let jpg_path = tmp.path().join("exif_after_sof.jpg");
+        std::fs::write(&jpg_path, &crafted).unwrap();
+
+        let info = probe_tile_info(&jpg_path).unwrap();
+        assert_eq!(
+            (info.width, info.height),
+            (16, 32),
+            "流式探测必须扫描 SOF 之后的 APP1 Exif 并交换宽高"
+        );
+        let tile = decode_tile_file(&jpg_path, 0, 0, 256, None).unwrap();
+        assert_eq!((tile.natural_width, tile.natural_height), (16, 32));
+        assert_eq!((tile.image.width, tile.image.height), (16, 32));
+        clear_tile_session_cache();
+    }
+
+    #[test]
+    fn png_tile_probe_and_decode_honor_post_idat_exif_orientation() {
+        clear_tile_session_cache();
+        // 构造 24x10 PNG（首像素红，其余蓝），将 eXIf (Orientation=6) 放置在 IDAT 之后、IEND 之前
+        let mut base_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut base_png, 24, 10);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut rgb = [20u8, 60, 200].repeat(24 * 10);
+            rgb[0..3].copy_from_slice(&[240, 10, 10]);
+            writer.write_image_data(&rgb).unwrap();
+        }
+        // 在 IEND（最后 12 字节）之前插入 eXIf chunk
+        assert!(base_png.len() > 20 && &base_png[base_png.len() - 8..base_png.len() - 4] == b"IEND");
+        let iend_pos = base_png.len() - 12;
+        let exif_tiff = minimal_exif_tiff_orientation_6();
+        let mut post_idat_png = Vec::with_capacity(base_png.len() + exif_tiff.len() + 12);
+        post_idat_png.extend_from_slice(&base_png[..iend_pos]);
+        post_idat_png.extend_from_slice(&(exif_tiff.len() as u32).to_be_bytes());
+        post_idat_png.extend_from_slice(b"eXIf");
+        post_idat_png.extend_from_slice(&exif_tiff);
+        post_idat_png.extend_from_slice(&png_crc32_test(b"eXIf", &exif_tiff).to_be_bytes());
+        post_idat_png.extend_from_slice(&base_png[iend_pos..]);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let png_path = tmp.path().join("post_idat_exif.png");
+        std::fs::write(&png_path, &post_idat_png).unwrap();
+
+        let info = probe_tile_info(&png_path).unwrap();
+        assert_eq!(
+            (info.width, info.height),
+            (10, 24),
+            "PNG 探测必须识别 IDAT 之后的 eXIf 并交换宽高"
+        );
+        let overview = decode_overview_file(&png_path, 256, None).unwrap();
+        assert_eq!((overview.natural_width, overview.natural_height), (10, 24));
+        assert_eq!((overview.image.width, overview.image.height), (10, 24));
+
+        let tile = decode_tile_file(&png_path, 0, 0, 256, None).unwrap();
+        assert_eq!((tile.natural_width, tile.natural_height), (10, 24));
+        assert_eq!((tile.image.width, tile.image.height), (10, 24));
+
+        let (stream_tile, _) = super::super::tile_codecs::decode_png_tile_streaming(
+            Cursor::new(&post_idat_png),
+            0,
+            0,
+            10,
+            24,
+            None,
+        )
+        .unwrap();
+        assert_eq!((stream_tile.width, stream_tile.height), (10, 24));
+        clear_tile_session_cache();
+    }
 }

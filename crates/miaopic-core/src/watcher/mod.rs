@@ -455,6 +455,7 @@ fn summarize_under(events: &[Event], root_id: &str, root_path: Option<&Path>) ->
             (_, _, true) if !p.exists() => ChangeKind::Removed,
             (true, _, _) => ChangeKind::Added,
             (false, true, _) => ChangeKind::Modified,
+            (false, false, true) if p.exists() => ChangeKind::Modified,
             (false, false, true) => ChangeKind::Removed,
             (false, false, false) => continue,
         };

@@ -279,7 +279,7 @@ fn finalize_vertical_row(acc_row: &[f32], has_alpha: bool, dst_row: &mut [u8]) {
 /// 大尺寸非交错 SDR PNG 条带流式 Lanczos3 降采样（64KB 读盘 + <=2MB 条带缓冲 + 滚动行环，
 /// 消除 8K PNG 450MB 全图峰值分配并支持每条带即时取消）。
 pub(crate) fn decode_png_scaled_streaming<R: BufRead + Seek>(
-    reader_in: R,
+    mut reader_in: R,
     target_edge: u32,
     min_pixels_threshold: u64,
     cancel: Option<&AtomicBool>,
@@ -291,7 +291,7 @@ pub(crate) fn decode_png_scaled_streaming<R: BufRead + Seek>(
     check_cancelled_msg(cancel, cancel_msg)?;
 
     let mut decoder = png::Decoder::new_with_limits(
-        reader_in,
+        &mut reader_in,
         png::Limits { bytes: 64 * 1024 * 1024 },
     );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -319,7 +319,7 @@ pub(crate) fn decode_png_scaled_streaming<R: BufRead + Seek>(
     }
     let has_alpha = matches!(ct, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha);
     let icc = png_icc_or_cicp(reader.info());
-    let orient = png_exif_orientation(reader.info());
+    let pre_orient = png_exif_orientation_opt(reader.info());
 
     let (tw, th) = fit_dimensions(w, h, target_edge);
     if tw == w && th == h {
@@ -441,6 +441,11 @@ pub(crate) fn decode_png_scaled_streaming<R: BufRead + Seek>(
         reset_tls_resizer_buffers();
     }
 
+    drop(reader);
+    let orient = pre_orient
+        .or_else(|| probe_png_exif_orientation_stream(&mut reader_in))
+        .unwrap_or(1);
+
     let img = apply_exif_orientation(
         DecodedImage::new_with_alpha(tw, th, out_rgba, has_alpha && seen_transparency)?,
         orient,
@@ -510,12 +515,46 @@ fn div_round_u8(sum: u64, div: u64) -> u8 {
         .min(255) as u8
 }
 
-fn png_exif_orientation(info: &png::Info<'_>) -> u16 {
+fn png_exif_orientation_opt(info: &png::Info<'_>) -> Option<u16> {
     info.exif_metadata
         .as_deref()
         .and_then(parse_tiff_orientation)
         .filter(|o| (1..=8).contains(o))
-        .unwrap_or(1)
+}
+
+/// 通过 8 字节 PNG chunk 头与 `seek` 跳过 `IDAT`，扫描前置或位于 `IDAT` 之后的 `eXIf` 旋转方向标签。
+pub(crate) fn probe_png_exif_orientation_stream<R: Read + Seek>(r: &mut R) -> Option<u16> {
+    r.seek(io::SeekFrom::Start(0)).ok()?;
+    let mut sig = [0u8; 8];
+    r.read_exact(&mut sig).ok()?;
+    if &sig != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut hdr = [0u8; 8];
+    for _ in 0..65_536 {
+        if r.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let len = u64::from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let ctype = &hdr[4..8];
+        if ctype == b"eXIf" {
+            if (8..=256 * 1024).contains(&len) {
+                let mut buf = vec![0u8; len as usize];
+                r.read_exact(&mut buf).ok()?;
+                return parse_tiff_orientation(&buf).filter(|o| (1..=8).contains(o));
+            }
+            return None;
+        }
+        if ctype == b"IEND" {
+            break;
+        }
+        let skip = len.checked_add(4)?;
+        let skip_i64 = i64::try_from(skip).ok()?;
+        if r.seek(io::SeekFrom::Current(skip_i64)).is_err() {
+            break;
+        }
+    }
+    None
 }
 
 fn png_icc_or_cicp(info: &png::Info<'_>) -> Option<Vec<u8>> {
@@ -606,12 +645,12 @@ fn flush_png_overview_row(
 
 /// PNG 逐行流式鸟瞰降采样（非交错走 `next_row()` + 单行累加器仅占 ~80 KB；Adam7 交错图安全回退受限 `next_frame()`）。
 pub(crate) fn decode_png_overview_streaming<R: BufRead + Seek>(
-    reader_in: R,
+    mut reader_in: R,
     max_edge: u32,
     cancel: Option<&AtomicBool>,
 ) -> MiaoResult<(DecodedImage, u32, u32, Option<Vec<u8>>)> {
     let mut decoder = png::Decoder::new_with_limits(
-        reader_in,
+        &mut reader_in,
         png::Limits { bytes: SESSION_CACHE_MAX_BYTES },
     );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -621,7 +660,7 @@ pub(crate) fn decode_png_overview_streaming<R: BufRead + Seek>(
     let (w, h) = (reader.info().width, reader.info().height);
     validate_tile_source_dims(w, h, "PNG 鸟瞰")?;
     let icc = png_icc_or_cicp(reader.info());
-    let orient = png_exif_orientation(reader.info());
+    let pre_orient = png_exif_orientation_opt(reader.info());
     let interlaced = reader.info().interlaced;
     let (tw, th) = fit_dimensions(w, h, max_edge);
 
@@ -680,6 +719,10 @@ pub(crate) fn decode_png_overview_streaming<R: BufRead + Seek>(
     for flush_dy in cur_dy..th_u {
         flush_png_overview_row(flush_dy, tw_u, has_alpha, &mut row_acc, &mut rgba);
     }
+    drop(reader);
+    let orient = pre_orient
+        .or_else(|| probe_png_exif_orientation_stream(&mut reader_in))
+        .unwrap_or(1);
     let img = apply_exif_orientation(DecodedImage::new_with_alpha(tw, th, rgba, has_alpha)?, orient);
     let (nw, nh) = if matches!(orient, 5..=8) { (h, w) } else { (w, h) };
     Ok((img, nw, nh, icc))
@@ -725,13 +768,15 @@ fn accumulate_png_row(ct: png::ColorType, data: &[u8], w_u: usize, tw_u: usize, 
 
 /// 巨型 PNG 零全图内存逐行流式裁切单块瓦片（自动支持 Adam7 交错图与 EXIF Orientation）。
 pub(crate) fn decode_png_tile_streaming<R: BufRead + Seek>(
-    reader_in: R,
+    mut reader_in: R,
     x0: u32,
     y0: u32,
     tw: u32,
     th: u32,
     cancel: Option<&AtomicBool>,
 ) -> MiaoResult<(DecodedImage, Option<Vec<u8>>)> {
+    let stream_orient = probe_png_exif_orientation_stream(&mut reader_in);
+    reader_in.seek(io::SeekFrom::Start(0))?;
     let mut decoder = png::Decoder::new_with_limits(
         reader_in,
         png::Limits { bytes: SESSION_CACHE_MAX_BYTES },
@@ -743,7 +788,9 @@ pub(crate) fn decode_png_tile_streaming<R: BufRead + Seek>(
     let (w, h) = (reader.info().width, reader.info().height);
     validate_tile_source_dims(w, h, "PNG 瓦片")?;
     let icc = png_icc_or_cicp(reader.info());
-    let orient = png_exif_orientation(reader.info());
+    let orient = png_exif_orientation_opt(reader.info())
+        .or(stream_orient)
+        .unwrap_or(1);
     let interlaced = reader.info().interlaced;
     let ct = reader.output_color_type().0;
     let has_alpha = matches!(ct, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha);
@@ -788,11 +835,11 @@ pub(crate) fn decode_png_tile_streaming<R: BufRead + Seek>(
 
 /// 将预算内（`<= 256 MB`）的大图 PNG 解码装入单槽瓦片会话缓存（兼容 Adam7 交错图与 EXIF Orientation）。
 pub(crate) fn decode_png_full_for_session<R: BufRead + Seek>(
-    reader_in: R,
+    mut reader_in: R,
     cancel: Option<&AtomicBool>,
 ) -> MiaoResult<LargeRawImage> {
     let mut decoder = png::Decoder::new_with_limits(
-        reader_in,
+        &mut reader_in,
         png::Limits { bytes: SESSION_CACHE_MAX_BYTES },
     );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -802,7 +849,7 @@ pub(crate) fn decode_png_full_for_session<R: BufRead + Seek>(
     let (w, h) = (reader.info().width, reader.info().height);
     validate_tile_source_dims(w, h, "PNG 会话")?;
     let icc = png_icc_or_cicp(reader.info());
-    let orient = png_exif_orientation(reader.info());
+    let pre_orient = png_exif_orientation_opt(reader.info());
     let interlaced = reader.info().interlaced;
     let ct = reader.output_color_type().0;
     let ch = if matches!(ct, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha) { 4 } else { 3 };
@@ -865,6 +912,10 @@ pub(crate) fn decode_png_full_for_session<R: BufRead + Seek>(
             }
         }
     }
+    drop(reader);
+    let orient = pre_orient
+        .or_else(|| probe_png_exif_orientation_stream(&mut reader_in))
+        .unwrap_or(1);
     let (pixels, ow, oh) = orient_interleaved(pixels, w, h, ch, orient);
     Ok((pixels, ow, oh, ch, icc))
 }

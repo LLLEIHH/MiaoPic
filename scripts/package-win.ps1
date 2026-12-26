@@ -46,6 +46,7 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 }
 $StageDir = Join-Path $OutDir "win-unpacked"
 $SetupExe = Join-Path $OutDir "MiaoPic-Setup-win-x64.exe"
+$SetupSha256File = "$SetupExe.sha256"
 $PreviewDir = Join-Path $OutDir "installer-preview"
 
 function Invoke-Step {
@@ -463,6 +464,12 @@ Invoke-Step "封装单文件自绘安装包 (miaopic-installer --pack)" {
         throw "miaopic-installer --pack 失败（退出码 $($proc.ExitCode)）。"
     }
 
+    # 计算单文件安装包 SHA-256 校验值并写出 .sha256 供 GitHub Releases 与自动更新器强校验
+    $packSha256 = (Get-FileHash -LiteralPath $SetupExe -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha256Line = "{0}  {1}`n" -f $packSha256, (Split-Path -Leaf $SetupExe)
+    [System.IO.File]::WriteAllText($SetupSha256File, $sha256Line, [System.Text.UTF8Encoding]::new($false))
+    Write-Host "  安装包 SHA-256: $packSha256 -> $SetupSha256File"
+
     # 生成 4 张高分安装界面预览图供视觉验收
     $prevProc = Start-Process -FilePath $InstallerPacker -ArgumentList @("--preview-screenshots", "`"$PreviewDir`"") -Wait -PassThru
     if ($prevProc.ExitCode -ne 0) {
@@ -476,6 +483,7 @@ Invoke-Step "封装单文件自绘安装包 (miaopic-installer --pack)" {
 $stageFiles = Get-ChildItem -Path $StageDir -Recurse -File
 $stageBytes = ($stageFiles | Measure-Object Length -Sum).Sum
 $setupBytes = (Get-Item $SetupExe).Length
+$setupSha256 = (Get-FileHash -LiteralPath $SetupExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $setupMb = [math]::Round($setupBytes / 1MB, 2)
 $stageMb = [math]::Round($stageBytes / 1MB, 2)
 
@@ -483,6 +491,7 @@ Write-Host ""
 Write-Host "================ 打包摘要 ================" -ForegroundColor Green
 Write-Host ("  Staging 目录 : {0} ({1} 文件, {2:N2} MB)" -f $StageDir, $stageFiles.Count, $stageMb)
 Write-Host ("  单文件安装包 : {0} ({1:N2} MB)" -f $SetupExe, $setupMb)
+Write-Host ("  SHA-256 摘要 : {0} ({1})" -f $setupSha256, $SetupSha256File)
 Write-Host ("  体积红线目标 : <= {0} MB" -f $MaxInstallerMb)
 Write-Host "==========================================" -ForegroundColor Green
 

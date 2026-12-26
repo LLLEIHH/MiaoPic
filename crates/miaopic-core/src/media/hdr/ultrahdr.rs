@@ -303,7 +303,8 @@ fn decode_jpeg_to_rgba8_with_icc(
     bytes: &[u8],
     extract_icc: bool,
 ) -> MiaoResult<(DecodedImage, Option<Vec<u8>>)> {
-    if scan_jpeg_headers_once(bytes).is_progressive_bomb() {
+    let scan = scan_jpeg_headers_once(bytes);
+    if scan.is_progressive_bomb() {
         return Err(MiaoError::DecodeFailed(
             "Ultra HDR 主图渐进式 JPEG 超出安全上限，已拒绝解码".into(),
         ));
@@ -314,7 +315,18 @@ fn decode_jpeg_to_rgba8_with_icc(
     if let Some(info) = dec.info() {
         validate_decode_dims(u32::from(info.width), u32::from(info.height), "Ultra HDR JPEG")?;
     }
-    let icc = extract_icc.then(|| dec.icc_profile()).flatten();
+    let icc = if !extract_icc {
+        None
+    } else if let Some(p) = dec.icc_profile().filter(|b| !b.is_empty()) {
+        Some(p)
+    } else if scan.has_app2_icc {
+        crate::media::decode_color::resolve_jpeg_rgb_icc(bytes, None)
+    } else if scan.exif_adobe_rgb {
+        let adobe = crate::color_core::ColorCore::global().adobe_rgb_icc_bytes();
+        (!adobe.is_empty()).then(|| adobe.to_vec())
+    } else {
+        None
+    };
     let pixels = dec
         .decode()
         .map_err(|e| MiaoError::DecodeFailed(format!("Ultra HDR JPEG 解码失败: {e:?}")))?;

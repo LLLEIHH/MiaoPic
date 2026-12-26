@@ -224,7 +224,8 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                 search_error,
             ) =
                 if !req.asset_ids.is_empty() {
-                    let ordered = query::query_assets_by_ids(conn, &req.asset_ids)?;
+                    let ordered =
+                        query::query_assets_by_ids_filtered(conn, &req.asset_ids, req.only_trashed)?;
                     let n = ordered.len() as i64;
                     (ordered, Some(n), Some(n), Some("similar".to_string()), Some("视觉/相似结果".to_string()), Vec::new(), None)
                 } else if let Some(sf_id) = smart_id {

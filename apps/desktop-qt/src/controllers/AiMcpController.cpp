@@ -609,8 +609,47 @@ void AiMcpController::resetLibraryScopedState() {
     ++m_cullingScanSeq;
     ++m_localAiStatusSeq;
 
-    if (m_confirmOpen) {
-        resolveConfirm(false);
+    auto isGlobalConfirmItem = [](const QVariantMap& item) {
+        return item.value(QStringLiteral("kind")).toString() == QStringLiteral("browser_pairing");
+    };
+    auto rejectConfirmRequest = [](const QVariantMap& item) {
+        const QString reqId = item.value(QStringLiteral("requestId")).toString();
+        if (!reqId.isEmpty()) {
+            const QByteArray utf8 = reqId.toUtf8();
+            miaopic_agent_resolve_confirm(utf8.constData(), false);
+        }
+    };
+
+    bool confirmMutated = false;
+    if (!m_confirmQueue.isEmpty()) {
+        QVariantList keptGlobalQueue;
+        for (const QVariant& v : std::as_const(m_confirmQueue)) {
+            const QVariantMap item = v.toMap();
+            if (isGlobalConfirmItem(item)) {
+                keptGlobalQueue.append(item);
+            } else {
+                rejectConfirmRequest(item);
+                confirmMutated = true;
+            }
+        }
+        m_confirmQueue = std::move(keptGlobalQueue);
+    }
+    if (m_confirmOpen && !isGlobalConfirmItem(m_pendingConfirm)) {
+        rejectConfirmRequest(m_pendingConfirm);
+        if (!m_confirmQueue.isEmpty()) {
+            m_pendingConfirm = m_confirmQueue.takeFirst().toMap();
+            m_confirmOpen = true;
+            if (isGlobalConfirmItem(m_pendingConfirm) && m_shell) {
+                m_shell->raiseMainWindow();
+            }
+        } else {
+            m_confirmOpen = false;
+            m_pendingConfirm.clear();
+        }
+        confirmMutated = true;
+    }
+    if (confirmMutated) {
+        emit confirmChanged();
     }
     if (!m_actionBatches.isEmpty()) {
         m_actionBatches.clear();
@@ -775,8 +814,7 @@ void AiMcpController::handleRustEventOnGuiThread(const QString& eventType,
         }
         const QString boardId = obj.value(QStringLiteral("boardId")).toString();
         if (m_board && m_board->boardOpen() && !boardId.isEmpty() && m_board->boardId() == boardId) {
-            m_board->flushDirtyPatchSync();
-            m_board->openBoard(boardId);
+            m_board->reloadBoardFromExternalMutation(boardId);
         }
         if (m_organize && !m_organize->activeDetailAssetId().isEmpty()) {
             const QJsonArray assets = obj.value(QStringLiteral("assetIds")).toArray();

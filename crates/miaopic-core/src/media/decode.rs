@@ -1356,7 +1356,28 @@ pub(crate) fn parse_tiff_orientation(tiff: &[u8]) -> Option<u16> {
             break;
         }
         if rd16(base)? == 0x0112 {
-            return if rd16(base + 2)? == 3 { rd16(base + 8) } else { rd32(base + 8).map(|v| v as u16) };
+            let field_type = rd16(base + 2)?;
+            let val_count = rd32(base + 4)?;
+            if val_count == 0 {
+                return None;
+            }
+            return match field_type {
+                3 => {
+                    if val_count <= 2 {
+                        rd16(base + 8)
+                    } else {
+                        rd16(rd32(base + 8)? as usize)
+                    }
+                }
+                4 => {
+                    if val_count == 1 {
+                        rd32(base + 8).map(|v| v as u16)
+                    } else {
+                        rd32(rd32(base + 8)? as usize).map(|v| v as u16)
+                    }
+                }
+                _ => None,
+            };
         }
     }
     None

@@ -17,7 +17,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 # SQLite：必须 bundled（AGENTS.md 红线：禁止依赖系统 SQLite 动态库）。
 # FTS5 在 rusqlite 0.43 已不是独立 feature —— libsqlite3-sys 的 bundled
 # 构建默认就带 -DSQLITE_ENABLE_FTS5，因此 `bundled` 即包含 FTS5 支持。
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
 ulid = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

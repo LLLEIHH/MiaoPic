@@ -63,7 +63,19 @@ struct WindowApp {
     worker_handle: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     destroyed: bool,
+    worker_started: bool,
+    cancelled_by_user: bool,
     schedule_cleanup_on_exit: Option<PathBuf>,
+}
+
+pub(crate) fn should_exit_nonzero(
+    page: Page,
+    worker_started: bool,
+    cancelled_by_user: bool,
+) -> bool {
+    cancelled_by_user
+        || page == Page::Error
+        || (worker_started && !matches!(page, Page::Complete | Page::Uninstalled))
 }
 
 impl WindowApp {
@@ -79,11 +91,63 @@ impl WindowApp {
         }
     }
 
+    fn apply_terminal_worker_event(&mut self, ev: WorkerEvent) -> bool {
+        match ev {
+            WorkerEvent::Step(step, prog, msg) => {
+                self.state.step = step;
+                self.state.target_progress = prog;
+                self.state.current_file = msg;
+                false
+            }
+            WorkerEvent::Progress {
+                progress,
+                extracted_bytes,
+                total_bytes,
+                extracted_files,
+                total_files,
+                current_file,
+            } => {
+                self.state.step = InstallStep::Extract;
+                self.state.target_progress = progress;
+                self.state.extracted_bytes = extracted_bytes;
+                self.state.total_bytes = total_bytes;
+                self.state.extracted_files = extracted_files;
+                self.state.total_files = total_files;
+                self.state.current_file = current_file;
+                false
+            }
+            WorkerEvent::DoneInstall => {
+                self.state.target_progress = 1.0;
+                self.state.display_progress = 1.0;
+                self.state.page = Page::Complete;
+                true
+            }
+            WorkerEvent::DoneUninstall => {
+                self.state.target_progress = 1.0;
+                self.state.display_progress = 1.0;
+                self.state.page = Page::Uninstalled;
+                self.schedule_cleanup_on_exit = Some(self.state.install_dir.clone());
+                true
+            }
+            WorkerEvent::Failed(msg) => {
+                self.state.error_message = msg;
+                self.state.page = Page::Error;
+                true
+            }
+        }
+    }
+
     fn join_worker(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.rx = None;
+        let rx_opt = self.rx.take();
         if let Some(h) = self.worker_handle.take() {
             let _ = h.join();
+        }
+        // 线程退出后排空剩余终态消息（尤其是 DoneUninstall），防止跳过 schedule_cleanup_on_exit 遗留卸载器自身文件
+        if let Some(rx) = rx_opt {
+            while let Ok(ev) = rx.try_recv() {
+                let _ = self.apply_terminal_worker_event(ev);
+            }
         }
     }
 
@@ -105,44 +169,15 @@ impl WindowApp {
 
     fn poll_worker(&mut self, hwnd: HWND) {
         let mut finished = false;
+        let mut pending = Vec::new();
         if let Some(rx) = &self.rx {
             while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    WorkerEvent::Step(step, prog, msg) => {
-                        self.state.step = step;
-                        self.state.target_progress = prog;
-                        self.state.current_file = msg;
-                    }
-                    WorkerEvent::Progress {
-                        progress, extracted_bytes, total_bytes, extracted_files, total_files, current_file,
-                    } => {
-                        self.state.step = InstallStep::Extract;
-                        self.state.target_progress = progress;
-                        self.state.extracted_bytes = extracted_bytes;
-                        self.state.total_bytes = total_bytes;
-                        self.state.extracted_files = extracted_files;
-                        self.state.total_files = total_files;
-                        self.state.current_file = current_file;
-                    }
-                    WorkerEvent::DoneInstall => {
-                        self.state.target_progress = 1.0;
-                        self.state.display_progress = 1.0;
-                        self.state.page = Page::Complete;
-                        finished = true;
-                    }
-                    WorkerEvent::DoneUninstall => {
-                        self.state.target_progress = 1.0;
-                        self.state.display_progress = 1.0;
-                        self.state.page = Page::Uninstalled;
-                        self.schedule_cleanup_on_exit = Some(self.state.install_dir.clone());
-                        finished = true;
-                    }
-                    WorkerEvent::Failed(msg) => {
-                        self.state.error_message = msg;
-                        self.state.page = Page::Error;
-                        finished = true;
-                    }
-                }
+                pending.push(ev);
+            }
+        }
+        for ev in pending {
+            if self.apply_terminal_worker_event(ev) {
+                finished = true;
             }
         }
         if finished {
@@ -152,6 +187,66 @@ impl WindowApp {
             }
             self.sync_animation_timer(hwnd);
         }
+    }
+}
+
+/// 处理关闭请求：卸载进行中禁止关闭；安装进行中弹窗二次确认（全程释放 `RefCell` 借用，防止模态循环重入冲突）。
+fn request_close_window(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
+    let page = {
+        let app = app_rc.borrow();
+        if app.destroyed {
+            return;
+        }
+        app.state.page
+    };
+    match page {
+        Page::Uninstalling => {
+            // 卸载正在清理文件与注册表，屏蔽关闭直至完成并登记延迟自删除脚本
+        }
+        Page::Installing => {
+            #[link(name = "user32")]
+            extern "system" {
+                fn MessageBoxW(
+                    hwnd: HWND,
+                    lp_text: *const u16,
+                    lp_caption: *const u16,
+                    u_type: u32,
+                ) -> i32;
+            }
+            const MB_YESNO: u32 = 0x0000_0004;
+            const MB_ICONWARNING: u32 = 0x0000_0030;
+            const MB_DEFBUTTON2: u32 = 0x0000_0100;
+            const IDYES: i32 = 6;
+
+            let text = to_wide_null(
+                "MiaoPic 正在释放程序文件，现在中止会导致安装未完成。\n确定要取消安装并退出吗？",
+            );
+            let title = to_wide_null("确认取消安装");
+            let choice = unsafe {
+                MessageBoxW(
+                    hwnd,
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                )
+            };
+            if choice != IDYES {
+                return;
+            }
+            let still_installing = {
+                let mut app = app_rc.borrow_mut();
+                if app.state.page == Page::Installing {
+                    app.cancelled_by_user = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_installing {
+                destroy_window_safely(app_rc, hwnd);
+            }
+        }
+        _ => destroy_window_safely(app_rc, hwnd),
     }
 }
 
@@ -279,6 +374,8 @@ fn start_install(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
         return;
     }
     app.join_worker();
+    app.worker_started = true;
+    app.cancelled_by_user = false;
     app.state.page = Page::Installing;
     app.state.step = InstallStep::Verify;
     app.state.target_progress = 0.02;
@@ -322,6 +419,8 @@ fn start_uninstall(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
         return;
     }
     app.join_worker();
+    app.worker_started = true;
+    app.cancelled_by_user = false;
     app.state.page = Page::Uninstalling;
     app.state.target_progress = 0.25;
     app.state.display_progress = 0.15;
@@ -337,7 +436,7 @@ fn start_uninstall(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND) {
 fn handle_click(app_rc: &Rc<RefCell<WindowApp>>, hwnd: HWND, id: ControlId) {
     match id {
         ControlId::Minimize => unsafe { ShowWindow(hwnd, SW_MINIMIZE); },
-        ControlId::Close => destroy_window_safely(app_rc, hwnd),
+        ControlId::Close => request_close_window(app_rc, hwnd),
         ControlId::BrowseDir => {
             if let Some(dir) = pick_install_folder(hwnd as isize) {
                 let free = free_space_bytes(&dir);
@@ -481,7 +580,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             0
         }
         WM_CLOSE => {
-            destroy_window_safely(&app_rc, hwnd);
+            request_close_window(&app_rc, hwnd);
             0
         }
         WM_DESTROY => {
@@ -533,6 +632,8 @@ pub fn run_gui(
             worker_handle: None,
             cancel: Arc::new(AtomicBool::new(false)),
             destroyed: false,
+            worker_started: false,
+            cancelled_by_user: false,
             schedule_cleanup_on_exit: None,
         }));
         app.borrow_mut().redraw();
@@ -596,6 +697,13 @@ pub fn run_gui(
             }
         }
         app.borrow_mut().join_worker();
+        let failed = {
+            let a = app.borrow();
+            should_exit_nonzero(a.state.page, a.worker_started, a.cancelled_by_user)
+        };
+        if failed {
+            return Err("安装或卸载未成功完成".into());
+        }
     }
     Ok(())
 }
@@ -625,5 +733,55 @@ mod tests {
             format_elevated_install_args(Path::new(r"C:\Apps\"), true, true),
             r#"--autoinstall --dir "C:\Apps" --desktop 1 --startmenu 1"#
         );
+    }
+
+    #[test]
+    fn join_worker_drains_done_uninstall_and_schedules_self_cleanup() {
+        let install_dir = PathBuf::from(r"C:\Temp\MiaoPicUninstallTest");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(WorkerEvent::DoneUninstall);
+        });
+        let mut app = WindowApp {
+            state: InstallerState::new_uninstall(install_dir.clone()),
+            scale: 1.0,
+            pixmap: Pixmap::new(16, 16).unwrap(),
+            canvas: DibCanvas::new(16, 16).unwrap(),
+            hits: Vec::new(),
+            last_tick: Instant::now(),
+            timer_running: false,
+            exe_path: install_dir.join("Uninstall MiaoPic.exe"),
+            trailer: None,
+            rx: Some(rx),
+            worker_handle: Some(handle),
+            cancel: Arc::new(AtomicBool::new(false)),
+            destroyed: true,
+            worker_started: true,
+            cancelled_by_user: false,
+            schedule_cleanup_on_exit: None,
+        };
+        app.state.page = Page::Uninstalling;
+        // 模拟窗口提前进入 WM_DESTROY，未经过 poll_worker 直接调用 join_worker
+        app.join_worker();
+        assert_eq!(app.state.page, Page::Uninstalled);
+        assert_eq!(app.schedule_cleanup_on_exit.as_deref(), Some(install_dir.as_path()));
+        assert!(!should_exit_nonzero(
+            app.state.page,
+            app.worker_started,
+            app.cancelled_by_user
+        ));
+    }
+
+    #[test]
+    fn should_exit_nonzero_reports_cancel_and_error_states() {
+        assert!(!should_exit_nonzero(Page::Complete, true, false));
+        assert!(!should_exit_nonzero(Page::Uninstalled, true, false));
+        // UAC 提权移交阶段 worker_started 仍为 false，父窗口正常退出 0
+        assert!(!should_exit_nonzero(Page::Welcome, false, false));
+        // 取消或错误必须返回非零退出码
+        assert!(should_exit_nonzero(Page::Installing, true, true));
+        assert!(should_exit_nonzero(Page::Installing, true, false));
+        assert!(should_exit_nonzero(Page::Error, true, false));
+        assert!(should_exit_nonzero(Page::Error, false, false));
     }
 }

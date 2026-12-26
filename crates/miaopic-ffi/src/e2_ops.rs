@@ -187,7 +187,16 @@ pub fn e2_build_visual_index_sync(
 ) -> MiaoFfiResult {
     let target_ids: Option<Vec<String>> = match asset_ids_json {
         Some(raw) if !raw.trim().is_empty() && raw.trim() != "[]" => {
-            serde_json::from_str(raw).ok()
+            match serde_json::from_str::<Vec<String>>(raw) {
+                Ok(ids) if ids.is_empty() => None,
+                Ok(ids) => Some(ids),
+                Err(e) => {
+                    return MiaoFfiResult::err(
+                        MiaoFfiErrorCode::InvalidArgs,
+                        format!("assetIds JSON 无效: {e}"),
+                    );
+                }
+            }
         }
         _ => None,
     };
@@ -223,7 +232,15 @@ pub fn e2_run_local_ocr_sync(
 ) -> MiaoFfiResult {
     let target_ids: Vec<String> = match asset_ids_json {
         Some(raw) if !raw.trim().is_empty() && raw.trim() != "[]" => {
-            serde_json::from_str(raw).unwrap_or_default()
+            match serde_json::from_str::<Vec<String>>(raw) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    return MiaoFfiResult::err(
+                        MiaoFfiErrorCode::InvalidArgs,
+                        format!("assetIds JSON 无效: {e}"),
+                    );
+                }
+            }
         }
         _ => Vec::new(),
     };
@@ -323,5 +340,25 @@ pub fn e2_image_bytes_search_sync(
     ) {
         Ok(res) => json_ok(&res),
         Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn e2_batch_ops_reject_malformed_asset_ids_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("lib.db");
+        for bad in ["[123]", "{\"ids\":[\"a1\"]}", "[bad"] {
+            let r1 = e2_build_visual_index_sync(tmp.path(), &db, false, Some(bad));
+            assert_eq!(r1.code, MiaoFfiErrorCode::InvalidArgs);
+            unsafe { crate::miaopic_ffi_result_free(r1) };
+
+            let r2 = e2_run_local_ocr_sync(tmp.path(), &db, false, Some(bad));
+            assert_eq!(r2.code, MiaoFfiErrorCode::InvalidArgs);
+            unsafe { crate::miaopic_ffi_result_free(r2) };
+        }
     }
 }

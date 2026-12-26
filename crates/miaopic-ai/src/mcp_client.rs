@@ -78,7 +78,11 @@ pub fn list_external_server_tools(
     store: &AiConfigStore,
     srv: &ExternalMcpServerConfig,
 ) -> MiaoResult<Vec<ExternalToolDef>> {
-    let token = store.secrets().get(&external_mcp_secret_key(&srv.id))?;
+    let token = if srv.has_auth_token {
+        store.secrets().get(&external_mcp_secret_key(&srv.id))?
+    } else {
+        None
+    };
     let resp = send_mcp_rpc(
         srv,
         token.as_deref(),
@@ -147,22 +151,38 @@ pub fn discover_enabled_external_tools(store: &AiConfigStore) -> Vec<ExternalToo
     }
 
     let mut all = Vec::new();
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
     for srv in enabled_servers {
-        if let Ok(tools) = list_external_server_tools(store, srv) {
-            all.extend(tools);
+        match list_external_server_tools(store, srv) {
+            Ok(tools) => {
+                ok_count += 1;
+                all.extend(tools);
+            }
+            Err(_) => {
+                err_count += 1;
+            }
         }
     }
-    EXTERNAL_TOOLS_CACHE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(
-            cache_key,
-            CachedExternalTools {
-                fingerprint,
-                fetched_at: Instant::now(),
-                tools: all.clone(),
-            },
-        );
+    // 仅在全部已启用外部服务探活均成功时写入 60s 缓存，禁止对鉴权失败/连接拒绝的空结果做负缓存
+    if err_count == 0 && ok_count > 0 {
+        EXTERNAL_TOOLS_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                cache_key,
+                CachedExternalTools {
+                    fingerprint,
+                    fetched_at: Instant::now(),
+                    tools: all.clone(),
+                },
+            );
+    } else {
+        EXTERNAL_TOOLS_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&cache_key);
+    }
     all
 }
 
@@ -178,7 +198,11 @@ pub fn call_external_tool(
         .iter()
         .find(|s| s.id == tool.server_id)
         .ok_or_else(|| MiaoError::AssetNotFound(format!("未找到外部 MCP 服务: {}", tool.server_id)))?;
-    let token = store.secrets().get(&external_mcp_secret_key(&srv.id))?;
+    let token = if srv.has_auth_token {
+        store.secrets().get(&external_mcp_secret_key(&srv.id))?
+    } else {
+        None
+    };
     let resp = send_mcp_rpc(
         srv,
         token.as_deref(),
@@ -256,8 +280,10 @@ fn send_mcp_http(
         ("Content-Type".into(), "application/json".into()),
         ("Accept".into(), "application/json".into()),
     ];
-    if let Some(t) = token.filter(|s| !s.is_empty()) {
-        headers.push(("Authorization".into(), format!("Bearer {t}")));
+    if srv.has_auth_token {
+        if let Some(t) = token.filter(|s| !s.is_empty()) {
+            headers.push(("Authorization".into(), format!("Bearer {t}")));
+        }
     }
     let resp = send_request(&HttpRequest {
         method: "POST".into(),
@@ -495,5 +521,85 @@ mod tests {
         let mut s_disabled = s1.clone();
         s_disabled.enabled = false;
         assert!(enabled_servers_fingerprint(std::slice::from_ref(&s_disabled)).is_empty());
+    }
+
+    #[test]
+    fn failed_external_mcp_probe_is_not_negative_cached_and_respects_has_auth_token() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let allow_second = Arc::new(AtomicBool::new(false));
+        let allow_clone = Arc::clone(&allow_second);
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                // has_auth_token == false 时即使 SecretStore 残留旧 token 也不得发送 Authorization 头
+                assert!(
+                    !req.contains("authorization:"),
+                    "unexpected Authorization header when has_auth_token is false"
+                );
+                if allow_clone.load(Ordering::Acquire) {
+                    let body = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping_ext","description":"ok"}]}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized",
+                    );
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = AiConfigStore::in_dir(tmp.path());
+        store
+            .secrets()
+            .set(&external_mcp_secret_key("s1"), "stale_residual_token")
+            .unwrap();
+        let srv_no_auth = ExternalMcpServerConfig {
+            id: "s1".into(),
+            name: "LocalTest".into(),
+            transport: "http".into(),
+            endpoint: format!("http://127.0.0.1:{port}/mcp"),
+            command: String::new(),
+            args: Vec::new(),
+            enabled: true,
+            has_auth_token: false,
+        };
+        // 1) SecretStore 仍残留旧密钥但内存配置显式 has_auth_token = false 时，直连探活绝不得泄露 Authorization 头
+        assert!(list_external_server_tools(&store, &srv_no_auth).is_err());
+
+        // 2) 清空 SecretStore 凭证并落盘配置（与 ext_mcp_save_server_sync 取消勾选鉴权一致）
+        store
+            .secrets()
+            .delete(&external_mcp_secret_key("s1"))
+            .unwrap();
+        let mut cfg = store.load().unwrap();
+        cfg.external_mcp_servers.push(srv_no_auth);
+        store.save(&cfg).unwrap();
+
+        // 首次探活 401 失败返回空，但不得被 60s 负缓存锁死
+        assert!(discover_enabled_external_tools(&store).is_empty());
+
+        // 服务端恢复后（同一 60s 窗口且相同配置指纹），再次发现必须立即拿到工具
+        allow_second.store(true, Ordering::Release);
+        let tools = discover_enabled_external_tools(&store);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].original_name, "ping_ext");
+
+        invalidate_external_tools_cache(&store);
+        let _ = handle.join();
     }
 }

@@ -134,7 +134,15 @@ pub fn decode_planes_with_psb(
                     r.read_exact(&mut compressed).map_err(|e| {
                         MiaoError::DecodeFailed(format!("PSD RLE 行数据不完整（通道 {c} 行 {y}）: {e}"))
                     })?;
-                    decode_row(&compressed, &mut plane[y * row_bytes..(y + 1) * row_bytes])?;
+                    let written = decode_row(
+                        &compressed,
+                        &mut plane[y * row_bytes..(y + 1) * row_bytes],
+                    )?;
+                    if written != row_bytes {
+                        return Err(MiaoError::DecodeFailed(format!(
+                            "PSD RLE 行解压字节数不足（通道 {c} 行 {y}）：期望 {row_bytes}，实际 {written}"
+                        )));
+                    }
                 }
             }
         }

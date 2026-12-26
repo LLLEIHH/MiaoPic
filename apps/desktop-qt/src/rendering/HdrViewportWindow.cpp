@@ -109,6 +109,11 @@ void HdrViewportWindow::requestUpdateIfActive() {
 
 void HdrViewportWindow::setPixelBuffer(std::shared_ptr<const HdrPixelBuffer> rgba16fBytes,
                                        QSize imageSize, uint64_t generation) {
+    if (!rgba16fBytes || !hasValidTexture2DBytes(rgba16fBytes->byteLength(), imageSize, 8u)) {
+        clearCpuPixelBuffers();
+        requestUpdateIfActive();
+        return;
+    }
     m_isGainMapDual = false;
     m_baseRgba8.reset();
     m_gainMapRgba8.reset();
@@ -124,6 +129,13 @@ void HdrViewportWindow::setGainMapBuffers(std::shared_ptr<const Rgba8Buffer> bas
                                           std::shared_ptr<const Rgba8Buffer> gainMapRgba8,
                                           QSize gainMapSize, const GainMapShaderParams& params,
                                           uint64_t generation) {
+    if (!baseRgba8 || !gainMapRgba8 ||
+        !hasValidTexture2DBytes(baseRgba8->byteLength(), baseSize, 4u) ||
+        !hasValidTexture2DBytes(gainMapRgba8->byteLength(), gainMapSize, 4u)) {
+        clearCpuPixelBuffers();
+        requestUpdateIfActive();
+        return;
+    }
     m_isGainMapDual = true;
     m_pixelBytes.reset();
     m_baseRgba8 = std::move(baseRgba8);
@@ -137,9 +149,13 @@ void HdrViewportWindow::setGainMapBuffers(std::shared_ptr<const Rgba8Buffer> bas
 
 void HdrViewportWindow::setLutBuffer(std::shared_ptr<const Lut3DBuffer> lut, uint64_t generation,
                                      bool enabled) {
+    if (lut && (!lut->data || lut->gridSize < 2 ||
+                !hasValidLut3DRgba16fBytes(lut->byteLength(), lut->gridSize))) {
+        lut.reset();
+    }
     m_lutBuffer = std::move(lut);
     m_lutGen = generation;
-    m_lutEnabled = enabled && m_lutBuffer && m_lutBuffer->data && m_lutBuffer->gridSize >= 2;
+    m_lutEnabled = enabled && static_cast<bool>(m_lutBuffer);
     requestUpdateIfActive();
 }
 
@@ -604,6 +620,17 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
         return false;
     }
 
+    const bool hasValidPixels =
+        m_isGainMapDual
+            ? (m_baseRgba8 && m_gainMapRgba8 &&
+               hasValidTexture2DBytes(m_baseRgba8->byteLength(), m_imageSize, 4u) &&
+               hasValidTexture2DBytes(m_gainMapRgba8->byteLength(), m_gainMapSize, 4u))
+            : (m_pixelBytes &&
+               hasValidTexture2DBytes(m_pixelBytes->byteLength(), m_imageSize, 8u));
+    if (!hasValidPixels) {
+        return false;
+    }
+
     const QRhiTexture::Format desiredTexFmt =
         m_isGainMapDual ? QRhiTexture::RGBA8 : QRhiTexture::RGBA16F;
     const bool allocTex =
@@ -640,7 +667,8 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
         allocGm || m_uploadedGainMapSize != desiredGmSize || (m_isGainMapDual && needTexUpload);
 
     const bool wantLut3D =
-        m_lutEnabled && m_lutBuffer && m_lutBuffer->data && m_lutBuffer->gridSize >= 2;
+        m_lutEnabled && m_lutBuffer && m_lutBuffer->data && m_lutBuffer->gridSize >= 2 &&
+        hasValidLut3DRgba16fBytes(m_lutBuffer->byteLength(), m_lutBuffer->gridSize);
     const int desiredLutGrid = wantLut3D ? m_lutBuffer->gridSize : 1;
     const bool allocLut = !m_lutTexture || m_lutTexture->depth() != desiredLutGrid ||
                           m_lutTexture->pixelSize() != QSize(desiredLutGrid, desiredLutGrid);
@@ -713,11 +741,13 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     }
     if (needLutUpload) {
         if (wantLut3D) {
-            uploadLut3DRgba16f(u, m_lutTexture.get(), m_lutBuffer->rawBytes(), desiredLutGrid);
+            uploadLut3DRgba16f(u, m_lutTexture.get(), m_lutBuffer->rawBytes(),
+                               m_lutBuffer->byteLength(), desiredLutGrid);
             m_uploadedLutGen = m_lutGen;
         } else {
             static constexpr uint16_t kWhiteF16[4] = {0x3C00, 0x3C00, 0x3C00, 0x3C00};
-            uploadLut3DRgba16f(u, m_lutTexture.get(), reinterpret_cast<const char*>(kWhiteF16), 1);
+            uploadLut3DRgba16f(u, m_lutTexture.get(), reinterpret_cast<const char*>(kWhiteF16),
+                               static_cast<qsizetype>(sizeof(kWhiteF16)), 1);
             m_uploadedLutGen = 0;
         }
         m_uploadedLutGrid = desiredLutGrid;

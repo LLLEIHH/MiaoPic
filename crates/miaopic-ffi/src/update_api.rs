@@ -64,3 +64,27 @@ pub unsafe extern "C" fn miaopic_update_download_async(
         }))
     })
 }
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn miaopic_update_download_verified_async(
+    handle: *const MiaoEngineHandle,
+    request_id: u64,
+    download_url: *const c_char,
+    source_mode: *const c_char,
+    dest_path: *const c_char,
+    expected_size: u64,
+    expected_sha256: *const c_char,
+    callback: MiaoFfiAsyncCallback,
+    user_data: *mut c_void,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let url = req_cstr(download_url, "download_url")?;
+        let mode = opt_cstr(source_mode, "source_mode")?.unwrap_or_default();
+        let dest = req_path(dest_path, "dest_path")?;
+        let sha256 = opt_cstr(expected_sha256, "expected_sha256")?.unwrap_or_default();
+        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
+            update_ops::download_update_verified_sync(&url, &mode, &dest, expected_size, &sha256)
+        }))
+    })
+}

@@ -176,6 +176,16 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
             [this](const QString& boardId, const QStringList& assetIds) {
                 m_assetContextController.sendAssetsToBoard(boardId, assetIds);
             });
+    connect(&m_organizeController, &OrganizeController::assetsPermanentlyRemoved,
+            &m_boardController, &BoardController::onAssetsPermanentlyRemoved);
+    connect(&m_organizeController, &OrganizeController::mutationCompleted, this,
+            [this](const QString& action, int affected) {
+                if (action == QStringLiteral("deleteFolderWithAssets") && affected > 1 &&
+                    m_boardController.boardOpen()) {
+                    m_boardController.flushDirtyPatchSync();
+                    m_boardController.openBoard(m_boardController.boardId());
+                }
+            });
     connect(&m_importController, &ImportController::boardImportDropReady, this,
             [this](const QString& boardId, double worldX, double worldY,
                    const QVariantList& resolvedAssets) {

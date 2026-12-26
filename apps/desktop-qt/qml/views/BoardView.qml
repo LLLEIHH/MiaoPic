@@ -116,6 +116,7 @@ Item {
 
     onAnyDragActiveChanged: boardView.refreshDropTargetFrame()
     onActiveDropPosChanged: if (boardView.anyDragActive) boardView.refreshDropTargetFrame()
+    onVisibleChanged: if (!boardView.visible && cropOverlay.active) cropOverlay.cancelCrop()
 
     function centerWorldPoint(): point {
         const z = Math.max(0.1, canvas.viewportZoom)
@@ -245,7 +246,7 @@ Item {
                 ? Theme.bgBoardDetachedSurface
                 : (Theme.windowGlassActive ? "transparent" : Theme.bgCanvas)
             dotColor: Theme.borderStrong
-            spaceHeld: boardView.spaceHeld
+            spaceHeld: boardView.spaceHeld && !cropOverlay.active
 
             onViewportChanged: zoomSettleTimer.restart()
             onViewportInteractionEnded: (vpX, vpY, zoom) => {
@@ -289,7 +290,7 @@ Item {
                     viewportHeight: boardView.height
                     canvasZoom: canvas.viewportZoom
                     settledZoom: boardView.settledZoom
-                    spaceHeld: boardView.spaceHeld
+                    spaceHeld: boardView.spaceHeld && !cropOverlay.active
                     onMarqueeUpdated: (active, sx, sy, sw, sh) => {
                         boardView.frameMarqueeActive = active
                         boardView.frameMarqueeRect = active ? Qt.rect(sx, sy, sw, sh) : Qt.rect(0, 0, 0, 0)

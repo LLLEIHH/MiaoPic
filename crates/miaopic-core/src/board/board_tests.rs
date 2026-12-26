@@ -633,3 +633,76 @@ fn board_fts_needs_rebuild_detects_empty_fts_with_text_or_frame_nodes() {
     assert_eq!(rebuilt, 2);
     assert!(!fts::needs_rebuild(db.conn()).unwrap());
 }
+
+#[test]
+fn commit_patch_degrades_stale_deleted_asset_id_to_none_without_fk_failure() {
+    let (mut db, tmp) = open_db();
+    let asset_id = seed_asset(db.conn(), tmp.path(), "ephemeral");
+    let meta = create_board(db.conn(), "外键容错测试板", None, None).unwrap();
+
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![BoardNodeUpsert {
+                id: "n_img".into(),
+                node_type: Some(BoardNodeType::Image),
+                asset_id: Some(Some(asset_id.clone())),
+                x: Some(10.0),
+                y: Some(20.0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 永久删除素材，模拟白板前端脏队列仍残留陈旧 asset_id 并发起更新 + 复制粘贴新建节点
+    remove_assets(
+        db.conn_mut(),
+        std::slice::from_ref(&asset_id),
+        AssetRemoveMode::Permanent,
+    )
+    .unwrap();
+
+    commit_patch(
+        db.conn_mut(),
+        &meta.id,
+        &BoardPatch {
+            upserts: vec![
+                BoardNodeUpsert {
+                    id: "n_img".into(),
+                    asset_id: Some(Some(asset_id.clone())),
+                    x: Some(150.0),
+                    y: Some(260.0),
+                    ..Default::default()
+                },
+                BoardNodeUpsert {
+                    id: "n_pasted_stale".into(),
+                    node_type: Some(BoardNodeType::Image),
+                    asset_id: Some(Some(asset_id)),
+                    x: Some(300.0),
+                    y: Some(400.0),
+                    ..Default::default()
+                },
+                BoardNodeUpsert {
+                    id: "n_txt_ok".into(),
+                    node_type: Some(BoardNodeType::Text),
+                    props_json: Some(r#"{"text":"同批次其他编辑不得丢失"}"#.into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .expect("引用已删 asset_id 的脏补丁应自动降级为占位节点，不得外键报错毒化批次");
+
+    let (_, nodes) = load_board(db.conn(), &meta.id).unwrap();
+    assert_eq!(nodes.len(), 3);
+    let n1 = nodes.iter().find(|n| n.id == "n_img").unwrap();
+    assert_eq!(n1.asset_id, None);
+    assert_eq!((n1.x, n1.y), (150.0, 260.0));
+    let n2 = nodes.iter().find(|n| n.id == "n_pasted_stale").unwrap();
+    assert_eq!(n2.asset_id, None);
+    assert!(nodes.iter().any(|n| n.id == "n_txt_ok"));
+}

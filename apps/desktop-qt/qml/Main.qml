@@ -215,6 +215,7 @@ Window {
         commandPaletteOpen: modalsHost.commandPaletteOpen
         editingText: root.editingText
         pageIndex: root.currentPageIndex
+        boardCropActive: boardLoader.item !== null && Boolean(boardLoader.item.cropOverlayActive)
         lightboxOpen: lightbox.open
         lightboxAssetId: lightbox.currentAssetId
         gallerySelectedIds: galleryView.selectedAssetIds
@@ -247,7 +248,8 @@ Window {
         focus: true
 
         Keys.onPressed: (ev) => {
-            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && root.currentPageIndex === 1 && !root.editingText && !lightbox.open) {
+            if (ev.key === Qt.Key_Space && !ev.isAutoRepeat && root.currentPageIndex === 1 && !root.editingText && !lightbox.open
+                && !(boardLoader.item && boardLoader.item.cropOverlayActive)) {
                 root.boardSpaceHeld = true
                 root.boardSpacePanned = false
             }
@@ -793,18 +795,35 @@ Window {
                 lightboxUnloadTimer.stop()
                 if (!active) active = true
                 const libMeta = LibraryController.assetById(assetId)
+                if (libMeta && libMeta.id) {
+                    if (item) item.openStandalone(libMeta)
+                    return
+                }
+                const meta = nodeMeta || ({})
+                const fileName = String(meta.fileName || "")
+                let ext = String(meta.ext || meta.assetExt || "").trim().toUpperCase()
+                if (ext.length === 0 && fileName.lastIndexOf(".") > 0) {
+                    ext = fileName.slice(fileName.lastIndexOf(".") + 1).trim().toUpperCase()
+                }
+                let absPath = meta.absPath ? String(meta.absPath) : ""
+                if (absPath.length === 0 && meta.fileUrl && String(meta.fileUrl).length > 0) {
+                    absPath = AssetContextController.normalizePathOrUrl(String(meta.fileUrl))
+                }
+                const nw = Number(meta.naturalWidth || 0)
+                const nh = Number(meta.naturalHeight || 0)
                 const fallbackMeta = {
                     id: assetId,
-                    fileName: String(nodeMeta.fileName || ""),
-                    ext: String(nodeMeta.assetExt || "").toUpperCase(),
-                    absPath: "",
-                    thumbUrl: String(nodeMeta.thumbUrl || ("image://miaopic-thumb/asset/" + assetId)),
-                    previewUrl: String(nodeMeta.previewUrl || ("image://miaopic-preview/asset/" + assetId)),
-                    naturalWidth: Number(nodeMeta.naturalWidth || 0),
-                    naturalHeight: Number(nodeMeta.naturalHeight || 0),
-                    isOffline: Boolean(nodeMeta.isOffline)
+                    fileName: fileName,
+                    ext: ext,
+                    absPath: absPath,
+                    thumbUrl: String(meta.thumbUrl || ("image://miaopic-thumb/asset/" + assetId)),
+                    previewUrl: String(meta.previewUrl || ("image://miaopic-preview/asset/" + assetId)),
+                    naturalWidth: nw,
+                    naturalHeight: nh,
+                    dimensions: (nw > 0 && nh > 0) ? (nw + "×" + nh + " px") : "—",
+                    isOffline: Boolean(meta.isOffline)
                 }
-                if (item) item.openStandalone((libMeta && libMeta.id) ? libMeta : fallbackMeta)
+                if (item) item.openStandalone(fallbackMeta)
             }
             function close(): void {
                 if (!item || !item.open) return

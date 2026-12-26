@@ -148,7 +148,84 @@ fn strip_sensitive_headers_if_cross_origin(cur: &mut HttpRequest, prev_url: &str
 
 #[cfg(windows)]
 pub fn send_request(req: &HttpRequest) -> MiaoResult<HttpResponse> {
-    send_request_windows_inner(req, true, 16 * 1024 * 1024).map(|(resp, _)| resp)
+    send_request_windows_inner(req, true, 16 * 1024 * 1024, None).map(|(resp, _)| resp)
+}
+
+/// 已通过公网安全校验并锁定连接目标 IP 的请求绑定信息（防 DNS Rebinding TOCTOU）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedPublicTarget {
+    pub connect_ip: std::net::IpAddr,
+    pub host_header: String,
+}
+
+pub fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+        || (a == 198 && (b == 18 || b == 19)) // 基准测试网段
+}
+
+pub fn is_blocked_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    use std::net::Ipv4Addr;
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let segs = ip.segments();
+    let seg0 = segs[0];
+    // ::/96（含 ::、::1 及已废弃 IPv4-compatible ::a.b.c.d）
+    if segs[..6] == [0, 0, 0, 0, 0, 0] {
+        return true;
+    }
+    // ::ffff:0:0/96（RFC 2765 SIIT IPv4-translated ::ffff:0:a.b.c.d）
+    if segs[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return true;
+    }
+    // 64:ff9b::/96 与 64:ff9b:1::/48（RFC 6052 / RFC 8215 NAT64）
+    if (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+    {
+        return true;
+    }
+    // 2001::/32（RFC 4380 Teredo 隧道）与 2001:db8::/32（文档网段）
+    if seg0 == 0x2001 && (segs[1] == 0x0000 || segs[1] == 0x0db8) {
+        return true;
+    }
+    // 100::/64（RFC 6666 丢弃前缀）
+    if seg0 == 0x0100 && segs[1..4] == [0, 0, 0] {
+        return true;
+    }
+    // 2002::/16（RFC 3056 6to4，高 16..48 位内嵌 IPv4 地址）
+    if seg0 == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            segs[1] as u8,
+            (segs[2] >> 8) as u8,
+            segs[2] as u8,
+        );
+        if is_blocked_ipv4(embedded) {
+            return true;
+        }
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA 私网
+        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+        || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 已废弃站点本地
+}
+
+pub fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
 }
 
 /// 带每跳重定向校验的安全 HTTP 请求（禁用 WinHTTP 自动跳转，逐跳执行 `validate_url` 防 SSRF 302 绕过）。
@@ -165,7 +242,45 @@ where
     let mut cur = req.clone();
     for _hop in 0..=max_redirects {
         validate_url(&cur.url)?;
-        let (resp, location) = send_request_windows_inner(&cur, false, max_resp_bytes)?;
+        let (resp, location) = send_request_windows_inner(&cur, false, max_resp_bytes, None)?;
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = location.filter(|s| !s.trim().is_empty()) else {
+                return Err(MiaoError::IoPermission(format!(
+                    "HTTP {} 重定向缺少 Location 头",
+                    resp.status
+                )));
+            };
+            let next_url = resolve_redirect_url(&cur.url, &loc)?;
+            let prev_url = cur.url.clone();
+            strip_sensitive_headers_if_cross_origin(&mut cur, &prev_url, &next_url);
+            cur.url = next_url;
+            if resp.status == 303 {
+                cur.method = "GET".into();
+                cur.body = None;
+            }
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(MiaoError::IoPermission("HTTP 请求重定向次数超过上限".into()))
+}
+
+/// 带每跳公网 IP 解析绑定与防 DNS Rebinding 复核的安全 HTTP 请求（供 `web_capture` 等不可信外部 URL 抓取使用）。
+#[cfg(windows)]
+pub fn send_request_public_pinned<F>(
+    req: &HttpRequest,
+    max_redirects: usize,
+    max_resp_bytes: usize,
+    mut validate_and_resolve: F,
+) -> MiaoResult<HttpResponse>
+where
+    F: FnMut(&str) -> MiaoResult<PinnedPublicTarget>,
+{
+    let mut cur = req.clone();
+    for _hop in 0..=max_redirects {
+        let pinned = validate_and_resolve(&cur.url)?;
+        let (resp, location) =
+            send_request_windows_inner(&cur, false, max_resp_bytes, Some(&pinned))?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = location.filter(|s| !s.trim().is_empty()) else {
                 return Err(MiaoError::IoPermission(format!(
@@ -193,6 +308,7 @@ fn send_request_windows_inner(
     req: &HttpRequest,
     follow_redirects: bool,
     max_resp_bytes: usize,
+    pinned_public: Option<&PinnedPublicTarget>,
 ) -> MiaoResult<(HttpResponse, Option<String>)> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -243,7 +359,16 @@ fn send_request_windows_inner(
     let parsed = parse_url(&req.url)?;
     let safe_url = redact_url_for_log(&req.url);
 
-    let host_w = to_wide(&parsed.host);
+    // 明文 HTTP 启用公网 IP 锁定时，直接连接已校验 IP 字面量并显式注入原始 Host 头，彻底消除二次 DNS 解析；
+    // HTTPS 保持主机名以完整保留 TLS SNI 与系统 CA 证书主机名核验，并通过连接前状态回调拦截任何内网/回环解析结果。
+    let connect_host = match pinned_public {
+        Some(pin) if !parsed.https => match pin.connect_ip {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        },
+        _ => parsed.host.clone(),
+    };
+    let host_w = to_wide(&connect_host);
     let conn = WinHttpHandle(unsafe { WinHttpConnect(session_raw, host_w.as_ptr(), parsed.port, 0) });
     if conn.0.is_null() {
         return Err(MiaoError::IoPermission(format!(
@@ -286,8 +411,12 @@ fn send_request_windows_inner(
         }
     }
 
+    let mut has_host_header = false;
     for (k, v) in &req.headers {
         validate_header(k, v)?;
+        if k.eq_ignore_ascii_case("host") {
+            has_host_header = true;
+        }
         let line = to_wide(&format!("{k}: {v}\r\n"));
         unsafe {
             WinHttpAddRequestHeaders(
@@ -296,6 +425,71 @@ fn send_request_windows_inner(
                 (line.len() - 1) as u32,
                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
             );
+        }
+    }
+    if let Some(pin) = pinned_public.filter(|_| !parsed.https && !has_host_header) {
+        validate_header("Host", &pin.host_header)?;
+        let line = to_wide(&format!("Host: {}\r\n", pin.host_header));
+        unsafe {
+            WinHttpAddRequestHeaders(
+                hreq.0,
+                line.as_ptr(),
+                (line.len() - 1) as u32,
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            );
+        }
+    }
+
+    type WinHttpStatusCallbackFn = unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        usize,
+        u32,
+        *mut std::ffi::c_void,
+        u32,
+    );
+
+    #[link(name = "winhttp")]
+    extern "system" {
+        fn WinHttpSetStatusCallback(
+            h_internet: *mut std::ffi::c_void,
+            lpfn_internet_callback: Option<WinHttpStatusCallbackFn>,
+            dw_notification_flags: u32,
+            dw_reserved: usize,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    const WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER: u32 = 0x0000_0004;
+    const WINHTTP_CALLBACK_FLAG_CONNECTING_TO_SERVER: u32 = 0x0000_0004;
+
+    unsafe extern "system" fn on_winhttp_connecting(
+        _h_internet: *mut std::ffi::c_void,
+        dw_context: usize,
+        dw_internet_status: u32,
+        lpv_status_info: *mut std::ffi::c_void,
+        dw_status_info_len: u32,
+    ) {
+        if dw_internet_status != WINHTTP_CALLBACK_STATUS_CONNECTING_TO_SERVER
+            || dw_context == 0
+            || lpv_status_info.is_null()
+            || dw_status_info_len == 0
+        {
+            return;
+        }
+        let flag = &*(dw_context as *const std::sync::atomic::AtomicBool);
+        let wide = std::slice::from_raw_parts(
+            lpv_status_info as *const u16,
+            dw_status_info_len as usize,
+        );
+        let ip_str = String::from_utf16_lossy(wide);
+        let clean = ip_str
+            .trim_end_matches('\0')
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+            if is_blocked_ip(ip) {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -307,9 +501,35 @@ fn send_request_windows_inner(
     };
     let body_len = body_bytes.len() as u32;
 
-    let sent = unsafe {
-        WinHttpSendRequest(hreq.0, ptr::null(), 0, body_ptr, body_len, body_len, 0)
+    let rebind_blocked = std::sync::atomic::AtomicBool::new(false);
+    let watch_https_peer = pinned_public.is_some() && parsed.https;
+    let ctx_ptr = if watch_https_peer {
+        unsafe {
+            WinHttpSetStatusCallback(
+                hreq.0,
+                Some(on_winhttp_connecting),
+                WINHTTP_CALLBACK_FLAG_CONNECTING_TO_SERVER,
+                0,
+            );
+        }
+        (&rebind_blocked as *const std::sync::atomic::AtomicBool) as usize
+    } else {
+        0
     };
+
+    let sent = unsafe {
+        WinHttpSendRequest(hreq.0, ptr::null(), 0, body_ptr, body_len, body_len, ctx_ptr)
+    };
+    if watch_https_peer {
+        unsafe {
+            WinHttpSetStatusCallback(hreq.0, None, 0, 0);
+        }
+        if rebind_blocked.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(MiaoError::InvalidArgs(
+                "SSRF 防护：检测到目标域名在建连阶段 DNS Rebinding 至内网或回环地址，已拦截".into(),
+            ));
+        }
+    }
     if sent == 0 {
         return Err(MiaoError::IoPermission(format!(
             "HTTP 请求发送失败（请检查端点可达性与网络设置）: {safe_url}"
@@ -485,6 +705,7 @@ where
     }
 
     let mut current_url = url.trim().to_string();
+    let initial_https = parse_url(&current_url)?.https;
     let max_redirects = 10usize;
     let ua = to_wide(concat!("MiaoPic/", env!("CARGO_PKG_VERSION")));
     let session = WinHttpHandle(unsafe {
@@ -607,7 +828,14 @@ where
             let loc = String::from_utf16_lossy(&loc_buf[..wchar_len])
                 .trim_end_matches('\0')
                 .to_string();
-            current_url = resolve_redirect_url(&current_url, &loc)?;
+            let next_url = resolve_redirect_url(&current_url, &loc)?;
+            let next_parsed = parse_url(&next_url)?;
+            if initial_https && !next_parsed.https {
+                return Err(MiaoError::IoPermission(
+                    "安全拦截：禁止 HTTPS 下载地址重定向降级至明文 HTTP".into(),
+                ));
+            }
+            current_url = next_url;
             continue;
         }
 
@@ -698,6 +926,12 @@ where
             let _ = fs::remove_file(&part_path);
             return Err(MiaoError::IoPermission("下载结果为空文件".into()));
         }
+        if total_bytes > 0 && written != total_bytes {
+            let _ = fs::remove_file(&part_path);
+            return Err(MiaoError::IoPermission(format!(
+                "下载文件不完整（预期 {total_bytes} 字节，实际接收 {written} 字节）"
+            )));
+        }
         if dest_path.exists() {
             let _ = fs::remove_file(dest_path);
         }
@@ -751,6 +985,35 @@ where
 {
     validate_url(&req.url)?;
     let resp = send_request(req)?;
+    if resp.body.len() > max_resp_bytes {
+        return Err(MiaoError::IoPermission("HTTP 响应体积超过安全上限".into()));
+    }
+    Ok(resp)
+}
+
+#[cfg(not(windows))]
+pub fn send_request_public_pinned<F>(
+    req: &HttpRequest,
+    _max_redirects: usize,
+    max_resp_bytes: usize,
+    mut validate_and_resolve: F,
+) -> MiaoResult<HttpResponse>
+where
+    F: FnMut(&str) -> MiaoResult<PinnedPublicTarget>,
+{
+    let pinned = validate_and_resolve(&req.url)?;
+    let parsed = parse_url(&req.url)?;
+    let ip_host = match pinned.connect_ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let scheme = if parsed.https { "https" } else { "http" };
+    let mut pinned_req = req.clone();
+    pinned_req.url = format!("{scheme}://{ip_host}:{}{}", parsed.port, parsed.path_and_query);
+    if !pinned_req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        pinned_req.headers.push(("Host".into(), pinned.host_header));
+    }
+    let resp = send_request(&pinned_req)?;
     if resp.body.len() > max_resp_bytes {
         return Err(MiaoError::IoPermission("HTTP 响应体积超过安全上限".into()));
     }
@@ -888,5 +1151,103 @@ mod tests {
             "http://api.example.com/next",
         );
         assert_eq!(downgrade.headers, vec![("Accept".into(), "application/json".into())]);
+    }
+
+    #[test]
+    fn blocked_ipv6_covers_6to4_nat64_siit_teredo_and_compat() {
+        use std::net::Ipv6Addr;
+        for blocked in [
+            "::1",
+            "::",
+            "::127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::ffff:0:127.0.0.1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:0a00:0001::1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:db8::1",
+            "100::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            let addr: Ipv6Addr = blocked.parse().unwrap();
+            assert!(is_blocked_ipv6(addr), "expected {blocked} to be blocked");
+        }
+        // 公网 IPv6 与公网 6to4 应允许通过
+        assert!(!is_blocked_ipv6("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_blocked_ipv6("2002:0808:0808::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn download_to_file_rejects_truncated_content_length_and_cleans_part() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nConnection: close\r\n\r\nMZ_truncated_payload";
+                let _ = stream.write_all(resp);
+                let _ = stream.flush();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("partial.exe");
+        let part = tmp.path().join("partial.exe.part");
+        let url = format!("http://127.0.0.1:{port}/partial.exe");
+        let res = download_to_file(&url, &dest, 5_000, &AtomicBool::new(false), |_, _| {});
+        let _ = server.join();
+
+        assert!(res.is_err(), "truncated response must fail Content-Length check");
+        assert!(!dest.exists(), "truncated file must not be renamed to destination");
+        assert!(!part.exists(), "temporary .part file must be cleaned up");
+    }
+
+    #[test]
+    fn send_request_public_pinned_connects_to_pinned_ip_with_original_host_header() {
+        use std::io::{Read, Write};
+        use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || -> String {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw_req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+            );
+            raw_req
+        });
+
+        // URL 使用不可解析的虚拟域名，证明客户端直连了已锁定的 connect_ip 而未做二次 DNS 查询，且注入了原 Host 头
+        let req = HttpRequest {
+            method: "GET".into(),
+            url: format!("http://cdn.nonexistent-rebind-test.invalid:{port}/img.png"),
+            headers: vec![],
+            body: None,
+            timeout_ms: 5_000,
+        };
+        let resp = send_request_public_pinned(&req, 1, 1024 * 1024, |_u| {
+            Ok(PinnedPublicTarget {
+                connect_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                host_header: format!("cdn.nonexistent-rebind-test.invalid:{port}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"OK");
+        let received_req = server.join().unwrap().to_ascii_lowercase();
+        assert!(received_req.contains(&format!("host: cdn.nonexistent-rebind-test.invalid:{port}")));
     }
 }

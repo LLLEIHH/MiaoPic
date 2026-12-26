@@ -313,7 +313,8 @@ void Lut3DRhiTexture::commitTextureOperations(QRhi* rhi, QRhiResourceUpdateBatch
             if (m_rhiTexture && m_rhiTexture->create()) {
                 static constexpr uint16_t kWhiteF16[4] = {0x3C00, 0x3C00, 0x3C00, 0x3C00};
                 uploadLut3DRgba16f(resourceUpdates, m_rhiTexture.get(),
-                                   reinterpret_cast<const char*>(kWhiteF16), 1);
+                                   reinterpret_cast<const char*>(kWhiteF16),
+                                   static_cast<qsizetype>(sizeof(kWhiteF16)), 1);
                 m_gridSize = 1;
                 m_comparisonKey = nextRhiTextureKey();
             } else {
@@ -342,7 +343,8 @@ void Lut3DRhiTexture::commitTextureOperations(QRhi* rhi, QRhiResourceUpdateBatch
         m_gridSize = g;
         m_comparisonKey = nextRhiTextureKey();
     }
-    uploadLut3DRgba16f(resourceUpdates, m_rhiTexture.get(), m_pendingLut->rawBytes(), g);
+    uploadLut3DRgba16f(resourceUpdates, m_rhiTexture.get(), m_pendingLut->rawBytes(),
+                       m_pendingLut->byteLength(), g);
     m_uploadedGeneration = m_pendingGeneration;
     m_uploadedLut = std::move(m_pendingLut);
 }

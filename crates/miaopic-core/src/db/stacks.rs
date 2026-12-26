@@ -289,6 +289,40 @@ pub(crate) fn repair_stacks_if_cover_invalid(
     Ok(())
 }
 
+/// 同步合并 `StackUpsert` / `StackItemSet(present=true)` 后的安全封面自愈：
+/// 仅当叠存在至少 1 个活跃成员且 `cover_asset_id` 缺失或不在活跃成员内时顺延首个活跃成员，绝不解散分片传输中的单成员叠。
+pub(crate) fn repair_stack_cover_without_dissolve(
+    conn: &Connection,
+    stack_id: &str,
+    now: i64,
+) -> MiaoResult<()> {
+    let members: Vec<String> = conn
+        .prepare(
+            "SELECT si.asset_id
+             FROM asset_stack_items si
+             JOIN assets a ON a.id = si.asset_id
+             WHERE si.stack_id = ?1 AND a.is_trashed = 0
+             ORDER BY si.sort_order ASC",
+        )?
+        .query_map([stack_id], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if members.is_empty() {
+        return Ok(());
+    }
+    let current_cover: Option<String> = conn
+        .query_row("SELECT cover_asset_id FROM asset_stacks WHERE id = ?1", [stack_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let cover_valid = current_cover.as_ref().is_some_and(|c| members.iter().any(|m| m == c));
+    if !cover_valid {
+        conn.execute(
+            "UPDATE asset_stacks SET cover_asset_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![stack_id, members[0], now],
+        )?;
+    }
+    Ok(())
+}
+
 /// 检查指定叠的活跃成员数与封面有效性：成员 <= 1 自动解散；封面已离栈则顺延首个成员。
 pub(crate) fn repair_or_dissolve_stack(conn: &Connection, stack_id: &str, now: i64) -> MiaoResult<()> {
     let members: Vec<String> = conn
@@ -594,6 +628,190 @@ fn map_stack_info(r: &rusqlite::Row<'_>) -> rusqlite::Result<StackInfo> {
         updated_at: r.get(5)?,
         item_count: r.get(6)?,
     })
+}
+
+/// 为 AI / MCP 撤销审计抓取相关素材叠操作前的完整状态快照（含元数据、封面及有序成员列表）。
+pub(crate) fn snapshot_stacks_for_mutation(
+    conn: &Connection,
+    explicit_stack_ids: &[&str],
+    asset_ids: &[String],
+) -> MiaoResult<serde_json::Value> {
+    let mut stack_id_set: HashSet<String> = explicit_stack_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for sid in collect_stack_ids_for_assets(conn, asset_ids)? {
+        stack_id_set.insert(sid);
+    }
+    let mut sids: Vec<String> = stack_id_set.into_iter().collect();
+    sids.sort();
+
+    let mut stacks_arr = Vec::with_capacity(sids.len());
+    for sid in &sids {
+        let row: Option<(String, String, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT kind, title, cover_asset_id, created_at FROM asset_stacks WHERE id = ?1",
+                [sid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((kind, title, cover_asset_id, created_at)) = row else {
+            continue;
+        };
+        let items: Vec<serde_json::Value> = conn
+            .prepare(
+                "SELECT asset_id, sort_order, added_at
+                 FROM asset_stack_items
+                 WHERE stack_id = ?1
+                 ORDER BY sort_order ASC",
+            )?
+            .query_map([sid], |r| {
+                Ok(serde_json::json!({
+                    "assetId": r.get::<_, String>(0)?,
+                    "sortOrder": r.get::<_, String>(1)?,
+                    "addedAt": r.get::<_, i64>(2)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        stacks_arr.push(serde_json::json!({
+            "id": sid,
+            "kind": kind,
+            "title": title,
+            "coverAssetId": cover_asset_id,
+            "createdAt": created_at,
+            "items": items,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "stacks": stacks_arr,
+        "trackedAssetIds": asset_ids,
+    }))
+}
+
+/// 根据 [`snapshot_stacks_for_mutation`] 记录的 `before_json` 精确还原素材叠分组、封面与成员顺序。
+pub(crate) fn restore_stacks_snapshot(
+    conn: &Connection,
+    before_json: &serde_json::Value,
+    created_stack_id: Option<&str>,
+) -> MiaoResult<()> {
+    let now = now_ms();
+    if let Some(cid) = created_stack_id.map(str::trim).filter(|s| !s.is_empty()) {
+        conn.execute("DELETE FROM asset_stacks WHERE id = ?1", [cid])?;
+    }
+
+    let Some(stacks_arr) = before_json.get("stacks").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+
+    if let Some(tracked) = before_json
+        .get("trackedAssetIds")
+        .and_then(serde_json::Value::as_array)
+    {
+        let tracked_ids: Vec<String> = tracked
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
+            .collect();
+        if !tracked_ids.is_empty() {
+            let _ = remove_assets_from_stacks(conn, &tracked_ids)?;
+        }
+    }
+
+    let mut displaced_stacks = HashSet::new();
+    for s in stacks_arr {
+        let Some(sid) = s.get("id").and_then(serde_json::Value::as_str).filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        let kind = s.get("kind").and_then(serde_json::Value::as_str).unwrap_or("manual");
+        let title = s.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
+        let created_at = s.get("createdAt").and_then(serde_json::Value::as_i64).unwrap_or(now);
+        let raw_cover = s
+            .get("coverAssetId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty());
+
+        let mut valid_items: Vec<(String, String, i64)> = Vec::new();
+        if let Some(items) = s.get("items").and_then(serde_json::Value::as_array) {
+            for (idx, it) in items.iter().enumerate() {
+                let Some(aid) = it.get("assetId").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let alive = conn
+                    .query_row(
+                        "SELECT 1 FROM assets WHERE id = ?1 AND is_trashed = 0 LIMIT 1",
+                        [aid],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .is_some();
+                if !alive {
+                    continue;
+                }
+                let ord = it
+                    .get("sortOrder")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("V{idx:03}"));
+                let added_at = it.get("addedAt").and_then(serde_json::Value::as_i64).unwrap_or(now);
+                valid_items.push((aid.to_string(), ord, added_at));
+            }
+        }
+
+        if valid_items.len() < 2 {
+            conn.execute("DELETE FROM asset_stacks WHERE id = ?1", [sid])?;
+            continue;
+        }
+
+        let cover = raw_cover
+            .filter(|c| valid_items.iter().any(|(aid, ..)| aid == c))
+            .map(str::to_string)
+            .unwrap_or_else(|| valid_items[0].0.clone());
+
+        conn.execute(
+            "INSERT INTO asset_stacks (id, kind, title, cover_asset_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               kind = excluded.kind,
+               title = excluded.title,
+               cover_asset_id = excluded.cover_asset_id,
+               updated_at = excluded.updated_at",
+            params![sid, kind, title, cover, created_at, now],
+        )?;
+        conn.execute("DELETE FROM asset_stack_items WHERE stack_id = ?1", [sid])?;
+
+        for (aid, ord, added_at) in &valid_items {
+            if let Some(other_sid) = conn
+                .query_row(
+                    "SELECT stack_id FROM asset_stack_items WHERE asset_id = ?1",
+                    [aid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .filter(|o| o != sid)
+            {
+                displaced_stacks.insert(other_sid);
+            }
+            conn.execute(
+                "INSERT INTO asset_stack_items (stack_id, asset_id, sort_order, added_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(asset_id) DO UPDATE SET
+                   stack_id = excluded.stack_id,
+                   sort_order = excluded.sort_order,
+                   added_at = excluded.added_at",
+                params![sid, aid, ord, added_at],
+            )?;
+        }
+    }
+
+    for dsid in displaced_stacks {
+        repair_or_dissolve_stack(conn, &dsid, now)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

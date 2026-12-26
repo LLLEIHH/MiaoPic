@@ -11,6 +11,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     CONTENT_SCRIPT_FILES,
     isRestrictedUrl,
     normalizeEndpointBase,
+    isLoopbackEndpoint,
     buildCandidateEndpointBases,
     detectBrowserName,
     pushRecentFolderId,
@@ -30,6 +31,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
   const IMAGE_FETCH_TIMEOUT_MS = 20000;
   const PAIR_POLL_INTERVAL_MS = 700;
   const AUTO_PAIR_COOLDOWN_MS = 15000;
+  const LOOPBACK_ONLY_ERROR = "安全限制：仅允许连接本机回环地址 (127.0.0.1 / localhost / [::1])";
   const activeJobs = new Map(); // jobId -> { cancelled: boolean }
   let badgeTimer = null;
   let activePairing = null; // { promise, base, requestId, pollSecret, cancelled }
@@ -150,9 +152,11 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
 
   async function loadConfig() {
     const cfg = await api.storageGet(DEFAULT_SETTINGS);
+    const candidateBase = normalizeEndpointBase(cfg.endpointBase || DEFAULT_SETTINGS.endpointBase);
+    const base = isLoopbackEndpoint(candidateBase) ? candidateBase : DEFAULT_SETTINGS.endpointBase;
     return {
       cfg,
-      base: normalizeEndpointBase(cfg.endpointBase || DEFAULT_SETTINGS.endpointBase),
+      base,
       token: String(cfg.ingestToken || "").trim(),
     };
   }
@@ -181,6 +185,9 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
   }
 
   async function pingSingleEndpoint(base, token, timeoutMs) {
+    if (!isLoopbackEndpoint(base)) {
+      return { ok: false, error: LOOPBACK_ONLY_ERROR };
+    }
     const headers = {};
     if (token) headers.Authorization = `Bearer ${token}`;
     try {
@@ -221,14 +228,19 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
   }
 
   async function pingDesktop(overrideBase, options) {
+    const rawOverride = String(overrideBase || "").trim();
+    if (rawOverride && !isLoopbackEndpoint(rawOverride)) {
+      return { ok: false, error: LOOPBACK_ONLY_ERROR };
+    }
     const cfg = await api.storageGet(DEFAULT_SETTINGS);
-    const savedBase = normalizeEndpointBase(cfg.endpointBase || DEFAULT_SETTINGS.endpointBase);
-    const primaryBase = normalizeEndpointBase(overrideBase || savedBase);
+    const rawSaved = normalizeEndpointBase(cfg.endpointBase || DEFAULT_SETTINGS.endpointBase);
+    const savedBase = isLoopbackEndpoint(rawSaved) ? rawSaved : DEFAULT_SETTINGS.endpointBase;
+    const primaryBase = rawOverride ? normalizeEndpointBase(rawOverride) : savedBase;
     const token = String(cfg.ingestToken || "").trim();
     const allowFallback =
       options && typeof options.autoDiscover === "boolean"
         ? options.autoDiscover
-        : !overrideBase || primaryBase === savedBase;
+        : !rawOverride || primaryBase === savedBase;
 
     const hit = await discoverDesktop(primaryBase, token, allowFallback);
     if (!hit.ok) {
@@ -257,7 +269,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     const base = cur.base;
     activePairing = null;
     setPairingSnapshot("idle", "");
-    if (reqId && secret && base) {
+    if (reqId && secret && base && isLoopbackEndpoint(base)) {
       try {
         await fetchWithTimeout(
           `${base}/ingest/pair/cancel`,
@@ -274,6 +286,11 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
   }
 
   async function startAutoPairing({ overrideBase = "", tabId = null, notifyToast = false } = {}) {
+    const rawOverride = String(overrideBase || "").trim();
+    if (rawOverride && !isLoopbackEndpoint(rawOverride)) {
+      setPairingSnapshot("error", LOOPBACK_ONLY_ERROR);
+      return { ok: false, status: "error", error: LOOPBACK_ONLY_ERROR };
+    }
     if (activePairing && !activePairing.cancelled) {
       if (notifyToast && tabId !== null && tabId !== undefined) {
         await notifyTabToast(tabId, "首次连接：请在 MiaoPic 桌面端点击「允许连接」…", "info");
@@ -386,7 +403,8 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
           }
 
           if (pollData.status === "approved" && pollData.ingestToken) {
-            const nextBase = normalizeEndpointBase(pollData.endpointBase || base);
+            const rawNextBase = normalizeEndpointBase(pollData.endpointBase || base);
+            const nextBase = isLoopbackEndpoint(rawNextBase) ? rawNextBase : base;
             const nextToken = String(pollData.ingestToken).trim();
             await api.storageSet({
               ingestToken: nextToken,
@@ -435,15 +453,20 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     return ctx.promise;
   }
 
-  async function ensurePaired({ tabId = null, forceReauth = false } = {}) {
+  async function ensurePaired({ tabId = null, forceReauth = false, failedToken = "" } = {}) {
     const current = await loadConfig();
     if (!forceReauth && current.token) {
       return { ok: true, base: current.base, token: current.token, cfg: current.cfg };
     }
-    if (forceReauth && current.token) {
-      try {
-        await api.storageSet({ ingestToken: "" });
-      } catch {}
+    if (forceReauth) {
+      if (current.token && failedToken && current.token !== failedToken) {
+        return { ok: true, base: current.base, token: current.token, cfg: current.cfg };
+      }
+      if (current.token && (!activePairing || activePairing.cancelled)) {
+        try {
+          await api.storageSet({ ingestToken: "" });
+        } catch {}
+      }
     }
     const res = await startAutoPairing({
       tabId,
@@ -458,7 +481,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     const refreshed = await loadConfig();
     return {
       ok: true,
-      base: res.endpointBase || refreshed.base,
+      base: (res.endpointBase && isLoopbackEndpoint(res.endpointBase)) ? res.endpointBase : refreshed.base,
       token: res.token,
       cfg: refreshed.cfg,
     };
@@ -470,6 +493,9 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       return { ok: false, error: auth.error };
     }
     const { base, token } = auth;
+    if (!isLoopbackEndpoint(base)) {
+      return { ok: false, error: LOOPBACK_ONLY_ERROR };
+    }
     try {
       const resp = await fetchWithTimeout(
         `${base}/ingest/folders`,
@@ -482,7 +508,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         if (resp.status === 401 && !retryState.auth) {
-          const re = await ensurePaired({ tabId, forceReauth: true });
+          const re = await ensurePaired({ tabId, forceReauth: true, failedToken: token });
           if (re.ok) return fetchFolders(tabId, { auth: true, port: retryState.port });
           return { ok: false, error: re.error || "采集密钥已失效，请重新授权连接" };
         }
@@ -511,6 +537,9 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       return { ok: false, error: auth.error };
     }
     const { base, token } = auth;
+    if (!isLoopbackEndpoint(base)) {
+      return { ok: false, error: LOOPBACK_ONLY_ERROR };
+    }
     try {
       const resp = await fetchWithTimeout(
         `${base}/ingest/folders`,
@@ -531,7 +560,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         if (resp.status === 401 && !retryState.auth) {
-          const re = await ensurePaired({ tabId, forceReauth: true });
+          const re = await ensurePaired({ tabId, forceReauth: true, failedToken: token });
           if (re.ok) return createFolder({ name, parentId, reuseIfExists }, tabId, { auth: true, port: retryState.port });
           return { ok: false, error: re.error || "采集密钥已失效，请重新授权连接" };
         }
@@ -661,6 +690,9 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     };
 
     const sendCaptureOnce = async (targetBase, targetToken) => {
+      if (!isLoopbackEndpoint(targetBase)) {
+        throw new Error(LOOPBACK_ONLY_ERROR);
+      }
       const resp = await fetchWithTimeout(
         `${targetBase}/ingest/web-capture`,
         {
@@ -678,6 +710,9 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
     };
 
     try {
+      if (!isLoopbackEndpoint(base)) {
+        return { ok: false, error: LOOPBACK_ONLY_ERROR };
+      }
       let attempt;
       try {
         attempt = await sendCaptureOnce(base, token);
@@ -692,7 +727,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
       }
 
       if (attempt.resp.status === 401) {
-        const re = await ensurePaired({ tabId: originTabId, forceReauth: true });
+        const re = await ensurePaired({ tabId: originTabId, forceReauth: true, failedToken: token });
         if (!re.ok) {
           return { ok: false, error: re.error || "采集密钥已失效，请重新授权连接" };
         }

@@ -52,7 +52,14 @@ MModal {
             if (q.length === 0) return
             SearchController.createSmartFolder(val, q)
         } else if (m === "renameSmartFolder") SearchController.renameSmartFolder(tid, val)
-        else if (m === "createBoard") { AppShellController.activePage = "board"; BoardController.createBoard(val, "dots", true) }
+        else if (m === "createBoard") {
+            BoardController.createBoard(val, "dots", true)
+            if (AppShellController.boardDetached) {
+                AppShellController.raiseBoardWindow()
+            } else {
+                AppShellController.activePage = "board"
+            }
+        }
         else if (m === "createBoardWithAssets") AssetContextController.createBoardAndSendAssets(val, actionModal.pendingAssetIds)
         else if (m === "renameBoard") BoardController.renameBoard(tid, val)
         actionModal.open = false

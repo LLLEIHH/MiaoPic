@@ -696,7 +696,7 @@ void AssetContextController::moveAssetsToSystemTrash(const QStringList& assetIds
             // 二次批量查询回收站分组（默认 snapshot 过滤 is_trashed = 0，回收站内批量删入系统回收站可单次批量解析）
             const QJsonObject trashSnapReq{
                 {QStringLiteral("includeMeta"), false},
-                {QStringLiteral("section"), QStringLiteral("trash")},
+                {QStringLiteral("onlyTrashed"), true},
                 {QStringLiteral("assetIds"), QJsonArray::fromStringList(stillUnresolved)},
             };
             FfiAsync::dispatchOrFail(

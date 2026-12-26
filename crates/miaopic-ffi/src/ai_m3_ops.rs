@@ -190,7 +190,7 @@ struct SaveExtMcpPayload {
 }
 
 pub fn ext_mcp_save_server_sync(config_dir: &Path, payload_json: &str) -> MiaoFfiResult {
-    let p: SaveExtMcpPayload = match serde_json::from_str(payload_json) {
+    let mut p: SaveExtMcpPayload = match serde_json::from_str(payload_json) {
         Ok(v) => v,
         Err(e) => return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, format!("外部 MCP 配置无效: {e}")),
     };
@@ -199,10 +199,14 @@ pub fn ext_mcp_save_server_sync(config_dir: &Path, payload_json: &str) -> MiaoFf
         Ok(c) => c,
         Err(e) => return MiaoFfiResult::from_core_error(&e),
     };
-    if let Some(tok) = p.auth_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Err(e) = store.secrets().set(&external_mcp_secret_key(&p.server.id), tok) {
+    let secret_key = external_mcp_secret_key(&p.server.id);
+    if !p.server.has_auth_token {
+        let _ = store.secrets().delete(&secret_key);
+    } else if let Some(tok) = p.auth_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(e) = store.secrets().set(&secret_key, tok) {
             return MiaoFfiResult::from_core_error(&e);
         }
+        p.server.has_auth_token = true;
     }
     if let Some(existing) = cfg.external_mcp_servers.iter_mut().find(|s| s.id == p.server.id) {
         *existing = p.server;
@@ -212,6 +216,7 @@ pub fn ext_mcp_save_server_sync(config_dir: &Path, payload_json: &str) -> MiaoFf
     if let Err(e) = store.save(&cfg) {
         return MiaoFfiResult::from_core_error(&e);
     }
+    miaopic_ai::mcp_client::invalidate_external_tools_cache(&store);
     crate::ai_mcp_ops::load_config_sync(config_dir)
 }
 
@@ -226,6 +231,7 @@ pub fn ext_mcp_delete_server_sync(config_dir: &Path, server_id: &str) -> MiaoFfi
     if let Err(e) = store.save(&cfg) {
         return MiaoFfiResult::from_core_error(&e);
     }
+    miaopic_ai::mcp_client::invalidate_external_tools_cache(&store);
     crate::ai_mcp_ops::load_config_sync(config_dir)
 }
 
@@ -234,5 +240,65 @@ pub fn ext_mcp_test_server_sync(config_dir: &Path, server_id: &str) -> MiaoFfiRe
     match test_external_mcp_server(&store, server_id) {
         Ok(res) => ok_json(&res),
         Err(e) => MiaoFfiResult::from_core_error(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ext_mcp_save_clears_secret_when_has_auth_token_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let save_with_tok = json!({
+            "server": {
+                "id": "srv_auth",
+                "name": "Auth MCP",
+                "transport": "http",
+                "endpoint": "http://127.0.0.1:19876/mcp",
+                "enabled": true,
+                "hasAuthToken": true
+            },
+            "authToken": "tok_old_secret"
+        })
+        .to_string();
+        let r1 = ext_mcp_save_server_sync(tmp.path(), &save_with_tok);
+        assert_eq!(r1.code, MiaoFfiErrorCode::Ok);
+        unsafe { crate::miaopic_ffi_result_free(r1) };
+
+        let store = AiConfigStore::in_dir(tmp.path());
+        assert_eq!(
+            store
+                .secrets()
+                .get(&external_mcp_secret_key("srv_auth"))
+                .unwrap()
+                .as_deref(),
+            Some("tok_old_secret")
+        );
+
+        let clear_tok = json!({
+            "server": {
+                "id": "srv_auth",
+                "name": "Auth MCP",
+                "transport": "http",
+                "endpoint": "http://127.0.0.1:19876/mcp",
+                "enabled": true,
+                "hasAuthToken": false
+            },
+            "authToken": ""
+        })
+        .to_string();
+        let r2 = ext_mcp_save_server_sync(tmp.path(), &clear_tok);
+        assert_eq!(r2.code, MiaoFfiErrorCode::Ok);
+        unsafe { crate::miaopic_ffi_result_free(r2) };
+
+        assert_eq!(
+            store
+                .secrets()
+                .get(&external_mcp_secret_key("srv_auth"))
+                .unwrap(),
+            None
+        );
     }
 }

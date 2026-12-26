@@ -241,9 +241,18 @@ pub fn query_assets(conn: &Connection, q: &AssetQuery) -> MiaoResult<Vec<AssetCa
     super::query_spec::query_assets(conn, q)
 }
 
-/// 按精确 ID 列表分片查询卡片并严格保序。
+/// 按精确 ID 列表分片查询卡片并严格保序（默认过滤已入回收站素材）。
 pub fn query_assets_by_ids(conn: &Connection, asset_ids: &[String]) -> MiaoResult<Vec<AssetCard>> {
-    super::query_spec::query_assets_by_ids(conn, asset_ids)
+    query_assets_by_ids_filtered(conn, asset_ids, false)
+}
+
+/// 按精确 ID 列表分片查询卡片并严格保序（支持 `only_trashed` 筛选常规或回收站素材）。
+pub fn query_assets_by_ids_filtered(
+    conn: &Connection,
+    asset_ids: &[String],
+    only_trashed: bool,
+) -> MiaoResult<Vec<AssetCard>> {
+    super::query_spec::query_assets_by_ids_filtered(conn, asset_ids, only_trashed)
 }
 
 /// 统计某条件下的素材总数。

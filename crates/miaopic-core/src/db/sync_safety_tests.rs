@@ -319,3 +319,78 @@ fn local_indexed_library_auto_rebinds_root_after_directory_move() {
     db2.close().unwrap();
     close_library(Some(&db_b)).unwrap();
 }
+
+#[test]
+fn eagle_import_into_empty_library_preserves_external_root_across_multiple_reopens() {
+    let _serial = SESSION_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("my_miaopic_lib");
+    let eagle_dir = tmp.path().join("ExternalDesign.library");
+    let eagle_item_dir = eagle_dir.join("images").join("ITEM1.info");
+    fs::create_dir_all(&eagle_item_dir).unwrap();
+    fs::write(
+        eagle_dir.join("metadata.json"),
+        r#"{"folders":[{"id":"F1","name":"UI参考","children":[]}],"applicationVersion":"4.0"}"#,
+    )
+    .unwrap();
+    fs::write(eagle_item_dir.join("shot.png"), tiny_png()).unwrap();
+    fs::write(
+        eagle_item_dir.join("metadata.json"),
+        r#"{"id":"ITEM1","name":"shot","ext":"png","width":1,"height":1,"size":68,"folders":["F1"],"tags":[]}"#,
+    )
+    .unwrap();
+
+    let db_path = lib_dir.join("library.db");
+    open_library_with_gen(&db_path, false, false, None, true).unwrap();
+
+    let scan = crate::eagle::scan_library(&eagle_dir).unwrap();
+    let opts = crate::eagle::ImportOptions::new("ExternalDesign");
+    let out = crate::eagle::import_library_pooled(
+        &db_path,
+        &scan,
+        &opts,
+        None,
+        &crate::import::NoopSink,
+        "eagle-p0",
+    )
+    .unwrap();
+    assert_eq!(out.assets_created, 1);
+
+    // 连续关库重开两次（含手动清除 library_kind 模拟旧版本遗留库回填路径），外部 .library 根绝不得被篡改为 lib_dir
+    for round in 0..3 {
+        if round == 1 {
+            crate::db::pool::with_rw(&db_path, |db| {
+                crate::db::plugin_store::kv_delete(
+                    db.conn(),
+                    crate::db::indexed_fs::LIB_KV_PLUGIN_ID,
+                    crate::db::indexed_fs::LIB_KV_LIBRARY_KIND,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        close_library(Some(&db_path)).unwrap();
+        let reopen = open_library(&db_path, false, false).unwrap();
+        assert_eq!(reopen.rebound_managed_roots, 0, "第 {round} 次重开不得重绑外部 Eagle 根");
+    }
+
+    crate::db::pool::with_ro(&db_path, |db| {
+        assert_eq!(
+            crate::db::indexed_fs::detect_library_kind(db.conn()).unwrap(),
+            crate::db::indexed_fs::LibraryKind::Managed
+        );
+        assert!(crate::db::indexed_fs::primary_indexed_root(db.conn(), &db_path)
+            .unwrap()
+            .is_none());
+        let roots = crate::db::roots::list(db.conn()).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(
+            normalize_path_key(Path::new(&roots[0].root_path)),
+            normalize_path_key(&eagle_dir),
+            "Eagle 外部根目录路径必须完好保持不变"
+        );
+        Ok(())
+    })
+    .unwrap();
+    close_library(Some(&db_path)).unwrap();
+}

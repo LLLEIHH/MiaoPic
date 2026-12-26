@@ -11,6 +11,7 @@ Item {
     property bool commandPaletteOpen: false
     property bool editingText: false
     property int pageIndex: 0
+    property bool boardCropActive: false
     property bool lightboxOpen: false
     property string lightboxAssetId: ""
     property var gallerySelectedIds: []
@@ -18,7 +19,7 @@ Item {
 
     readonly property bool baseOk: !scRoot.anyModalOpen && !scRoot.editingText && !AppShellController.shortcutRecording
     readonly property bool galleryOk: scRoot.baseOk && scRoot.pageIndex === 0 && !scRoot.lightboxOpen
-    readonly property bool boardOk: scRoot.baseOk && scRoot.pageIndex === 1 && !scRoot.lightboxOpen
+    readonly property bool boardOk: scRoot.baseOk && scRoot.pageIndex === 1 && !scRoot.lightboxOpen && !scRoot.boardCropActive
     readonly property bool lightboxOk: scRoot.baseOk && scRoot.lightboxOpen
 
     signal openCommandPalette()
@@ -51,7 +52,7 @@ Item {
     Shortcut { sequence: ShortcutRegistry.seqCommandPaletteAlt; enabled: scRoot.baseOk && !scRoot.lightboxOpen; onActivated: scRoot.openCommandPalette() }
     Shortcut { sequence: ShortcutRegistry.seqNavBack; enabled: scRoot.galleryOk; onActivated: LibraryController.goBack() }
     Shortcut { sequence: ShortcutRegistry.seqNavForward; enabled: scRoot.galleryOk; onActivated: LibraryController.goForward() }
-    Shortcut { sequence: ShortcutRegistry.seqToggleTheme; enabled: scRoot.baseOk && !scRoot.boardOk; onActivated: Theme.toggleTheme() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleTheme; enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen); onActivated: Theme.toggleTheme() }
     Shortcut {
         sequence: ShortcutRegistry.seqSearchFocus
         enabled: !scRoot.anyModalOpen
@@ -67,7 +68,7 @@ Item {
     Shortcut { sequence: ShortcutRegistry.seqToggleInspector; enabled: scRoot.baseOk; onActivated: AppShellController.toggleInspector() }
     Shortcut {
         sequence: ShortcutRegistry.seqToggleFilterBar
-        enabled: scRoot.baseOk && !scRoot.boardOk
+        enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen)
         onActivated: {
             if (scRoot.lightboxOpen) scRoot.lightboxToggle("filmstripOpen")
             else if (scRoot.pageIndex === 0) AppShellController.toggleFilterBar()
@@ -77,11 +78,11 @@ Item {
     // ---- 2. 画廊与跨视图编辑/传输 ----
     Shortcut {
         sequence: ShortcutRegistry.seqCopyBitmap
-        enabled: scRoot.baseOk
+        enabled: scRoot.baseOk && !(scRoot.pageIndex === 1 && scRoot.boardCropActive)
         onActivated: {
             if (scRoot.boardOk) { scRoot.boardAction("copy"); return }
             if (scRoot.lightboxOpen && scRoot.lightboxAssetId.length > 0) TransferController.copyBitmapToClipboard(scRoot.lightboxAssetId)
-            else if (scRoot.gallerySelectedIds && scRoot.gallerySelectedIds.length > 0) TransferController.copyBitmapToClipboard(scRoot.gallerySelectedIds[0])
+            else if (scRoot.pageIndex === 0 && scRoot.gallerySelectedIds && scRoot.gallerySelectedIds.length > 0) TransferController.copyBitmapToClipboard(scRoot.gallerySelectedIds[0])
         }
     }
     Shortcut {
@@ -101,7 +102,7 @@ Item {
     }
     Shortcut {
         sequence: ShortcutRegistry.seqDelete
-        enabled: scRoot.baseOk && !LibraryController.readOnly && !scRoot.lightboxOpen
+        enabled: scRoot.baseOk && !LibraryController.readOnly && !scRoot.lightboxOpen && !(scRoot.pageIndex === 1 && scRoot.boardCropActive)
         onActivated: {
             if (scRoot.pageIndex === 1) { BoardController.deleteSelectedNodes(); return }
             if (scRoot.pageIndex !== 0) return
@@ -174,12 +175,12 @@ Item {
     // ---- 5. 星级快评与灯箱缩放（画廊 / 灯箱作用域，不牵连白板 0/1） ----
     Shortcut {
         sequence: ShortcutRegistry.seqRate0
-        enabled: scRoot.baseOk && !scRoot.boardOk
+        enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen)
         onActivated: scRoot.lightboxOpen ? scRoot.lightboxCall("resetFit") : scRoot.quickRating(0)
     }
     Shortcut {
         sequence: ShortcutRegistry.seqRate1
-        enabled: scRoot.baseOk && !scRoot.boardOk
+        enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen)
         onActivated: scRoot.lightboxOpen ? scRoot.lightboxCall("setActualSize") : scRoot.quickRating(1)
     }
     Shortcut { sequence: ShortcutRegistry.seqRate2; enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen); onActivated: scRoot.quickRating(2) }

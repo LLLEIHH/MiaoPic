@@ -243,3 +243,24 @@ fn abnormal_rle_row_length_is_rejected() {
     let err = decode_planes(&mut cur, 4, 1, 3, 3, 1, 1).unwrap_err();
     assert_eq!(err.code(), crate::error::ERR_DECODE_FAILED);
 }
+
+#[test]
+fn short_packbits_row_is_rejected_instead_of_zero_padded() {
+    // 场景 A：行长度表 rle_len = 0（0 字节产出 < row_bytes=8）
+    let mut zero_len_stream = Vec::new();
+    zero_len_stream.extend_from_slice(&0u16.to_be_bytes());
+    let mut cur0 = std::io::Cursor::new(&zero_len_stream);
+    let err0 = decode_planes(&mut cur0, 8, 1, 1, 1, 1, 1).unwrap_err();
+    assert_eq!(err0.code(), crate::error::ERR_DECODE_FAILED);
+    assert!(err0.to_string().contains("字节数不足"), "unexpected err: {err0}");
+
+    // 场景 B：行内含 0x80 空指令 + 仅 3 字节字面量（实际产出 3 < row_bytes=8）
+    let partial_row = [0x80u8, 0x02, b'A', b'B', b'C'];
+    let mut partial_stream = Vec::new();
+    partial_stream.extend_from_slice(&(partial_row.len() as u16).to_be_bytes());
+    partial_stream.extend_from_slice(&partial_row);
+    let mut cur1 = std::io::Cursor::new(&partial_stream);
+    let err1 = decode_planes(&mut cur1, 8, 1, 1, 1, 1, 1).unwrap_err();
+    assert_eq!(err1.code(), crate::error::ERR_DECODE_FAILED);
+    assert!(err1.to_string().contains("字节数不足"), "unexpected err: {err1}");
+}

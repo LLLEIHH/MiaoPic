@@ -448,7 +448,6 @@ pub fn encode_clean_jpeg(
     );
     let mut out = Vec::new();
     let mut enc = JpegEncoder::new(&mut out, quality.clamp(1, 100));
-    enc.set_optimized_huffman_tables(true);
     let icc = target_cs.icc_bytes();
     if !icc.is_empty() {
         let _ = enc.add_icc_profile(&icc);

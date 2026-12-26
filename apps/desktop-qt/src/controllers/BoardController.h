@@ -130,6 +130,8 @@ public:
     Q_INVOKABLE void deleteBoard(const QString& boardId);
     Q_INVOKABLE void openBoard(const QString& boardId);
     Q_INVOKABLE void closeBoard();
+    void reloadBoardFromExternalMutation(const QString& boardId);
+    void onAssetsPermanentlyRemoved(const QStringList& assetIds);
 
     // 画布视口与背景样式（60fps 内存更新 + 300ms/松手单事务脏落库）
     Q_INVOKABLE void setViewportInMemory(double vpX, double vpY, double zoom, bool commitSoon = false);

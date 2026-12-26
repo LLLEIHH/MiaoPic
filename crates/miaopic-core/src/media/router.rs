@@ -179,27 +179,53 @@ impl MediaMetadata {
     }
 }
 
-/// 从 WebP 字节流解析宽高（校验 VP8X / VP8L / VP8 块长与魔数）。
+/// 从 WebP 字节流解析宽高（跳过前置 `JUNK`/`PAD ` 等辅助块，校验首个 `VP8X` / `VP8L` / `VP8 ` 块长与魔数）。
 pub fn webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() < 25 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return None;
     }
-    match &data[12..16] {
-        b"VP8X" if data.len() >= 30 && u32::from_le_bytes(data[16..20].try_into().ok()?) >= 10 => Some((
-            u32::from_le_bytes([data[24], data[25], data[26], 0]) + 1,
-            u32::from_le_bytes([data[27], data[28], data[29], 0]) + 1,
-        )),
-        b"VP8L" if data[20] == 0x2F => {
-            let bits = u32::from_le_bytes(data[21..25].try_into().ok()?);
-            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+    let mut pos = 12usize;
+    for _ in 0..64 {
+        if pos.checked_add(8)? > data.len() {
+            break;
         }
-        b"VP8 " if data.len() >= 30 && (data[20] & 1) == 0 && data[23..26] == [0x9D, 0x01, 0x2A] => {
-            let w = u32::from_le_bytes([data[26], data[27], 0, 0]) & 0x3FFF;
-            let h = u32::from_le_bytes([data[28], data[29], 0, 0]) & 0x3FFF;
-            (w > 0 && h > 0).then_some((w, h))
+        let fourcc = &data[pos..pos + 4];
+        let len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let payload_start = pos + 8;
+        let avail = data.get(payload_start..)?;
+        let chunk = &avail[..avail.len().min(len)];
+        match fourcc {
+            b"VP8X" if len >= 10 && chunk.len() >= 10 => {
+                let w = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], 0]) + 1;
+                let h = u32::from_le_bytes([chunk[7], chunk[8], chunk[9], 0]) + 1;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            b"VP8L" if len >= 5 && chunk.len() >= 5 && chunk[0] == 0x2F => {
+                let bits = u32::from_le_bytes(chunk[1..5].try_into().ok()?);
+                return Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1));
+            }
+            b"VP8 "
+                if len >= 10
+                    && chunk.len() >= 10
+                    && (chunk[0] & 1) == 0
+                    && chunk[3..6] == [0x9D, 0x01, 0x2A] =>
+            {
+                let w = u32::from_le_bytes([chunk[6], chunk[7], 0, 0]) & 0x3FFF;
+                let h = u32::from_le_bytes([chunk[8], chunk[9], 0, 0]) & 0x3FFF;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            _ => {}
         }
-        _ => None,
+        if chunk.len() < len {
+            break;
+        }
+        pos = payload_start.checked_add(len)?.checked_add(len & 1)?;
     }
+    None
 }
 
 #[cfg(test)]

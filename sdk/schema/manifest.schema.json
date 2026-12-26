@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://miaopic.dev/schemas/v3/manifest.schema.json",
   "title": "MiaoPic v3 Plugin Manifest",
-  "description": "Declarative manifest.json schema for MiaoPic v3 Sidecar plugins (API v1.0, Native / Python / Node.js).",
+  "description": "Declarative manifest.json schema for MiaoPic v3 Sidecar plugins (API v1.0 / v1.1, Native / Python / Node.js).",
   "type": "object",
   "required": [
     "id",
@@ -54,7 +54,7 @@
     },
     "apiVersion": {
       "type": "string",
-      "enum": ["1.0"],
+      "enum": ["1.0", "1.1"],
       "description": "Plugin Host API contract version"
     },
     "minAppVersion": {
@@ -106,7 +106,12 @@
           "fs:read",
           "fs:write",
           "network",
-          "clipboard"
+          "clipboard",
+          "ai:invoke",
+          "ai:generate",
+          "board:read",
+          "board:write",
+          "annotation:write"
         ]
       }
     },

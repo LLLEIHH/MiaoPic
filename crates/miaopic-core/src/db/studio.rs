@@ -753,12 +753,21 @@ fn execute_batch_export(
         } else {
             "png".to_string()
         };
-        let rendered = pattern
+        let mut rendered = pattern
             .replace("{name}", &stem)
             .replace("{w}", &nw.to_string())
             .replace("{h}", &nh.to_string())
             .replace("{index}", &format!("{:03}", idx + 1))
             .replace("{ext}", &out_ext);
+        let dot_ext = format!(".{out_ext}");
+        if rendered.len() >= dot_ext.len() {
+            let cut = rendered.len() - dot_ext.len();
+            if rendered.is_char_boundary(cut)
+                && rendered.as_bytes()[cut..].eq_ignore_ascii_case(dot_ext.as_bytes())
+            {
+                rendered.truncate(cut);
+            }
+        }
         let base_stem = sanitize_stem(&rendered);
         let mut candidate = format!("{base_stem}.{out_ext}");
         let mut seq = 2usize;

@@ -35,6 +35,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <objbase.h>
+#include <shlobj.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#endif
 #endif
 
 #include "controllers/AppShellController.h"
@@ -708,9 +714,22 @@ bool TransferController::revealInExplorer(const QString& assetId) {
         return false;
     }
 #ifdef Q_OS_WIN
-    const bool ok = QProcess::startDetached(
-        QStringLiteral("explorer.exe"),
-        {QStringLiteral("/select,"), QDir::toNativeSeparators(absPath)});
+    const QString nativePath = QDir::toNativeSeparators(QFileInfo(absPath).absoluteFilePath());
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool needCoUninit = (coHr == S_OK || coHr == S_FALSE);
+    bool ok = false;
+    if (PIDLIST_ABSOLUTE pidl =
+            ILCreateFromPathW(reinterpret_cast<LPCWSTR>(nativePath.utf16()));
+        pidl != nullptr) {
+        ok = SUCCEEDED(SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0));
+        ILFree(pidl);
+    }
+    if (needCoUninit) {
+        CoUninitialize();
+    }
+    if (!ok) {
+        ok = QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(absPath).absolutePath()));
+    }
 #else
     const bool ok = QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(absPath).absolutePath()));
 #endif

@@ -271,7 +271,7 @@ fn apply_upsert(tx: &Connection, board_id: &str, up: &BoardNodeUpsert, now: i64)
     if let Some(ex) = existing {
         let parent_id = up.parent_id.clone().unwrap_or(ex.parent_id);
         let node_type = up.node_type.unwrap_or(ex.node_type);
-        let asset_id = up.asset_id.clone().unwrap_or(ex.asset_id);
+        let asset_id = resolve_existing_asset_id(tx, up.asset_id.clone().unwrap_or(ex.asset_id))?;
         let x = up.x.unwrap_or(ex.x);
         let y = up.y.unwrap_or(ex.y);
         let width = up.width.unwrap_or(ex.width);
@@ -331,6 +331,7 @@ fn apply_upsert(tx: &Connection, board_id: &str, up: &BoardNodeUpsert, now: i64)
         };
         let props_json = up.props_json.clone().unwrap_or_else(|| "{}".to_string());
         validate_dims(x, y, width, height, rotation)?;
+        let asset_id = resolve_existing_asset_id(tx, up.asset_id.clone().flatten())?;
 
         tx.execute(
             "INSERT INTO board_nodes
@@ -338,7 +339,7 @@ fn apply_upsert(tx: &Connection, board_id: &str, up: &BoardNodeUpsert, now: i64)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '')",
             params![
                 up.id, board_id, up.parent_id.clone().flatten(), node_type.as_str(),
-                up.asset_id.clone().flatten(), x, y, width, height, rotation,
+                asset_id, x, y, width, height, rotation,
                 z_index, props_json, now
             ],
         )?;
@@ -376,6 +377,20 @@ pub(crate) fn validate_parent(
             .ok_or_else(|| MiaoError::AssetNotFound(format!("目标父节点 {pid} 不存在于当前白板")))?;
     }
     Ok(())
+}
+
+fn resolve_existing_asset_id(
+    tx: &Connection,
+    asset_id: Option<String>,
+) -> MiaoResult<Option<String>> {
+    let Some(aid) = asset_id.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let exists = tx
+        .query_row("SELECT 1 FROM assets WHERE id = ?1 LIMIT 1", [&aid], |_| Ok(true))
+        .optional()?
+        .is_some();
+    Ok(exists.then_some(aid))
 }
 
 fn validate_dims(x: f64, y: f64, w: f64, h: f64, rot: f64) -> MiaoResult<()> {

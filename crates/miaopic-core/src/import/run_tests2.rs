@@ -664,3 +664,62 @@ fn managed_duplicate_skip_and_streaming_copy_do_not_leak_orphan_files() {
     assert!(stream_dst.is_file(), "原已入库文件必须完好保留");
 }
 
+#[test]
+fn managed_import_handles_extensionless_underscore_ext_and_mismatched_magic_bytes() {
+    let f = Fixture::new("norm-ext");
+    let mut db = f.open_db();
+    let root_id = f.add_root(&db, "managed");
+
+    let png_a = f.write_png("seed_a.png", 10, 10, [200, 30, 40, 255]);
+    let png_b = f.write_png("seed_b.png", 10, 10, [30, 200, 40, 255]);
+    let png_c = f.write_png("seed_c.png", 10, 10, [30, 40, 200, 255]);
+
+    let no_ext = f.src_root.join("raw_blob_without_ext");
+    let underscore_ext = f.src_root.join("social_photo.png_large");
+    let wrong_ext = f.src_root.join("actually_png.jpg");
+    std::fs::copy(&png_a, &no_ext).unwrap();
+    std::fs::copy(&png_b, &underscore_ext).unwrap();
+    std::fs::copy(&png_c, &wrong_ext).unwrap();
+
+    let plan = f.scan(vec![
+        no_ext.to_string_lossy().to_string(),
+        underscore_ext.to_string_lossy().to_string(),
+        wrong_ext.to_string_lossy().to_string(),
+    ]);
+    assert_eq!(plan.files.len(), 3);
+
+    let opts = ImportOptions {
+        root_path: f.lib_root.clone(),
+        root_id,
+        mode: ImportMode::Managed,
+        duplicate_policy: DuplicatePolicy::Keep,
+        target_folder_id: None,
+        preserve_folder_structure: false,
+        copy_to_target_folder: false,
+    };
+    let out = run_import(db.conn_mut(), &plan, &opts, None, &NoopSink, "t-norm-ext").unwrap();
+    assert_eq!(out.created, 3, "无后缀、_large 后缀与伪后缀图片均应按魔数识别成功入库");
+    assert_eq!(out.failed, 0);
+
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT file_name, ext, rel_path FROM assets ORDER BY file_name ASC")
+        .unwrap();
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 3);
+    for (fname, ext, rel) in &rows {
+        assert_eq!(ext, "png", "{fname} 的数据库 ext 必须为魔数识别出的 png");
+        assert!(
+            rel.ends_with(".png"),
+            "{fname} 的托管落盘路径 {rel} 必须与识别格式一致为 .png"
+        );
+        assert!(f.lib_root.join(rel).is_file(), "落盘文件必须存在: {rel}");
+    }
+    assert!(rows.iter().any(|(fname, ..)| fname == "raw_blob_without_ext.png"));
+}
+
+

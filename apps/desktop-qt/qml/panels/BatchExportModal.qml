@@ -28,8 +28,10 @@ MModal {
     function previewFileName(): string {
         const ext = expModal.targetFormat === "original" ? "png" : expModal.targetFormat
         const pat = expModal.renamePattern.trim().length > 0 ? expModal.renamePattern.trim() : "{name}"
-        return pat.replace("{name}", "concept_art").replace("{w}", "3840").replace("{h}", "2160")
-            .replace("{index}", "001").replace("{ext}", ext) + "." + ext
+        const stem = pat.replace(/\{name\}/g, "concept_art").replace(/\{w\}/g, "3840").replace(/\{h\}/g, "2160")
+            .replace(/\{index\}/g, "001").replace(/\{ext\}/g, ext)
+        const suffix = "." + ext
+        return stem.toLowerCase().endsWith(suffix.toLowerCase()) ? stem : (stem + suffix)
     }
 
     FolderDialog {

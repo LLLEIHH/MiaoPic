@@ -378,6 +378,12 @@ Item {
                                 anchors.fill: parent
                                 source: imageMediaViewport
                                 saturation: -1.0
+                                transform: Scale {
+                                    origin.x: width * 0.5
+                                    origin.y: height * 0.5
+                                    xScale: nodeRoot.flipH ? -1.0 : 1.0
+                                    yScale: nodeRoot.flipV ? -1.0 : 1.0
+                                }
                             }
                         }
                     }

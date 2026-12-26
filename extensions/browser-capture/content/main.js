@@ -73,16 +73,25 @@
     }
 
     if (msg.type === "MIAOPIC_EXTRACT_FOR_URL") {
+      const targetUrl = String(msg.srcUrl || "");
+      const matchesImg = (el) =>
+        Boolean(
+          el &&
+            targetUrl &&
+            (el.currentSrc === targetUrl ||
+              el.src === targetUrl ||
+              (typeof el.getAttribute === "function" && el.getAttribute("src") === targetUrl))
+        );
       const imgs = Array.from(document.querySelectorAll("img"));
       const hovered = dragCapture.getHoveredImg ? dragCapture.getHoveredImg() : null;
       const match =
-        imgs.find((el) => el.currentSrc === msg.srcUrl || el.src === msg.srcUrl) ||
-        hovered ||
-        imgs[0] ||
+        (matchesImg(hovered) ? hovered : null) ||
+        imgs.find(matchesImg) ||
         null;
-      const ctx = typeof root.__MIAOPIC_EXTRACT_CONTEXT__ === "function"
-        ? root.__MIAOPIC_EXTRACT_CONTEXT__(match)
-        : { sourceUrl: location.href, note: document.title || "", aiMetadata: null };
+      const ctx =
+        match && typeof root.__MIAOPIC_EXTRACT_CONTEXT__ === "function"
+          ? root.__MIAOPIC_EXTRACT_CONTEXT__(match)
+          : { sourceUrl: location.href, note: document.title || "", aiMetadata: null };
       sendResponse({ ok: true, context: ctx });
       return false;
     }

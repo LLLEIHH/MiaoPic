@@ -538,3 +538,145 @@ fn stack_cover_trash_restore_permanent_index_only_folder_delete_and_remote_delet
         assert_eq!(collapsed_ids(db.conn()), vec![r2]);
     }
 }
+
+#[test]
+fn permanent_remove_restores_original_file_when_sqlite_write_tx_fails() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("busy_perm.db");
+    let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+    crate::db::migrate::migrate(db.conn_mut()).unwrap();
+
+    let lib = tmp.path().join("files");
+    std::fs::create_dir_all(&lib).unwrap();
+    let file_path = lib.join("precious.png");
+    std::fs::write(&file_path, b"precious-original-bytes").unwrap();
+
+    let root = add_root(db.conn(), &lib.to_string_lossy());
+    let aid = add_asset(db.conn(), &root, "precious.png");
+
+    // 另一连接持有 BEGIN IMMEDIATE 写锁，并缩短当前连接 busy_timeout 触发真实事务获取失败
+    let blocker = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+    blocker.conn().execute_batch("BEGIN IMMEDIATE;").unwrap();
+    db.conn()
+        .busy_timeout(std::time::Duration::from_millis(20))
+        .unwrap();
+
+    let res = remove_assets(db.conn_mut(), one(&aid), AssetRemoveMode::Permanent);
+    assert!(res.is_err(), "写锁占用时 Permanent 删除必须返回错误");
+
+    let _ = blocker.conn().execute_batch("ROLLBACK;");
+    assert!(file_path.is_file(), "SQLite 事务失败后必须将暂存原图原子恢复回原路径");
+    assert_eq!(
+        std::fs::read(&file_path).unwrap(),
+        b"precious-original-bytes"
+    );
+    let still_in_db: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM assets WHERE id = ?1", [&aid], |r| r.get(0))
+        .unwrap();
+    assert_eq!(still_in_db, 1, "数据库记录与磁盘原图必须保持一致");
+}
+
+#[test]
+fn sync_merge_stack_item_set_and_cross_stack_steal_repair_covers_and_dissolve_singletons() {
+    use crate::db::stacks::{self, StackKind};
+    use crate::sync::hlc::HlcClock;
+    use crate::sync::merge;
+    use crate::sync::oplog::{OpEntry, OpKind};
+
+    let (db, _tmp) = open_db();
+    merge::ensure_sync_tables(db.conn()).unwrap();
+    let root = add_root(db.conn(), "D:/lib");
+    let a1 = add_asset(db.conn(), &root, "a1.png");
+    let a2 = add_asset(db.conn(), &root, "a2.png");
+    let a3 = add_asset(db.conn(), &root, "a3.png");
+    let b1 = add_asset(db.conn(), &root, "b1.png");
+
+    let s1 = stacks::create_stack(
+        db.conn(),
+        StackKind::Manual,
+        "S1",
+        &[a1.clone(), a2.clone(), a3.clone()],
+        Some(&a1),
+    )
+    .unwrap();
+    let s2 = stacks::create_stack(
+        db.conn(),
+        StackKind::Manual,
+        "S2",
+        &[b1.clone(), a3.clone()], // 创建 S2 已将 a3 从 S1 移走，此时 S1=[a1,a2], S2=[b1,a3]
+        Some(&b1),
+    )
+    .unwrap();
+
+    // 远端批次：设备 A 在 t=100 从 S2 移出封面 b1（S2 仅剩 a3 -> 应自动解散）；
+    // 同时对 S1：设备 A 在 t=100 移出封面 a1 并加入 b1，而设备 B 在 t=200 并发改 S1 标题且仍携带旧封面 a1
+    let mut clock = HlcClock::new("local");
+    let ops = vec![
+        OpEntry {
+            op_id: "op1".into(),
+            hlc: "0000100000000-0001-devA".into(),
+            device_id: "devA".into(),
+            kind: OpKind::StackItemSet {
+                stack_id: s2.id.clone(),
+                asset_id: b1.clone(),
+                present: false,
+                sort_order: String::new(),
+            },
+        },
+        OpEntry {
+            op_id: "op2".into(),
+            hlc: "0000100000000-0002-devA".into(),
+            device_id: "devA".into(),
+            kind: OpKind::StackItemSet {
+                stack_id: s1.id.clone(),
+                asset_id: a1.clone(),
+                present: false,
+                sort_order: String::new(),
+            },
+        },
+        OpEntry {
+            op_id: "op3".into(),
+            hlc: "0000100000000-0003-devA".into(),
+            device_id: "devA".into(),
+            kind: OpKind::StackItemSet {
+                stack_id: s1.id.clone(),
+                asset_id: b1.clone(),
+                present: true,
+                sort_order: "ZZZZ".into(),
+            },
+        },
+        OpEntry {
+            op_id: "op4".into(),
+            hlc: "0000200000000-0001-devB".into(),
+            device_id: "devB".into(),
+            kind: OpKind::StackUpsert {
+                id: s1.id.clone(),
+                kind: "manual".into(),
+                title: "并发新标题".into(),
+                cover_asset_id: Some(a1.clone()),
+            },
+        },
+    ];
+
+    merge::apply_remote_batch(db.conn(), &root, ops, &mut clock, 300_000_000).unwrap();
+
+    // S2 只剩 1 个成员 a3，必须自动解散，a3 在画廊折叠模式下可见
+    assert!(stacks::get_stack_info(db.conn(), &s2.id).unwrap().is_none());
+    // S1 包含 [a2, b1]，封面不得悬空指向已离叠的 a1，必须自动顺延为 a2
+    let s1_after = stacks::get_stack_info(db.conn(), &s1.id).unwrap().unwrap();
+    assert_eq!(s1_after.title, "并发新标题");
+    assert_eq!(s1_after.cover_asset_id.as_deref(), Some(a2.as_str()));
+
+    // 折叠模式下画廊应完整返回 [a1(已离叠), a2(S1新封面), a3(S2解散恢复平铺)] 共 3 项，零素材隐身丢失
+    let visible = crate::db::query::query_assets(
+        db.conn(),
+        &crate::db::query::AssetQuery {
+            collapse_stacks: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let vis_ids: std::collections::HashSet<String> = visible.into_iter().map(|c| c.id).collect();
+    assert!(vis_ids.contains(&a1) && vis_ids.contains(&a2) && vis_ids.contains(&a3));
+}

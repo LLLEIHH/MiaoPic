@@ -592,35 +592,54 @@ bool decodeHdrEntrySync(const QString& sourcePath, uint32_t maxEdge, bool rawLin
                                                             rawLinear)
             : miaopic_media_resolve_hdr_preview(pathUtf8.constData(), maxEdge, rawLinear);
     bool ok = false;
-    if (res.status.code == MiaoFfiErrorCode_Ok && res.width > 0 && res.height > 0) {
-        if (res.has_gain_map_dual && res.base_rgba8_ptr != nullptr && res.base_rgba8_len > 0 &&
-            res.gainmap_rgba8_ptr != nullptr && res.gainmap_rgba8_len > 0 &&
-            res.gainmap_width > 0 && res.gainmap_height > 0) {
-            ok = true;
-            outEntry.isGainMapDual = true;
-            outEntry.baseRgba8Bytes = std::make_shared<Rgba8Buffer>(
-                res.base_rgba8_ptr, res.base_rgba8_len, res.base_rgba8_cap);
-            outEntry.gainMapSize =
-                QSize(static_cast<int>(res.gainmap_width), static_cast<int>(res.gainmap_height));
-            outEntry.gainMapRgba8Bytes = std::make_shared<Rgba8Buffer>(
-                res.gainmap_rgba8_ptr, res.gainmap_rgba8_len, res.gainmap_rgba8_cap);
-            outEntry.gainMapParams.basePrimaries = static_cast<int32_t>(res.base_primaries);
-            for (int i = 0; i < 3; ++i) {
-                outEntry.gainMapParams.gainMapMin[static_cast<size_t>(i)] = res.gain_map_min[i];
-                outEntry.gainMapParams.gainMapMax[static_cast<size_t>(i)] = res.gain_map_max[i];
-                outEntry.gainMapParams.gamma[static_cast<size_t>(i)] = res.gain_map_gamma[i];
-                outEntry.gainMapParams.offsetSdr[static_cast<size_t>(i)] =
-                    res.gain_map_offset_sdr[i];
-                outEntry.gainMapParams.offsetHdr[static_cast<size_t>(i)] =
-                    res.gain_map_offset_hdr[i];
+    const bool validMainDims =
+        res.width > 0 && res.height > 0 &&
+        res.width <= static_cast<uint32_t>(std::numeric_limits<int>::max() / 8) &&
+        res.height <= static_cast<uint32_t>(std::numeric_limits<int>::max());
+    if (res.status.code == MiaoFfiErrorCode_Ok && validMainDims) {
+        const uint64_t mainPixels =
+            static_cast<uint64_t>(res.width) * static_cast<uint64_t>(res.height);
+        if (res.has_gain_map_dual && res.base_rgba8_ptr != nullptr &&
+            res.gainmap_rgba8_ptr != nullptr && res.gainmap_width > 0 &&
+            res.gainmap_height > 0 &&
+            res.gainmap_width <= static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) &&
+            res.gainmap_height <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+            mainPixels <= std::numeric_limits<uint64_t>::max() / 4ULL &&
+            static_cast<uint64_t>(res.base_rgba8_len) >= mainPixels * 4ULL) {
+            const uint64_t gmPixels = static_cast<uint64_t>(res.gainmap_width) *
+                                      static_cast<uint64_t>(res.gainmap_height);
+            if (gmPixels <= std::numeric_limits<uint64_t>::max() / 4ULL &&
+                static_cast<uint64_t>(res.gainmap_rgba8_len) >= gmPixels * 4ULL) {
+                ok = true;
+                outEntry.isGainMapDual = true;
+                outEntry.baseRgba8Bytes = std::make_shared<Rgba8Buffer>(
+                    res.base_rgba8_ptr, res.base_rgba8_len, res.base_rgba8_cap);
+                outEntry.gainMapSize = QSize(static_cast<int>(res.gainmap_width),
+                                             static_cast<int>(res.gainmap_height));
+                outEntry.gainMapRgba8Bytes = std::make_shared<Rgba8Buffer>(
+                    res.gainmap_rgba8_ptr, res.gainmap_rgba8_len, res.gainmap_rgba8_cap);
+                outEntry.gainMapParams.basePrimaries = static_cast<int32_t>(res.base_primaries);
+                for (int i = 0; i < 3; ++i) {
+                    outEntry.gainMapParams.gainMapMin[static_cast<size_t>(i)] =
+                        res.gain_map_min[i];
+                    outEntry.gainMapParams.gainMapMax[static_cast<size_t>(i)] =
+                        res.gain_map_max[i];
+                    outEntry.gainMapParams.gamma[static_cast<size_t>(i)] = res.gain_map_gamma[i];
+                    outEntry.gainMapParams.offsetSdr[static_cast<size_t>(i)] =
+                        res.gain_map_offset_sdr[i];
+                    outEntry.gainMapParams.offsetHdr[static_cast<size_t>(i)] =
+                        res.gain_map_offset_hdr[i];
+                }
+                outEntry.gainMapParams.hdrCapacityMin = res.hdr_capacity_min;
+                outEntry.gainMapParams.hdrCapacityMax = res.hdr_capacity_max;
+                res.base_rgba8_ptr = nullptr;
+                res.base_rgba8_len = res.base_rgba8_cap = 0;
+                res.gainmap_rgba8_ptr = nullptr;
+                res.gainmap_rgba8_len = res.gainmap_rgba8_cap = 0;
             }
-            outEntry.gainMapParams.hdrCapacityMin = res.hdr_capacity_min;
-            outEntry.gainMapParams.hdrCapacityMax = res.hdr_capacity_max;
-            res.base_rgba8_ptr = nullptr;
-            res.base_rgba8_len = res.base_rgba8_cap = 0;
-            res.gainmap_rgba8_ptr = nullptr;
-            res.gainmap_rgba8_len = res.gainmap_rgba8_cap = 0;
-        } else if (res.rgba16f_ptr != nullptr && res.rgba16f_len > 0) {
+        } else if (res.rgba16f_ptr != nullptr &&
+                   mainPixels <= std::numeric_limits<uint64_t>::max() / 8ULL &&
+                   static_cast<uint64_t>(res.rgba16f_len) >= mainPixels * 4ULL) {
             ok = true;
             outEntry.isGainMapDual = false;
             outEntry.rgba16fBytes = std::make_shared<HdrPixelBuffer>(

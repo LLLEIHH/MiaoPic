@@ -27,6 +27,9 @@ $workspaceCrates = @(
     "miaopic-codec-abi",
     "miaopic-codec-reference",
     "miaopic-core",
+    "miaopic-ai",
+    "miaopic-ai-worker",
+    "miaopic-mcp",
     "miaopic-ffi",
     "miaopic-plugin-sdk",
     "miaopic-installer"
@@ -38,6 +41,16 @@ $pkgBlocks = [regex]::Split($lockText, '(?m)^\[\[package\]\]\s*$') | Select-Obje
 
 $crates = New-Object System.Collections.Generic.List[object]
 $seenKeys = New-Object System.Collections.Generic.HashSet[string]
+$cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+    $env:CARGO_HOME
+} else {
+    Join-Path $env:USERPROFILE ".cargo"
+}
+$registrySrcRoot = Join-Path $cargoHome "registry\src"
+$registryIndexDirs = @()
+if (Test-Path -LiteralPath $registrySrcRoot) {
+    $registryIndexDirs = @(Get-ChildItem -LiteralPath $registrySrcRoot -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+}
 
 foreach ($block in $pkgBlocks) {
     $nameM = [regex]::Match($block, '(?m)^name\s*=\s*"([^"]+)"')
@@ -45,14 +58,32 @@ foreach ($block in $pkgBlocks) {
     if (-not $nameM.Success -or -not $verM.Success) { continue }
     $name = $nameM.Groups[1].Value
     $ver  = $verM.Groups[1].Value
-    if ($workspaceCrates -contains $name) { continue }
+    $hasSource = [regex]::IsMatch($block, '(?m)^source\s*=\s*"')
+    if (-not $hasSource -or ($workspaceCrates -contains $name)) { continue }
     $key = "$name@$ver"
     if (-not $seenKeys.Add($key)) { continue }
 
-    # 优先匹配精确版本目录（vendor 多版本场景如 foo-1.2.3），否则取 .cargo-vendor/foo
-    $crateDir = Join-Path $VendorDir "$name-$ver"
-    if (-not (Test-Path $crateDir)) {
-        $crateDir = Join-Path $VendorDir $name
+    # 优先匹配精确版本目录（vendor 多版本场景如 foo-1.2.3），其次校验 .cargo-vendor/foo 版本一致，最后回退本地 Cargo registry 源码缓存
+    $crateDir = ""
+    $versionedVendorDir = Join-Path $VendorDir "$name-$ver"
+    $plainVendorDir = Join-Path $VendorDir $name
+    if (Test-Path -LiteralPath (Join-Path $versionedVendorDir "Cargo.toml")) {
+        $crateDir = $versionedVendorDir
+    } elseif (Test-Path -LiteralPath (Join-Path $plainVendorDir "Cargo.toml")) {
+        $plainText = Get-Content -Path (Join-Path $plainVendorDir "Cargo.toml") -Raw -Encoding UTF8
+        $plainVerM = [regex]::Match($plainText, '(?m)^version\s*=\s*"([^"]+)"')
+        if (-not $plainVerM.Success -or $plainVerM.Groups[1].Value -eq $ver) {
+            $crateDir = $plainVendorDir
+        }
+    }
+    if ([string]::IsNullOrEmpty($crateDir)) {
+        foreach ($idxDir in $registryIndexDirs) {
+            $candDir = Join-Path $idxDir "$name-$ver"
+            if (Test-Path -LiteralPath (Join-Path $candDir "Cargo.toml")) {
+                $crateDir = $candDir
+                break
+            }
+        }
     }
 
     $license = "See upstream crate metadata"

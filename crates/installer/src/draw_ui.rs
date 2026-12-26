@@ -88,17 +88,27 @@ fn draw_window_buttons(ui: &mut UiCtx<'_>, w: f32) {
         ui.fill_rect(min_r, 6.0, rgb(42, 42, 42));
     }
     ui.line((min_r[0] + 9.0, min_r[1] + 13.0), (min_r[0] + 19.0, min_r[1] + 13.0), rgb(180, 180, 180), 1.5);
+    ui.push_hit(ControlId::Minimize, min_r);
 
-    let cls_hover = ui.st.hover == Some(ControlId::Close);
+    // 卸载执行期间屏蔽关闭按钮，防止删完卸载注册表后跳过延迟自清理脚本造成文件残留
+    let close_disabled = ui.st.page == Page::Uninstalling;
+    let cls_hover = !close_disabled && ui.st.hover == Some(ControlId::Close);
     if cls_hover {
         ui.fill_rect(cls_r, 6.0, rgb(210, 48, 48));
     }
-    let xc = if cls_hover { rgb(255, 255, 255) } else { rgb(180, 180, 180) };
+    let xc = if close_disabled {
+        rgb(76, 76, 76)
+    } else if cls_hover {
+        rgb(255, 255, 255)
+    } else {
+        rgb(180, 180, 180)
+    };
     ui.line((cls_r[0] + 9.5, cls_r[1] + 8.5), (cls_r[0] + 18.5, cls_r[1] + 17.5), xc, 1.5);
     ui.line((cls_r[0] + 18.5, cls_r[1] + 8.5), (cls_r[0] + 9.5, cls_r[1] + 17.5), xc, 1.5);
 
-    ui.push_hit(ControlId::Minimize, min_r);
-    ui.push_hit(ControlId::Close, cls_r);
+    if !close_disabled {
+        ui.push_hit(ControlId::Close, cls_r);
+    }
 }
 
 fn draw_welcome(ui: &mut UiCtx<'_>, rx: f32, rw: f32) {

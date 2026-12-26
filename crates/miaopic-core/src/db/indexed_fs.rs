@@ -161,23 +161,81 @@ fn read_kv_string(conn: &Connection, plugin_id: &str, key: &str) -> MiaoResult<O
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
-/// 检测当前素材库的唯一模式（优先 NAS 绑定与显式 `library_kind`，兼容历史旧库推断）。
+fn has_plugin_kv_table(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv' LIMIT 1",
+        [],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
+/// 读取已显式持久化的 `library_kind`（未持久化或 `plugin_kv` 尚未建表时返回 `Ok(None)`）。
+pub fn read_persisted_library_kind(conn: &Connection) -> MiaoResult<Option<LibraryKind>> {
+    if !has_plugin_kv_table(conn) {
+        return Ok(None);
+    }
+    Ok(read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_LIBRARY_KIND)?
+        .and_then(|s| LibraryKind::parse(&s)))
+}
+
+/// 持久化设置素材库模式（不覆盖主索引根 ID 的简写入口）。
+pub fn set_library_kind(conn: &Connection, kind: LibraryKind) -> MiaoResult<()> {
+    persist_library_kind(conn, kind, None)
+}
+
+/// 判定 `root_path` 是否为指向库目录外部的 Eagle `.library` 引用根。
+pub fn is_external_eagle_root_path(root_path: &str, library_dir: Option<&Path>) -> bool {
+    let trimmed = root_path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    let is_eagle_bundle = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("library"));
+    if !is_eagle_bundle {
+        return false;
+    }
+    match library_dir.filter(|d| !d.as_os_str().is_empty()) {
+        Some(dir) => normalize_path_key(p) != normalize_path_key(dir),
+        None => true,
+    }
+}
+
+fn conn_library_dir(conn: &Connection) -> Option<PathBuf> {
+    conn.path()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != ":memory:")
+        .and_then(|p| Path::new(p).parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// 检测当前素材库的唯一模式（优先 NAS 绑定与显式 `library_kind`，兼容历史旧库推断并排除外部 Eagle `.library` 引用根）。
 pub fn detect_library_kind(conn: &Connection) -> MiaoResult<LibraryKind> {
     if nas_shared_root(conn)?.is_some() {
         return Ok(LibraryKind::NasShared);
     }
+    let db_dir = conn_library_dir(conn);
     if let Some(raw) = read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_LIBRARY_KIND)? {
         if let Some(kind) = LibraryKind::parse(&raw) {
             return Ok(kind);
         }
     }
     if let Some(root_id) = read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_PRIMARY_INDEXED_ROOT)? {
-        if roots::get(conn, &root_id)?.is_some_and(|r| r.mode == RootMode::Indexed) {
+        if roots::get(conn, &root_id)?.is_some_and(|r| {
+            r.mode == RootMode::Indexed && !is_external_eagle_root_path(&r.root_path, db_dir.as_deref())
+        }) {
             return Ok(LibraryKind::LocalIndexed);
         }
     }
     let all = roots::list(conn)?;
-    match all.first() {
+    match all
+        .iter()
+        .find(|r| !is_external_eagle_root_path(&r.root_path, db_dir.as_deref()))
+    {
         Some(first) if first.mode == RootMode::Indexed => Ok(LibraryKind::LocalIndexed),
         _ => Ok(LibraryKind::Managed),
     }
@@ -213,14 +271,7 @@ pub fn backfill_library_kind_if_missing(
     conn: &Connection,
     db_path: &Path,
 ) -> MiaoResult<Option<LibraryKind>> {
-    let has_kv = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'plugin_kv' LIMIT 1",
-            [],
-            |_| Ok(true),
-        )
-        .unwrap_or(false);
-    if !has_kv {
+    if !has_plugin_kv_table(conn) {
         return Ok(None);
     }
     let all = roots::list(conn)?;
@@ -228,29 +279,35 @@ pub fn backfill_library_kind_if_missing(
         return Ok(None);
     }
 
+    let db_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
     let existing_kind = read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_LIBRARY_KIND)?
         .and_then(|s| LibraryKind::parse(&s));
-    let detected = detect_library_kind(conn)?;
+    let mut detected = detect_library_kind(conn)?;
     let has_primary_idx =
         read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_PRIMARY_INDEXED_ROOT)?.is_some();
 
     let mut primary_to_write: Option<String> = None;
     if detected == LibraryKind::LocalIndexed && !has_primary_idx {
-        let db_dir_key = db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(normalize_path_key);
+        let db_dir_key = db_dir.map(normalize_path_key);
         let candidate = all
             .iter()
             .find(|r| {
                 r.mode == RootMode::Indexed
+                    && !is_external_eagle_root_path(&r.root_path, db_dir)
                     && db_dir_key
                         .as_deref()
                         .is_some_and(|k| normalize_path_key(Path::new(&r.root_path)) == k)
             })
-            .or_else(|| all.iter().find(|r| r.mode == RootMode::Indexed));
+            .or_else(|| {
+                all.iter().find(|r| {
+                    r.mode == RootMode::Indexed && !is_external_eagle_root_path(&r.root_path, db_dir)
+                })
+            });
         if let Some(r) = candidate {
             primary_to_write = Some(r.id.clone());
+        } else {
+            // 仅含外部 Eagle `.library` 引用根时严禁回填为 LocalIndexed 主根
+            detected = LibraryKind::Managed;
         }
     }
 
@@ -263,18 +320,25 @@ pub fn backfill_library_kind_if_missing(
 
 /// 判断当前库是否为“索引素材库”（显式 NAS 共享索引库，或主根为 `RootMode::Indexed` 且根路径即 `db_path` 所在目录）。
 pub fn primary_indexed_root(conn: &Connection, db_path: &Path) -> MiaoResult<Option<LibraryRoot>> {
+    let db_dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let is_nas = read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_NAS_LIBRARY_ID)?.is_some();
     if let Some(root_id) = read_kv_string(conn, LIB_KV_PLUGIN_ID, LIB_KV_PRIMARY_INDEXED_ROOT)? {
-        if let Some(root) = roots::get(conn, &root_id)?.filter(|r| r.mode == RootMode::Indexed) {
+        if let Some(root) = roots::get(conn, &root_id)?.filter(|r| {
+            r.mode == RootMode::Indexed
+                && (is_nas || !is_external_eagle_root_path(&r.root_path, db_dir))
+        }) {
             return Ok(Some(root));
         }
     }
-    let Some(first) = roots::list(conn)?.into_iter().next().filter(|r| r.mode == RootMode::Indexed) else {
+    let Some(first) = roots::list(conn)?
+        .into_iter()
+        .find(|r| !is_external_eagle_root_path(&r.root_path, db_dir))
+        .filter(|r| r.mode == RootMode::Indexed)
+    else {
         return Ok(None);
     };
-    let matches_db_dir = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .is_some_and(|dir| normalize_path_key(Path::new(&first.root_path)) == normalize_path_key(dir));
+    let matches_db_dir =
+        db_dir.is_some_and(|dir| normalize_path_key(Path::new(&first.root_path)) == normalize_path_key(dir));
     Ok(matches_db_dir.then_some(first))
 }
 
@@ -524,6 +588,23 @@ pub fn sync_folder_create_disk(conn: &Connection, db_path: &Path, folder_id: &st
         let _ = fs::create_dir_all(&dir);
     }
     Ok(())
+}
+
+/// 在索引/NAS 素材库中解析指定文件夹对应的真实磁盘目录（供撤销新建目录时在数据库删除后安全清理空目录）。
+pub fn resolve_indexed_folder_disk_dir(
+    conn: &Connection,
+    db_path: &Path,
+    folder_id: &str,
+) -> MiaoResult<Option<PathBuf>> {
+    let Some(root) = primary_indexed_root(conn, db_path)? else {
+        return Ok(None);
+    };
+    let root_path = Path::new(&root.root_path);
+    let dir = folder_disk_dir(conn, root_path, Some(folder_id))?;
+    if normalize_path_key(&dir) == normalize_path_key(root_path) {
+        return Ok(None);
+    }
+    Ok(Some(dir))
 }
 
 /// 按路径片段大小写不敏感匹配并替换前缀（UTF-8 安全，兼容 Windows 大小写不敏感路径）。
