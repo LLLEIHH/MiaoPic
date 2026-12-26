@@ -193,6 +193,8 @@ public:
     Q_INVOKABLE void showToastForTarget(const QString& text, const QString& tone,
                                         const QString& target);
     Q_INVOKABLE void showDockNotice(const QString& text);
+    /// 将指定纯文本写入系统剪贴板，并可选弹出轻量反馈提示。
+    Q_INVOKABLE void copyText(const QString& text, const QString& toastMessage = QString());
     /// 将键盘焦点交还给主画布根容器，确保退出 Omni-Bar 后全局单键快捷键立即可用。
     Q_INVOKABLE void requestCanvasFocus() { emit canvasFocusRequested(); }
     /// 强制解除主窗口与独立白板窗口中正在编辑的文本输入框焦点（触发原位文字与备注同步提交）。

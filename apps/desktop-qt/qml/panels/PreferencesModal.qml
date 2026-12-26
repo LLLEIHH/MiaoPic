@@ -23,7 +23,9 @@ MGlassSplitModal {
         workflow: "PreferencesWorkflowTab.qml",
         ai: "PreferencesAiTab.qml",
         mcp: "PreferencesMcpTab.qml",
-        shortcuts: "PreferencesShortcutsTab.qml"
+        shortcuts: "PreferencesShortcutsTab.qml",
+        search: "PreferencesSearchTab.qml",
+        about: "PreferencesAboutTab.qml"
     })
 
     readonly property var navItems: [
@@ -34,7 +36,9 @@ MGlassSplitModal {
         { id: "workflow",    icon: "import",   label: "导入与编辑器" },
         { id: "ai",          icon: "smart",    label: "AI 设置" },
         { id: "mcp",         icon: "plugins",  label: "MCP 服务" },
-        { id: "shortcuts",   icon: "keyboard", label: "快捷键" }
+        { id: "shortcuts",   icon: "keyboard", label: "快捷键" },
+        { id: "search",      icon: "search",   label: "搜索指令" },
+        { id: "about",       icon: "info",     label: "关于", dot: UpdateController.updateAvailable }
     ]
 
     readonly property var currentNavItem: {
@@ -66,41 +70,7 @@ MGlassSplitModal {
             onTriggered: (tabId) => { prefModal.activeTab = tabId }
         },
 
-        Item { Layout.fillHeight: true },
-
-        // 左下引擎与版本摘要（极简顶分割线 + 纯文字，消除多余方框）
-        Rectangle {
-            Layout.fillWidth: true
-            Layout.leftMargin: 12
-            Layout.rightMargin: 12
-            implicitHeight: 1
-            color: Theme.borderSubtle
-        },
-
-        ColumnLayout {
-            Layout.fillWidth: true
-            Layout.leftMargin: 14
-            Layout.rightMargin: 14
-            Layout.topMargin: 10
-            Layout.bottomMargin: 12
-            spacing: 2
-            MText {
-                Layout.fillWidth: true
-                text: "FFI v" + EngineController.ffiVersion
-                color: Theme.textEmphasis
-                fontSize: Theme.fontSizeXs
-                fontWeight: Theme.weightEmphasis
-                fontFamily: Theme.fontMono
-                elideRight: true
-            }
-            MText {
-                Layout.fillWidth: true
-                text: AppShellController.textEngineSummary
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                wrap: true
-            }
-        }
+        Item { Layout.fillHeight: true }
     ]
 
     // ═══════════════════════ 右侧设置主内容区 ═══════════════════════

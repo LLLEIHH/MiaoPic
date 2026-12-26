@@ -20,6 +20,7 @@
 #include "controllers/StudioController.h"
 #include "controllers/SyncController.h"
 #include "controllers/TransferController.h"
+#include "controllers/UpdateController.h"
 #include "platform/FontLoader.h"
 #include "platform/HdrDisplayMonitor.h"
 
@@ -40,6 +41,7 @@ public:
     struct Options {
         bool disableBackgroundPregen = false;
         bool disableSystemTray = false;
+        bool disableAutoUpdateCheck = false;
         QString customConfigDir;
     };
 
@@ -82,6 +84,7 @@ public:
         return m_assetContextController;
     }
     [[nodiscard]] StudioController& studio() noexcept { return m_studioController; }
+    [[nodiscard]] UpdateController& updater() noexcept { return m_updateController; }
 
 private:
     void bindSingletons(bool active);
@@ -105,6 +108,7 @@ private:
     SyncController m_syncController;
     AssetContextController m_assetContextController;
     StudioController m_studioController;
+    UpdateController m_updateController;
 
     QTimer m_bgStartupDeferTimer;
     QTimer m_idleTrimTimer;

@@ -38,6 +38,7 @@ AppCoordinator::AppCoordinator(QObject* parent)
       m_syncController(nullptr),
       m_assetContextController(nullptr),
       m_studioController(nullptr),
+      m_updateController(nullptr),
       m_bgStartupDeferTimer(this),
       m_idleTrimTimer(this) {
     // 首屏打开素材库后延后 1.2s 再启动后台全量预生成与 NAS 预热，
@@ -88,6 +89,7 @@ void AppCoordinator::bindSingletons(bool active) {
     set(m_syncController);
     set(m_assetContextController);
     set(m_studioController);
+    set(m_updateController);
     m_singletonsRegistered = active;
 }
 
@@ -129,8 +131,12 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
                                   m_mediaLabController.registry(), &m_appShellController);
     m_colorController.initialize(&m_hdrDisplayMonitor, &m_mediaLabController, &m_libraryController,
                                  &m_appShellController, opts.customConfigDir);
+    m_updateController.initialize(&m_engineController, &m_appShellController, opts.customConfigDir);
 
     bindSingletons(true);
+    if (!opts.disableAutoUpdateCheck) {
+        m_updateController.scheduleStartupCheck();
+    }
 
     connect(&m_bgStartupDeferTimer, &QTimer::timeout, this, [this]() {
         m_startupBgSettled = true;
@@ -378,6 +384,7 @@ void AppCoordinator::teardown() {
     m_importController.cancelImport();
     m_pluginController.cancelRunningAction();
     m_aiMcpController.shutdown();
+    m_updateController.shutdown();
     m_transferController.cancelPendingPreloads();
     if (auto* reg = m_mediaLabController.registry()) reg->cancelAllPreviews();
     m_libraryController.stopAllWatchers();

@@ -60,7 +60,7 @@
     "minAppVersion": {
       "type": "string",
       "minLength": 1,
-      "description": "Minimum MiaoPic desktop app version, e.g. '>=3.0.0'"
+      "description": "Minimum MiaoPic desktop app version, e.g. '>=1.0.0'"
     },
     "runtime": {
       "type": "string",

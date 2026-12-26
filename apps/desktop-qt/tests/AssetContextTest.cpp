@@ -89,7 +89,7 @@ private slots:
                 "name": "右键菜单测试插件",
                 "version": "1.0.0",
                 "apiVersion": "1.0",
-                "minAppVersion": ">=3.0.0",
+                "minAppVersion": ">=1.0.0",
                 "runtime": "python",
                 "main": "plugin.py",
                 "permissions": ["library:read"],

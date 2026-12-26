@@ -414,7 +414,7 @@ fn send_mcp_stdio(srv: &ExternalMcpServerConfig, req_frame: &Value) -> MiaoResul
         "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": { "name": "MiaoPic-Client", "version": "3.0.0" }
+            "clientInfo": { "name": "MiaoPic-Client", "version": env!("CARGO_PKG_VERSION") }
         }
     });
     let initialized_notif = json!({

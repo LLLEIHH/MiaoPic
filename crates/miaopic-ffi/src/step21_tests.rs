@@ -173,7 +173,7 @@ fn step21_sidecar_permissions_timeout_crash_and_cleanup() {
             "name": "读写测试插件",
             "version": "1.0.0",
             "apiVersion": "1.0",
-            "minAppVersion": ">=2.0.0",
+            "minAppVersion": ">=1.0.0",
             "main": "test-sidecar",
             "permissions": ["library:read", "meta:write", "kv:write"],
             "activationEvents": ["onAction:demo-write-meta", "onAction:__test_hang", "onAction:__test_crash"]
@@ -222,7 +222,7 @@ fn step21_sidecar_permissions_timeout_crash_and_cleanup() {
             "name": "只读越权测试插件",
             "version": "1.0.0",
             "apiVersion": "1.0",
-            "minAppVersion": ">=2.0.0",
+            "minAppVersion": ">=1.0.0",
             "main": "test-sidecar",
             "permissions": ["library:read"],
             "activationEvents": ["onAction:__test_unauthorized_write"]

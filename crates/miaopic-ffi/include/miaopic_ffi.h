@@ -1537,6 +1537,25 @@ struct MiaoFfiImageResult miaopic_media_decode_tile(uint64_t task_id,
  */
 void miaopic_media_clear_tile_cache(void);
 
+void miaopic_update_register_progress_listener(MiaoFfiEventCallback event_cb,
+                                               void *event_user_data);
+
+bool miaopic_update_cancel_download(void);
+
+struct MiaoFfiResult miaopic_update_check_async(const struct MiaoEngineHandle *handle,
+                                                uint64_t request_id,
+                                                const char *current_version,
+                                                const char *repo,
+                                                MiaoFfiAsyncCallback callback,
+                                                void *user_data);
+
+struct MiaoFfiResult miaopic_update_download_async(const struct MiaoEngineHandle *handle,
+                                                   uint64_t request_id,
+                                                   const char *download_url,
+                                                   const char *dest_path,
+                                                   MiaoFfiAsyncCallback callback,
+                                                   void *user_data);
+
 /**
  * 异步在引擎 Tokio 阻塞池中为全部在线 `indexed` 根目录启动多槽目录监听（引擎拥有生命周期，彻底消除退出竞态 UAF）。
  */

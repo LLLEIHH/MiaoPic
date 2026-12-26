@@ -347,10 +347,10 @@ fn validate_min_app_version(plugin_id: &str, raw: &str) -> MiaoResult<()> {
         .trim();
     let req = parse_semver_tuple(ver_str).ok_or_else(|| {
         MiaoError::InvalidArgs(format!(
-            "插件 {plugin_id} 的 minAppVersion {raw:?} 格式非法（需为 SemVer，如 >=3.0.0）"
+            "插件 {plugin_id} 的 minAppVersion {raw:?} 格式非法（需为 SemVer，如 >=1.0.0）"
         ))
     })?;
-    let host = parse_semver_tuple(HOST_APP_VERSION).unwrap_or((3, 0, 0));
+    let host = parse_semver_tuple(HOST_APP_VERSION).unwrap_or((1, 0, 0));
     ensure_valid!(
         req <= host,
         "插件 {plugin_id} 要求应用版本 {raw}，当前宿主版本为 {HOST_APP_VERSION}"

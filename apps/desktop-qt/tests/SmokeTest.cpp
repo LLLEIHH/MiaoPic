@@ -34,7 +34,7 @@ int main(int argc, char* argv[]) {
     QGuiApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("MiaoPic"));
     app.setApplicationName(QStringLiteral("MiaoPicSmokeTest"));
-    app.setApplicationVersion(QStringLiteral("3.0.0"));
+    app.setApplicationVersion(QStringLiteral("1.0.0"));
 
     QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
 #ifdef Q_OS_WIN
@@ -63,6 +63,7 @@ int main(int argc, char* argv[]) {
     miaopic::AppCoordinator coordinator;
     miaopic::AppCoordinator::Options opts;
     opts.disableBackgroundPregen = true;
+    opts.disableAutoUpdateCheck = true;
     opts.customConfigDir = tempRoot.filePath(QStringLiteral("cfg"));
     coordinator.initialize(app, fonts, opts);
 
@@ -102,6 +103,8 @@ int main(int argc, char* argv[]) {
         "MiaoPic", "AssetContextController");
     auto* qmlStudioCtrl =
         engine.singletonInstance<miaopic::StudioController*>("MiaoPic", "StudioController");
+    auto* qmlUpdateCtrl =
+        engine.singletonInstance<miaopic::UpdateController*>("MiaoPic", "UpdateController");
 
     if (qmlShellCtrl != &coordinator.appShell() || qmlEngineCtrl != &coordinator.engine() ||
         !qmlEngineCtrl->ready() || qmlMediaCtrl != &coordinator.mediaLab() ||
@@ -110,7 +113,7 @@ int main(int argc, char* argv[]) {
         qmlTransferCtrl != &coordinator.transfer() || qmlBoardCtrl != &coordinator.board() ||
         qmlPluginCtrl != &coordinator.plugin() || qmlAiMcpCtrl != &coordinator.aiMcp() ||
         qmlSyncCtrl != &coordinator.sync() || qmlAssetCtxCtrl != &coordinator.assetContext() ||
-        qmlStudioCtrl != &coordinator.studio()) {
+        qmlStudioCtrl != &coordinator.studio() || qmlUpdateCtrl != &coordinator.updater()) {
         qCritical() << "[Smoke] QML singleton identity mismatch!"
                     << "shell=" << (qmlShellCtrl == &coordinator.appShell())
                     << "eng=" << (qmlEngineCtrl == &coordinator.engine())
@@ -348,11 +351,14 @@ int main(int argc, char* argv[]) {
                                         const QStringList tabs = {
                                             QStringLiteral("appearance"),
                                             QStringLiteral("browse"),
+                                            QStringLiteral("color"),
                                             QStringLiteral("performance"),
                                             QStringLiteral("workflow"),
                                             QStringLiteral("ai"),
                                             QStringLiteral("mcp"),
                                             QStringLiteral("shortcuts"),
+                                            QStringLiteral("search"),
+                                            QStringLiteral("about"),
                                         };
                                         for (const QString& tabId : tabs) {
                                             if (!prefsOk) break;
@@ -385,6 +391,37 @@ int main(int argc, char* argv[]) {
                                                 if (traySwitch == nullptr) {
                                                     qWarning() << "[Smoke Prefs] closeToTraySwitch "
                                                                   "missing in appearance tab";
+                                                    prefsOk = false;
+                                                }
+                                            }
+                                            if (tabId == QStringLiteral("search") &&
+                                                loadedItem != nullptr) {
+                                                auto* searchFilter = loadedItem->findChild<QQuickItem*>(
+                                                    QStringLiteral("searchGuideFilterInput"));
+                                                if (searchFilter == nullptr) {
+                                                    qWarning() << "[Smoke Prefs] searchGuideFilterInput "
+                                                                  "missing in search tab";
+                                                    prefsOk = false;
+                                                }
+                                            }
+                                            if (tabId == QStringLiteral("about") &&
+                                                loadedItem != nullptr) {
+                                                auto* verPill = loadedItem->findChild<QQuickItem*>(
+                                                    QStringLiteral("aboutVersionPill"));
+                                                auto* autoSw = loadedItem->findChild<QQuickItem*>(
+                                                    QStringLiteral("autoCheckUpdateSwitch"));
+                                                auto* chkBtn = loadedItem->findChild<QQuickItem*>(
+                                                    QStringLiteral("checkUpdateButton"));
+                                                if (verPill == nullptr ||
+                                                    verPill->property("label").toString() !=
+                                                        QStringLiteral("v1.0.0") ||
+                                                    autoSw == nullptr || chkBtn == nullptr) {
+                                                    qWarning()
+                                                        << "[Smoke Prefs] about tab verification "
+                                                           "failed ver="
+                                                        << (verPill
+                                                                ? verPill->property("label").toString()
+                                                                : QStringLiteral("<null>"));
                                                     prefsOk = false;
                                                 }
                                             }

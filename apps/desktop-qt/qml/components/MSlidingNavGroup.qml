@@ -140,6 +140,14 @@ Item {
                         fontFamily: Theme.fontMono
                         tabularNums: true
                     }
+                    Rectangle {
+                        visible: navRow.modelData.dot === true
+                        Layout.alignment: Qt.AlignVCenter
+                        implicitWidth: 7
+                        implicitHeight: 7
+                        radius: 3.5
+                        color: Theme.accent
+                    }
                     MIcon {
                         visible: navRow.showChevron
                         Layout.alignment: Qt.AlignVCenter

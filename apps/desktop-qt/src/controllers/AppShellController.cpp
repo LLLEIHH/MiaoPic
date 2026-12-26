@@ -1,5 +1,6 @@
 #include "controllers/AppShellController.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QEvent>
 #include <QFont>
@@ -757,6 +758,16 @@ void AppShellController::showDockNotice(const QString& text) {
     m_dockNoticeText = text;
     ++m_dockNoticeSeq;
     emit dockNoticeChanged();
+}
+
+void AppShellController::copyText(const QString& text, const QString& toastMessage) {
+    if (text.isEmpty()) return;
+    if (QClipboard* cb = QGuiApplication::clipboard(); cb != nullptr) {
+        cb->setText(text);
+    }
+    if (!toastMessage.isEmpty()) {
+        showToast(toastMessage, QStringLiteral("ok"));
+    }
 }
 
 double AppShellController::windowDpr() const noexcept {

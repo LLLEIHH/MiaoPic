@@ -55,6 +55,8 @@ pub mod sync_api;
 pub mod sync_ops;
 pub mod thumb;
 pub mod tile_api;
+pub mod update_api;
+pub mod update_ops;
 pub mod watcher_ops;
 #[cfg(windows)]
 pub mod win_alloc;

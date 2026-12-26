@@ -196,7 +196,7 @@ fn uninstall_by_manifest_reports_error_when_file_is_locked() {
     fs::create_dir_all(&dst).unwrap();
     let exe = dst.join("MiaoPic.exe");
     fs::write(&exe, b"running-app").unwrap();
-    write_install_manifest(&dst, "3.0.0", &["MiaoPic.exe".to_string()]).unwrap();
+    write_install_manifest(&dst, "1.0.0", &["MiaoPic.exe".to_string()]).unwrap();
 
     // 以无共享删除标志打开文件，模拟 MiaoPic.exe 正在运行导致删除失败
     let _lock = OpenOptions::new().read(true).share_mode(0).open(&exe).unwrap();

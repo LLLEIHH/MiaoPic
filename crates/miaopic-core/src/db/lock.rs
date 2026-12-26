@@ -505,7 +505,7 @@ mod tests {
             pid: 999_991,
             host: hostname(),
             locked_at: 1_700_000_000_000,
-            app_version: "3.0.0".into(),
+            app_version: "1.0.0".into(),
             nonce: "stale-nonce".into(),
         };
         fs::write(
@@ -548,7 +548,7 @@ mod tests {
             pid: 999_991,
             host: "unknown".into(),
             locked_at: 1_700_000_000_000,
-            app_version: "3.0.0".into(),
+            app_version: "1.0.0".into(),
             nonce: "foreign-unknown".into(),
         };
         fs::write(

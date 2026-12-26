@@ -142,7 +142,7 @@ acme.my-plugin/
 | `name` | 是 | `string` | 插件显示名称（1~64 字符） |
 | `version` | 是 | `string` | SemVer 版本号（如 `1.0.0`、`1.2.0-beta.1`） |
 | `apiVersion` | 是 | `string` | 固定为 `"1.0"` |
-| `minAppVersion` | 是 | `string` | 最低宿主版本约束（如 `">=3.0.0"`） |
+| `minAppVersion` | 是 | `string` | 最低宿主版本约束（如 `">=1.0.0"`） |
 | `main` | 是 | `string` | 相对插件目录的入口路径（禁止绝对路径与 `..` 穿越） |
 | `permissions` | 是 | `string[]` | 权限声明列表（不可重复、不可包含未注册权限） |
 | `activationEvents` | 是 | `string[]` | 激活事件列表（至少 1 项，如 `["onAction:my-action"]`） |
@@ -404,7 +404,7 @@ fn main() {
 | `MIAOPIC_PLUGIN_DIR` | `C:\...\plugins\acme.my-plugin` | 插件安装目录绝对路径 |
 | `MIAOPIC_PLUGIN_DATA_DIR` | `C:\...\plugin-data\acme.my-plugin` | 宿主为本插件分配的独立可写数据目录（放缓存/模型等） |
 | `MIAOPIC_PLUGIN_API_VERSION` | `1.0` | API 契约版本 |
-| `MIAOPIC_APP_VERSION` | `3.0.0` | 宿主版本号 |
+| `MIAOPIC_APP_VERSION` | `1.0.0` | 宿主版本号 |
 | `MIAOPIC_READ_ONLY` | `0` 或 `1` | 当前素材库是否处于只读模式 |
 
 Python 运行时还会自动注入 `PYTHONIOENCODING=utf-8`、`PYTHONUTF8=1`、`PYTHONDONTWRITEBYTECODE=1` 并以 `-u` 无缓冲模式启动。

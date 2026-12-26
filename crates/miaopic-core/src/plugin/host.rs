@@ -710,7 +710,7 @@ mod host_log_tests {
             "name": "Converter",
             "version": "1.0.0",
             "apiVersion": "1.0",
-            "minAppVersion": ">=2.0.0",
+            "minAppVersion": ">=1.0.0",
             "main": "plugin.py",
             "permissions": ["library:read", "library:write", "media:process", "fs:write"],
             "activationEvents": ["onAction:convert"],

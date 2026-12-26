@@ -17,7 +17,7 @@ fn demo_manifest(id: &str, version: &str) -> String {
             "description": "测试导入与升级",
             "author": "Tester",
             "apiVersion": "1.0",
-            "minAppVersion": ">=3.0.0",
+            "minAppVersion": ">=1.0.0",
             "main": "plugin.py",
             "permissions": ["library:read", "meta:write"],
             "activationEvents": ["onAction:run-demo"],

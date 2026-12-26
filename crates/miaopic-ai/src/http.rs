@@ -224,7 +224,7 @@ fn send_request_windows_inner(
     // 进程级共享 WinHTTP Session 连接池（跨请求复用 TCP/TLS Keep-Alive 连接）
     static SHARED_SESSION: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let session_raw = *SHARED_SESSION.get_or_init(|| {
-        let ua = to_wide("MiaoPic/3.0");
+        let ua = to_wide(concat!("MiaoPic/", env!("CARGO_PKG_VERSION")));
         let h = unsafe {
             WinHttpOpen(
                 ua.as_ptr(),
@@ -486,7 +486,7 @@ where
 
     let mut current_url = url.trim().to_string();
     let max_redirects = 10usize;
-    let ua = to_wide("MiaoPic/3.0");
+    let ua = to_wide(concat!("MiaoPic/", env!("CARGO_PKG_VERSION")));
     let session = WinHttpHandle(unsafe {
         WinHttpOpen(
             ua.as_ptr(),
@@ -723,7 +723,7 @@ where
     let resp = send_request(&HttpRequest {
         method: "GET".into(),
         url: url.into(),
-        headers: vec![("User-Agent".into(), "MiaoPic/3.0".into())],
+        headers: vec![("User-Agent".into(), concat!("MiaoPic/", env!("CARGO_PKG_VERSION")).into())],
         body: None,
         timeout_ms,
     })?;

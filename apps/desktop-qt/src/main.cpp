@@ -28,7 +28,7 @@ int main(int argc, char* argv[]) {
     QGuiApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("MiaoPic"));
     app.setApplicationName(QStringLiteral("MiaoPic"));
-    app.setApplicationVersion(QStringLiteral("3.0.0"));
+    app.setApplicationVersion(QStringLiteral("1.0.0"));
 
     // 3. 全局使用 Qt GPU 灰度距离场光栅化（亚像素精确采样，彻底避免 125%/150% DPI 下原生位图线性采样重影与网格微调锯齿）
     QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
@@ -61,6 +61,7 @@ int main(int argc, char* argv[]) {
     miaopic::AppCoordinator::Options opts;
     opts.disableBackgroundPregen = healthCheck;
     opts.disableSystemTray = healthCheck;
+    opts.disableAutoUpdateCheck = healthCheck;
     coordinator.initialize(app, fonts, opts);
 
     QQmlApplicationEngine engine;

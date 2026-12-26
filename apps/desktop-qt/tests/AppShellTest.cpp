@@ -24,6 +24,7 @@
 #endif
 
 #include "controllers/AppShellController.h"
+#include "controllers/UpdateController.h"
 #include "items/MasonryViewportItem.h"
 #include "layout/LayoutIndex.h"
 #include "layout/MasonrySourceBase.h"
@@ -893,6 +894,37 @@ private slots:
         card0 = findCard0();
         QVERIFY(card0 != nullptr);
         QVERIFY(std::abs(card0->width() - finalW820) < 0.5);
+    }
+
+    void updateControllerMetadataAndPersistenceRoundTrip() {
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+        QCoreApplication::setApplicationVersion(QStringLiteral("1.0.0"));
+
+        {
+            miaopic::UpdateController ctrl(nullptr);
+            ctrl.initialize(nullptr, nullptr, cfgDir.path());
+            QCOMPARE(ctrl.appVersion(), QStringLiteral("1.0.0"));
+            QCOMPARE(ctrl.ffiVersion(), QStringLiteral("1.0.0"));
+            QCOMPARE(ctrl.repoUrl(), QStringLiteral("https://github.com/LLLEIHH/MiaoPic"));
+            QVERIFY(ctrl.licenseName().contains(QStringLiteral("GPL-3.0")));
+            QVERIFY(ctrl.autoCheckEnabled());
+            QCOMPARE(ctrl.status(), QStringLiteral("idle"));
+            QCOMPARE(ctrl.lastCheckedLabel(), QStringLiteral("尚未检查"));
+
+            QSignalSpy autoSpy(&ctrl, &miaopic::UpdateController::autoCheckEnabledChanged);
+            ctrl.setAutoCheckEnabled(false);
+            QCOMPARE(autoSpy.count(), 1);
+            QVERIFY(!ctrl.autoCheckEnabled());
+        }
+
+        {
+            miaopic::UpdateController ctrl2(nullptr);
+            ctrl2.initialize(nullptr, nullptr, cfgDir.path());
+            QVERIFY(!ctrl2.autoCheckEnabled());
+            ctrl2.setAutoCheckEnabled(true);
+            QVERIFY(ctrl2.autoCheckEnabled());
+        }
     }
 };
 

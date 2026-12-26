@@ -122,7 +122,7 @@ def validate_manifest_dir(plugin_dir: Path) -> Tuple[Optional[Dict[str, Any]], L
         (1 <= len(name) <= 64, "name 需为 1~64 个字符"),
         (bool(SEMVER_RE.match(ver)), f"version={ver!r} 不符合 SemVer（如 1.0.0）"),
         (manifest.get("apiVersion") == "1.0", f"apiVersion 必须为 '1.0'（实际: {manifest.get('apiVersion')!r}）"),
-        (bool(str(manifest.get("minAppVersion", "")).strip()), "minAppVersion 不能为空（建议 '>=3.0.0'）"),
+        (bool(str(manifest.get("minAppVersion", "")).strip()), "minAppVersion 不能为空（建议 '>=1.0.0'）"),
         (manifest.get("runtime") in (None, "native", "python", "node"), f"无效 runtime={manifest.get('runtime')!r}（可选: native / python / node）"),
         (isinstance(manifest.get("activationEvents"), list) and bool(manifest.get("activationEvents")), "activationEvents 至少包含一项"),
     ]:
@@ -213,7 +213,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "$schema": "../../sdk/schema/manifest.schema.json",
         "id": pid, "name": args.name, "version": "1.0.0",
         "description": f"{args.name} — MiaoPic v3 插件", "author": args.author, "license": "MIT",
-        "apiVersion": "1.0", "minAppVersion": ">=3.0.0",
+        "apiVersion": "1.0", "minAppVersion": ">=1.0.0",
         "runtime": "native" if lang == "rust" else lang, "main": main_file,
         "metaLabels": {"demo.summary": "插件分析摘要"},
         "permissions": ["library:read", "meta:write", "kv:write"],
@@ -311,7 +311,7 @@ def _mock_rpc_reply(
 ) -> Any:
     if method == "host.info":
         return {
-            "appVersion": "3.0.0", "apiVersion": "1.0", "pluginId": manifest["id"], "pluginDir": str(plugin_dir),
+            "appVersion": "1.0.0", "apiVersion": "1.0", "pluginId": manifest["id"], "pluginDir": str(plugin_dir),
             "dataDir": None, "readOnly": False, "libraryOpen": True, "permissions": manifest.get("permissions", []),
         }
     if method == "library.getAssetDetails":
@@ -356,7 +356,7 @@ def cmd_test_rpc(args: argparse.Namespace) -> int:
     env = {
         **os.environ,
         "MIAOPIC_PLUGIN_ID": manifest["id"], "MIAOPIC_PLUGIN_DIR": str(plugin_dir),
-        "MIAOPIC_PLUGIN_API_VERSION": "1.0", "MIAOPIC_APP_VERSION": "3.0.0",
+        "MIAOPIC_PLUGIN_API_VERSION": "1.0", "MIAOPIC_APP_VERSION": "1.0.0",
         "MIAOPIC_READ_ONLY": "0", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1",
     }
     proc = subprocess.Popen(

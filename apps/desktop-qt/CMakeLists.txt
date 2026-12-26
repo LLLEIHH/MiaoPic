@@ -252,6 +252,8 @@ set(_qml_panels
     qml/panels/PreferencesColorTab.qml
     qml/panels/PreferencesWorkflowTab.qml
     qml/panels/PreferencesShortcutsTab.qml
+    qml/panels/PreferencesSearchTab.qml
+    qml/panels/PreferencesAboutTab.qml
     qml/panels/PreferencesAiTab.qml
     qml/panels/PreferencesLocalAiSection.qml
     qml/panels/PreferencesMcpTab.qml
@@ -287,7 +289,7 @@ qt_add_library(miaopic_controllers STATIC)
 
 qt_add_qml_module(miaopic_controllers
     URI MiaoPic
-    VERSION 3.0
+    VERSION 1.0
     RESOURCE_PREFIX "/qt/qml"
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/MiaoPic"
     DEPENDENCIES
@@ -348,6 +350,8 @@ qt_add_qml_module(miaopic_controllers
         src/controllers/AssetContextControllerOps.cpp
         src/controllers/StudioController.h
         src/controllers/StudioController.cpp
+        src/controllers/UpdateController.h
+        src/controllers/UpdateController.cpp
         src/controllers/MediaLabController.h
         src/controllers/MediaLabController.cpp
         src/items/MasonryViewportItem.h
