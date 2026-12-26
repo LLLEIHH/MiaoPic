@@ -11,6 +11,8 @@ ColumnLayout {
     property string searchQuery: ""
     property string activeScopeFilter: "all"  // "all" | "global" | "gallery" | "lightbox" | "board"
     property string recordingId: ""
+    property Item hoveredKeycapItem: null
+    property string hoveredKeycapTip: ""
 
     readonly property var scopeFilters: [
         { id: "all",      label: "全部" },
@@ -100,7 +102,19 @@ ColumnLayout {
     spacing: 12
 
     Component.onDestruction: cancelRecording()
-    onVisibleChanged: if (!visible) cancelRecording()
+    onVisibleChanged: {
+        if (!visible) {
+            cancelRecording()
+            hoveredKeycapItem = null
+        }
+    }
+
+    // 全页共用单个 MTooltip，避免为几十条快捷键逐行实例化 Popup 导致切页卡顿
+    MTooltip {
+        parent: shortcutsTab.hoveredKeycapItem ? shortcutsTab.hoveredKeycapItem : shortcutsTab
+        visible: shortcutsTab.hoveredKeycapItem !== null && shortcutsTab.recordingId.length === 0 && shortcutsTab.hoveredKeycapTip.length > 0
+        text: shortcutsTab.hoveredKeycapTip
+    }
 
     // 接收来自 AppShellController 窗口级 eventFilter 的精确按键捕获（可靠支持 Tab / Alt+方向键 / F1-F12 / 组合键）
     Connections {
@@ -357,16 +371,21 @@ ColumnLayout {
                             Item { Layout.fillWidth: true }
                         }
 
-                        // 右侧：单键恢复默认按钮（仅自定义项显示）
-                        MButton {
-                            visible: scRow.isCustomized && !scRow.isRecording
-                            text: "重置"
-                            compact: true
-                            pill: true
-                            variant: "ghost"
-                            onClicked: {
-                                ShortcutRegistry.resetShortcut(scRow.scId)
-                                AppShellController.showToast("已恢复「" + scRow.scTitle + "」默认快捷键", "info")
+                        // 右侧：单键恢复默认按钮（仅自定义项按需实例化，未改项零 MButton 开销）
+                        Loader {
+                            active: scRow.isCustomized && !scRow.isRecording
+                            visible: active
+                            sourceComponent: Component {
+                                MButton {
+                                    text: "重置"
+                                    compact: true
+                                    pill: true
+                                    variant: "ghost"
+                                    onClicked: {
+                                        ShortcutRegistry.resetShortcut(scRow.scId)
+                                        AppShellController.showToast("已恢复「" + scRow.scTitle + "」默认快捷键", "info")
+                                    }
+                                }
                             }
                         }
 
@@ -415,14 +434,18 @@ ColumnLayout {
                                 enabled: scRow.scEditable
                                 hoverEnabled: true
                                 cursorShape: scRow.scEditable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                onEntered: {
+                                    shortcutsTab.hoveredKeycapItem = keycapBtn
+                                    shortcutsTab.hoveredKeycapTip = scRow.scEditable
+                                        ? ("点击修改" + (scRow.isCustomized ? ("（默认：" + ShortcutRegistry.formatDisplay(scRow.scDefaultKey) + "）") : ""))
+                                        : "不可修改"
+                                }
+                                onExited: {
+                                    if (shortcutsTab.hoveredKeycapItem === keycapBtn) {
+                                        shortcutsTab.hoveredKeycapItem = null
+                                    }
+                                }
                                 onClicked: shortcutsTab.beginRecording(scRow.scId)
-                            }
-
-                            MTooltip {
-                                visible: keycapMouse.containsMouse && !scRow.isRecording
-                                text: scRow.scEditable
-                                    ? ("点击修改" + (scRow.isCustomized ? ("（默认：" + ShortcutRegistry.formatDisplay(scRow.scDefaultKey) + "）") : ""))
-                                    : "不可修改"
                             }
                         }
                     }

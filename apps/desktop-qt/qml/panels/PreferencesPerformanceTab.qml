@@ -9,7 +9,16 @@ ColumnLayout {
     id: perfTab
     spacing: 0
 
-    Component.onCompleted: MediaLabController.refreshThumbCacheStats()
+    property double _lastRefreshMs: 0
+    function refreshIfVisible(): void {
+        if (!visible) return
+        const now = Date.now()
+        if (now - _lastRefreshMs < 1500) return
+        _lastRefreshMs = now
+        MediaLabController.refreshThumbCacheStats()
+    }
+    Component.onCompleted: refreshIfVisible()
+    onVisibleChanged: refreshIfVisible()
 
     // 1. 缩略图生成策略
     MSettingsRow {

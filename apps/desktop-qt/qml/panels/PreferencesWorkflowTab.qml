@@ -10,26 +10,37 @@ ColumnLayout {
     id: workflowTab
     spacing: 0
 
-    Component.onCompleted: {
-        if (LibraryController.libraryOpen && LibraryController.libraryKind === "indexed") {
-            ImportController.refreshIgnoredPaths()
-        }
+    property double _lastRefreshMs: 0
+    function refreshIfVisible(): void {
+        if (!visible) return
+        if (!LibraryController.libraryOpen || LibraryController.libraryKind !== "indexed") return
+        const now = Date.now()
+        if (now - _lastRefreshMs < 1500) return
+        _lastRefreshMs = now
+        ImportController.refreshIgnoredPaths()
     }
-    onVisibleChanged: {
-        if (visible && LibraryController.libraryOpen && LibraryController.libraryKind === "indexed") {
-            ImportController.refreshIgnoredPaths()
-        }
+    Component.onCompleted: refreshIfVisible()
+    onVisibleChanged: refreshIfVisible()
+
+    function openAddEditorPicker(): void {
+        if (!addEditorPickerLoader.active) addEditorPickerLoader.active = true
+        if (addEditorPickerLoader.item) addEditorPickerLoader.item.open()
     }
 
-    FileDialog {
-        id: addEditorPicker
-        title: "选择外部编辑器"
-        nameFilters: ["应用程序 (*.exe)", "所有文件 (*)"]
-        onAccepted: {
-            const p = AssetContextController.normalizePathOrUrl(selectedFile.toString())
-            if (p.length > 0) {
-                AssetContextController.addExternalEditor("", p)
-                AppShellController.showToast("已添加外部编辑器", "ok")
+    Loader {
+        id: addEditorPickerLoader
+        active: false
+        sourceComponent: Component {
+            FileDialog {
+                title: "选择外部编辑器"
+                nameFilters: ["应用程序 (*.exe)", "所有文件 (*)"]
+                onAccepted: {
+                    const p = AssetContextController.normalizePathOrUrl(selectedFile.toString())
+                    if (p.length > 0) {
+                        AssetContextController.addExternalEditor("", p)
+                        AppShellController.showToast("已添加外部编辑器", "ok")
+                    }
+                }
             }
         }
     }
@@ -158,7 +169,7 @@ ColumnLayout {
             variant: "ghost"
             compact: true
             pill: true
-            onClicked: addEditorPicker.open()
+            onClicked: workflowTab.openAddEditorPicker()
         }
 
         footer: [

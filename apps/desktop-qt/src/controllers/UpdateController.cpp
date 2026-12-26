@@ -28,8 +28,7 @@ UpdateController::UpdateController(QObject* parent) : QObject(parent), m_startup
     m_startupTimer.setInterval(5000);
     connect(&m_startupTimer, &QTimer::timeout, this, [this]() {
         if (m_shuttingDown || !m_autoCheckEnabled || m_checking || m_downloading) return;
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (m_lastCheckMs > 0 && (now - m_lastCheckMs) < kAutoCheckCooldownMs) {
+        if (!canAutoCheckToday()) {
             return;
         }
         checkForUpdates(false);
@@ -74,6 +73,38 @@ void UpdateController::setAutoCheckEnabled(bool enabled) {
     if (!m_autoCheckEnabled) {
         m_startupTimer.stop();
     }
+    saveState();
+}
+
+void UpdateController::setUpdateSource(const QString& source) {
+    const QString low = source.trimmed().toLower();
+    const QString norm = (low == QStringLiteral("mirror") || low == QStringLiteral("official"))
+                             ? low
+                             : QStringLiteral("auto");
+    if (!PropUtil::setAndEmit(m_updateSource, norm, this,
+                              &UpdateController::updateSourceChanged)) {
+        return;
+    }
+    saveState();
+}
+
+bool UpdateController::canAutoCheckToday(const QDateTime& now) const {
+    if (!m_autoCheckEnabled) return false;
+    const QDate today = now.toLocalTime().date();
+    if (!m_lastAutoCheckDate.isEmpty() && m_lastAutoCheckDate == today.toString(Qt::ISODate)) {
+        return false;
+    }
+    if (m_lastCheckMs > 0) {
+        const QDate lastDate = QDateTime::fromMSecsSinceEpoch(m_lastCheckMs).toLocalTime().date();
+        if (lastDate == today) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void UpdateController::recordAutoCheckDateForTest(const QString& isoDate) {
+    m_lastAutoCheckDate = isoDate.trimmed();
     saveState();
 }
 
@@ -154,10 +185,16 @@ void UpdateController::checkForUpdates(bool manual) {
     m_checking = true;
     m_status = QStringLiteral("checking");
     m_errorMessage.clear();
+    if (!manual) {
+        // 每天最多自动检查一次：发起静默检查即记录当日日期，避免离线环境下反复重试
+        m_lastAutoCheckDate = QDate::currentDate().toString(Qt::ISODate);
+        saveState();
+    }
     emit stateChanged();
 
     const QByteArray curUtf8 = appVersion().toUtf8();
     const QByteArray repoUtf8(kGithubRepoSlug);
+    const QByteArray sourceUtf8 = m_updateSource.toUtf8();
 
     FfiAsync::dispatchJson(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_update_check_async,
@@ -165,6 +202,7 @@ void UpdateController::checkForUpdates(bool manual) {
         [this, manual](const QJsonObject& obj) {
             m_checking = false;
             m_lastCheckMs = QDateTime::currentMSecsSinceEpoch();
+            m_lastAutoCheckDate = QDate::currentDate().toString(Qt::ISODate);
             saveState();
 
             m_latestVersion = obj.value(QStringLiteral("latestVersion")).toString();
@@ -175,6 +213,7 @@ void UpdateController::checkForUpdates(bool manual) {
             m_publishedAt = formatPublishedDate(obj.value(QStringLiteral("publishedAt")).toString());
             m_hasRelease = obj.value(QStringLiteral("hasRelease")).toBool(false);
             m_updateAvailable = obj.value(QStringLiteral("updateAvailable")).toBool(false);
+            m_lastUsedSource = obj.value(QStringLiteral("usedSource")).toString();
 
             const QString nextAssetName = obj.value(QStringLiteral("assetName")).toString();
             const qint64 nextAssetSize = obj.value(QStringLiteral("assetSize")).toInteger(0);
@@ -208,14 +247,12 @@ void UpdateController::checkForUpdates(bool manual) {
                               QStringLiteral("ok"));
                 } else {
                     showToast(
-                        QStringLiteral("发现新版本 v%1，可在「偏好设置 → 关于」中更新")
+                        QStringLiteral("发现新版本 v%1，可在「设置 → 关于」中更新")
                             .arg(m_latestVersion),
                         QStringLiteral("info"));
                 }
             } else if (manual) {
-                showToast(m_hasRelease
-                              ? QStringLiteral("当前已是最新版本 v%1").arg(appVersion())
-                              : QStringLiteral("当前已是最新版本（GitHub 暂未发布发行版）"),
+                showToast(QStringLiteral("当前已是最新版本 v%1").arg(appVersion()),
                           QStringLiteral("ok"));
             }
         },
@@ -231,7 +268,7 @@ void UpdateController::checkForUpdates(bool manual) {
                 emit stateChanged();
             }
         },
-        curUtf8.constData(), repoUtf8.constData());
+        curUtf8.constData(), repoUtf8.constData(), sourceUtf8.constData());
 }
 
 void UpdateController::downloadUpdate() {
@@ -269,6 +306,7 @@ void UpdateController::downloadUpdate() {
     emit progressChanged();
 
     const QByteArray urlUtf8 = m_assetDownloadUrl.toUtf8();
+    const QByteArray sourceUtf8 = m_updateSource.toUtf8();
     const QByteArray destUtf8 = destPath.toUtf8();
 
     FfiAsync::dispatchJson(
@@ -278,6 +316,8 @@ void UpdateController::downloadUpdate() {
             m_downloading = false;
             m_cancelRequested = false;
             m_downloadedFilePath = obj.value(QStringLiteral("savedPath")).toString();
+            const QString used = obj.value(QStringLiteral("usedSource")).toString();
+            if (!used.isEmpty()) m_lastUsedSource = used;
             const qint64 bytes = obj.value(QStringLiteral("bytes")).toInteger(0);
             if (bytes > 0) {
                 m_downloadedBytes = bytes;
@@ -308,7 +348,7 @@ void UpdateController::downloadUpdate() {
                 showToast(QStringLiteral("下载失败：") + m_errorMessage, QStringLiteral("error"));
             }
         },
-        urlUtf8.constData(), destUtf8.constData());
+        urlUtf8.constData(), sourceUtf8.constData(), destUtf8.constData());
 }
 
 void UpdateController::cancelDownload() {
@@ -426,7 +466,16 @@ void UpdateController::loadState() {
     const QJsonObject obj = JsonStore::readObject(m_configFilePath);
     if (obj.isEmpty()) return;
     m_autoCheckEnabled = obj.value(QStringLiteral("autoCheckEnabled")).toBool(true);
+    const QString src = obj.value(QStringLiteral("updateSource")).toString().trimmed().toLower();
+    m_updateSource = (src == QStringLiteral("mirror") || src == QStringLiteral("official"))
+                         ? src
+                         : QStringLiteral("auto");
     m_lastCheckMs = obj.value(QStringLiteral("lastCheckMs")).toInteger(0);
+    m_lastAutoCheckDate = obj.value(QStringLiteral("lastAutoCheckDate")).toString().trimmed();
+    if (m_lastAutoCheckDate.isEmpty() && m_lastCheckMs > 0) {
+        m_lastAutoCheckDate =
+            QDateTime::fromMSecsSinceEpoch(m_lastCheckMs).toLocalTime().date().toString(Qt::ISODate);
+    }
 }
 
 void UpdateController::saveState() const {
@@ -435,7 +484,9 @@ void UpdateController::saveState() const {
         m_configFilePath,
         QJsonObject{
             {QStringLiteral("autoCheckEnabled"), m_autoCheckEnabled},
+            {QStringLiteral("updateSource"), m_updateSource},
             {QStringLiteral("lastCheckMs"), m_lastCheckMs},
+            {QStringLiteral("lastAutoCheckDate"), m_lastAutoCheckDate},
         });
 }
 

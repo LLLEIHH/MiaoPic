@@ -415,10 +415,13 @@ int main(int argc, char* argv[]) {
                                                     QStringLiteral("autoCheckUpdateSwitch"));
                                                 auto* chkBtn = loadedItem->findChild<QQuickItem*>(
                                                     QStringLiteral("checkUpdateButton"));
+                                                auto* srcChips = loadedItem->findChild<QQuickItem*>(
+                                                    QStringLiteral("updateSourceChips"));
                                                 if (verPill == nullptr ||
                                                     verPill->property("label").toString() !=
                                                         QStringLiteral("v1.0.0") ||
-                                                    autoSw == nullptr || chkBtn == nullptr) {
+                                                    autoSw == nullptr || chkBtn == nullptr ||
+                                                    srcChips == nullptr) {
                                                     qWarning()
                                                         << "[Smoke Prefs] about tab verification "
                                                            "failed ver="
@@ -427,6 +430,27 @@ int main(int argc, char* argv[]) {
                                                                 : QStringLiteral("<null>"));
                                                     prefsOk = false;
                                                 }
+                                            }
+                                        }
+                                        // 校验分页常驻缓存切换（重复切回已有分页零重建、实例保持同一对象）
+                                        if (prefsOk) {
+                                            smokeWin->setProperty("preferencesModalTab",
+                                                                  QStringLiteral("appearance"));
+                                            QCoreApplication::processEvents();
+                                            QObject* appFirst =
+                                                tabLoader->property("item").value<QObject*>();
+                                            smokeWin->setProperty("preferencesModalTab",
+                                                                  QStringLiteral("search"));
+                                            QCoreApplication::processEvents();
+                                            smokeWin->setProperty("preferencesModalTab",
+                                                                  QStringLiteral("appearance"));
+                                            QCoreApplication::processEvents();
+                                            QObject* appSecond =
+                                                tabLoader->property("item").value<QObject*>();
+                                            if (appFirst == nullptr || appFirst != appSecond ||
+                                                tabLoader->property("status").toInt() != 1) {
+                                                qWarning() << "[Smoke Prefs] keep-alive cache check failed";
+                                                prefsOk = false;
                                             }
                                         }
                                         // 校验全量 104 个实心彩色图标目录、实时风格切换与 Qt SVG 渲染就绪状态

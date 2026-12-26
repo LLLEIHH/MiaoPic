@@ -31,14 +31,16 @@ pub unsafe extern "C" fn miaopic_update_check_async(
     request_id: u64,
     current_version: *const c_char,
     repo: *const c_char,
+    source_mode: *const c_char,
     callback: MiaoFfiAsyncCallback,
     user_data: *mut c_void,
 ) -> MiaoFfiResult {
     ffi_try(|| {
         let cur = opt_cstr(current_version, "current_version")?.unwrap_or_default();
         let slug = opt_cstr(repo, "repo")?.unwrap_or_default();
+        let mode = opt_cstr(source_mode, "source_mode")?.unwrap_or_default();
         Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
-            update_ops::check_github_release_sync(&cur, &slug)
+            update_ops::check_github_release_sync(&cur, &slug, &mode)
         }))
     })
 }
@@ -48,15 +50,17 @@ pub unsafe extern "C" fn miaopic_update_download_async(
     handle: *const MiaoEngineHandle,
     request_id: u64,
     download_url: *const c_char,
+    source_mode: *const c_char,
     dest_path: *const c_char,
     callback: MiaoFfiAsyncCallback,
     user_data: *mut c_void,
 ) -> MiaoFfiResult {
     ffi_try(|| {
         let url = req_cstr(download_url, "download_url")?;
+        let mode = opt_cstr(source_mode, "source_mode")?.unwrap_or_default();
         let dest = req_path(dest_path, "dest_path")?;
         Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
-            update_ops::download_update_sync(&url, &dest)
+            update_ops::download_update_sync(&url, &mode, &dest)
         }))
     })
 }

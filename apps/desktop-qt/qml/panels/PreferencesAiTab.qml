@@ -183,13 +183,23 @@ ColumnLayout {
         )
     }
 
-    Component.onCompleted: {
+    property double _lastRefreshMs: 0
+    function refreshIfVisible(): void {
+        if (!visible) return
+        const now = Date.now()
+        if (now - _lastRefreshMs < 1500) return
+        _lastRefreshMs = now
         AiMcpController.loadConfig()
         AiMcpController.refreshComfyTemplates()
         AiMcpController.refreshSemanticStats()
         AiMcpController.refreshSuggestedTags("pending")
-        aiTab.syncEditorFromProvider()
     }
+
+    Component.onCompleted: {
+        aiTab.syncEditorFromProvider()
+        aiTab.refreshIfVisible()
+    }
+    onVisibleChanged: aiTab.refreshIfVisible()
 
     Connections {
         target: AiMcpController
@@ -884,17 +894,29 @@ ColumnLayout {
         }
     }
 
-    // ═══════════════════════ 分区 2：本地离线 AI ═══════════════════════
-    PreferencesLocalAiSection {
+    // ═══════════════════════ 分区 2：本地离线 AI（首次切换到该分区才挂载并常驻缓存） ═══════════════════════
+    Loader {
+        id: localAiSectionLoader
+        property bool mounted: false
         visible: aiTab.activeSection === "local"
         Layout.fillWidth: true
+        active: aiTab.activeSection === "local" || mounted
+        onActiveChanged: if (active) mounted = true
+        source: active ? "PreferencesLocalAiSection.qml" : ""
     }
 
-    // ═══════════════════════ 分区 3：整理与安全 ═══════════════════════
-    ColumnLayout {
+    // ═══════════════════════ 分区 3：整理与安全（首次切换到该分区才挂载并常驻缓存） ═══════════════════════
+    Loader {
+        id: toolsSectionLoader
+        property bool mounted: false
         visible: aiTab.activeSection === "tools"
         Layout.fillWidth: true
-        spacing: 0
+        active: aiTab.activeSection === "tools" || mounted
+        onActiveChanged: if (active) mounted = true
+        sourceComponent: Component {
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
 
         // 1. 批量修改前确认阈值
         MSettingsRow {
@@ -1097,6 +1119,8 @@ ColumnLayout {
                     }
                 }
             ]
+        }
+            }
         }
     }
 }

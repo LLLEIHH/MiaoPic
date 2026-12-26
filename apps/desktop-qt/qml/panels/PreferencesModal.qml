@@ -10,6 +10,7 @@ MGlassSplitModal {
     id: prefModal
 
     property string activeTab: "appearance"
+    signal tabSelected(string tabId)
 
     splitLayout: true
     sidebarIcon: "settings"
@@ -55,7 +56,47 @@ MGlassSplitModal {
     onOpenChanged: {
         AppShellController.shortcutRecording = false
         navGroup.resetHover()
-        if (open) settingsFlick.contentY = 0
+        if (open) {
+            settingsFlick.contentY = 0
+            prewarmStepTimer.stop()
+            prewarmDelayTimer.restart()
+        } else {
+            prewarmDelayTimer.stop()
+            prewarmStepTimer.stop()
+        }
+    }
+
+    // 进场动画落定后按帧异步静默预热其余 Tab（单次只孵化 1 页），保证所有分页切换零卡顿
+    Timer {
+        id: prewarmDelayTimer
+        interval: Theme.animModal + 50
+        repeat: false
+        onTriggered: if (prefModal.open) prewarmStepTimer.start()
+    }
+
+    Timer {
+        id: prewarmStepTimer
+        interval: 35
+        repeat: true
+        onTriggered: {
+            if (!prefModal.open || !prefModal.visible) {
+                stop()
+                return
+            }
+            // 若当前有 Tab 正在异步孵化，等待下一拍再开启下一页，避免并发抢占主线程
+            for (let i = 0; i < tabRepeater.count; ++i) {
+                const l = tabRepeater.itemAt(i) as Loader
+                if (l && l.status === Loader.Loading) return
+            }
+            for (let i = 0; i < tabRepeater.count; ++i) {
+                const l = tabRepeater.itemAt(i) as Loader
+                if (l && !l.warmed) {
+                    l.warmed = true
+                    return
+                }
+            }
+            stop()
+        }
     }
 
     // ═══════════════════════ 左侧分类导航内容 ═══════════════════════
@@ -67,7 +108,11 @@ MGlassSplitModal {
             items: prefModal.navItems
             activeId: prefModal.activeTab
             selectable: true
-            onTriggered: (tabId) => { prefModal.activeTab = tabId }
+            onTriggered: (tabId) => {
+                if (prefModal.activeTab === tabId) return
+                prefModal.tabSelected(tabId)
+                if (prefModal.activeTab !== tabId) prefModal.activeTab = tabId
+            }
         },
 
         Item { Layout.fillHeight: true }
@@ -111,7 +156,7 @@ MGlassSplitModal {
 
         Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
 
-        // 2. 滚动内容视口：通过 Loader 按当前激活 Tab 懒加载，仅实例化 1 页内容
+        // 2. 滚动内容视口：按 Tab 常驻缓存 + 后台异步预热，切页仅切换可见性，零重建延迟
         Flickable {
             id: settingsFlick
             Layout.fillWidth: true
@@ -122,7 +167,7 @@ MGlassSplitModal {
             Layout.topMargin: 10
             Layout.bottomMargin: 14
             contentWidth: Math.max(0, width - 8)
-            readonly property Item loadedTabItem: tabLoader.item as Item
+            readonly property Item loadedTabItem: tabLoader.item
             contentHeight: (loadedTabItem ? loadedTabItem.implicitHeight : 0) + 18
             onContentHeightChanged: {
                 const maxY = Math.max(0, contentHeight - height)
@@ -132,12 +177,54 @@ MGlassSplitModal {
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: MScrollBar { id: settingsVBar }
 
-            Loader {
+            Item {
                 id: tabLoader
                 objectName: "preferencesTabLoader"
                 width: settingsFlick.contentWidth
-                active: prefModal.visible
-                source: prefModal.tabMap[prefModal.activeTab] || "PreferencesAppearanceTab.qml"
+                implicitHeight: item ? item.implicitHeight : 0
+
+                readonly property Loader activeLoader: {
+                    const targetId = prefModal.activeTab
+                    const count = tabRepeater.count
+                    for (let i = 0; i < count; ++i) {
+                        const l = tabRepeater.itemAt(i) as Loader
+                        if (l && l.tabId === targetId) return l
+                    }
+                    return null
+                }
+                readonly property Item item: activeLoader ? (activeLoader.item as Item) : null
+                readonly property int status: activeLoader ? activeLoader.status : Loader.Null
+
+                Repeater {
+                    id: tabRepeater
+                    model: prefModal.navItems
+                    delegate: Loader {
+                        id: tabSlot
+                        required property var modelData
+                        required property int index
+
+                        readonly property string tabId: String(tabSlot.modelData.id || "")
+                        readonly property bool isActive: prefModal.activeTab === tabSlot.tabId
+                        property bool warmed: false
+
+                        width: settingsFlick.contentWidth
+                        visible: tabSlot.isActive
+                        active: prefModal.visible && (tabSlot.isActive || tabSlot.warmed)
+                        asynchronous: !tabSlot.isActive
+                        source: active ? String(prefModal.tabMap[tabSlot.tabId] || "PreferencesAppearanceTab.qml") : ""
+
+                        onIsActiveChanged: {
+                            if (tabSlot.isActive && prefModal.visible) {
+                                tabSlot.warmed = true
+                            }
+                        }
+                        Component.onCompleted: {
+                            if (tabSlot.isActive && prefModal.visible) {
+                                tabSlot.warmed = true
+                            }
+                        }
+                    }
+                }
             }
         }
 

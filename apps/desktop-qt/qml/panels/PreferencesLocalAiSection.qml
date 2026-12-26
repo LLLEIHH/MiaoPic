@@ -100,20 +100,40 @@ ColumnLayout {
         }
     }
 
-    FolderDialog {
-        id: importModelDirDialog
-        title: "选择包含本地模型文件的文件夹"
-        onAccepted: AiMcpController.importLocalModelDir(localSec.importTargetTier, selectedFolder.toString())
+    function openImportModelDirDialog(): void {
+        if (!importModelDirDialogLoader.active) importModelDirDialogLoader.active = true
+        if (importModelDirDialogLoader.item) importModelDirDialogLoader.item.open()
     }
 
-    FolderDialog {
-        id: modelsRootDialog
-        title: "选择离线模型保存目录"
-        onAccepted: {
-            const p = LibraryController.urlToLocalPath(selectedFolder)
-            if (p.length === 0) return
-            modelsDirInput.text = p
-            AiMcpController.saveLocalAiConfig({ modelsDir: p })
+    function openModelsRootDialog(): void {
+        if (!modelsRootDialogLoader.active) modelsRootDialogLoader.active = true
+        if (modelsRootDialogLoader.item) modelsRootDialogLoader.item.open()
+    }
+
+    Loader {
+        id: importModelDirDialogLoader
+        active: false
+        sourceComponent: Component {
+            FolderDialog {
+                title: "选择包含本地模型文件的文件夹"
+                onAccepted: AiMcpController.importLocalModelDir(localSec.importTargetTier, selectedFolder.toString())
+            }
+        }
+    }
+
+    Loader {
+        id: modelsRootDialogLoader
+        active: false
+        sourceComponent: Component {
+            FolderDialog {
+                title: "选择离线模型保存目录"
+                onAccepted: {
+                    const p = LibraryController.urlToLocalPath(selectedFolder)
+                    if (p.length === 0) return
+                    modelsDirInput.text = p
+                    AiMcpController.saveLocalAiConfig({ modelsDir: p })
+                }
+            }
         }
     }
 
@@ -365,7 +385,7 @@ ColumnLayout {
                                     enabled: !AiMcpController.aiTaskRunning
                                     onClicked: {
                                         localSec.importTargetTier = packCard.tierId
-                                        importModelDirDialog.open()
+                                        localSec.openImportModelDirDialog()
                                     }
                                 }
                                 MButton {
@@ -635,7 +655,7 @@ ColumnLayout {
                                     MButton {
                                         text: "选择"
                                         compact: true
-                                        onClicked: modelsRootDialog.open()
+                                        onClicked: localSec.openModelsRootDialog()
                                     }
                                     MButton {
                                         text: "保存"

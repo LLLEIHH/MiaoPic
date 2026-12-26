@@ -909,21 +909,45 @@ private slots:
             QCOMPARE(ctrl.repoUrl(), QStringLiteral("https://github.com/LLLEIHH/MiaoPic"));
             QVERIFY(ctrl.licenseName().contains(QStringLiteral("GPL-3.0")));
             QVERIFY(ctrl.autoCheckEnabled());
+            QCOMPARE(ctrl.updateSource(), QStringLiteral("auto"));
             QCOMPARE(ctrl.status(), QStringLiteral("idle"));
             QCOMPARE(ctrl.lastCheckedLabel(), QStringLiteral("尚未检查"));
+            QCOMPARE(miaopic::UpdateController::kAutoCheckCooldownMs, 24LL * 3600 * 1000);
+
+            // 每天最多自动检查一次校验
+            const QDateTime day1(QDate(2026, 12, 26), QTime(10, 0));
+            const QDateTime day1Later(QDate(2026, 12, 26), QTime(23, 30));
+            const QDateTime day2(QDate(2026, 12, 27), QTime(8, 0));
+            QVERIFY(ctrl.canAutoCheckToday(day1));
+            ctrl.recordAutoCheckDateForTest(QStringLiteral("2026-12-26"));
+            QVERIFY(!ctrl.canAutoCheckToday(day1));
+            QVERIFY(!ctrl.canAutoCheckToday(day1Later));
+            QVERIFY(ctrl.canAutoCheckToday(day2));
 
             QSignalSpy autoSpy(&ctrl, &miaopic::UpdateController::autoCheckEnabledChanged);
             ctrl.setAutoCheckEnabled(false);
             QCOMPARE(autoSpy.count(), 1);
             QVERIFY(!ctrl.autoCheckEnabled());
+            QVERIFY(!ctrl.canAutoCheckToday(day2));
+
+            QSignalSpy srcSpy(&ctrl, &miaopic::UpdateController::updateSourceChanged);
+            ctrl.setUpdateSource(QStringLiteral("mirror"));
+            QCOMPARE(srcSpy.count(), 1);
+            QCOMPARE(ctrl.updateSource(), QStringLiteral("mirror"));
+            ctrl.setUpdateSource(QStringLiteral("invalid-source"));
+            QCOMPARE(ctrl.updateSource(), QStringLiteral("auto"));
+            ctrl.setUpdateSource(QStringLiteral("mirror"));
         }
 
         {
             miaopic::UpdateController ctrl2(nullptr);
             ctrl2.initialize(nullptr, nullptr, cfgDir.path());
             QVERIFY(!ctrl2.autoCheckEnabled());
+            QCOMPARE(ctrl2.updateSource(), QStringLiteral("mirror"));
             ctrl2.setAutoCheckEnabled(true);
             QVERIFY(ctrl2.autoCheckEnabled());
+            QVERIFY(!ctrl2.canAutoCheckToday(QDateTime(QDate(2026, 12, 26), QTime(18, 0))));
+            QVERIFY(ctrl2.canAutoCheckToday(QDateTime(QDate(2026, 12, 27), QTime(9, 0))));
         }
     }
 };

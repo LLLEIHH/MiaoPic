@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QDateTime>
 #include <QObject>
 #include <QQmlEngine>
 #include <QString>
@@ -34,6 +35,8 @@ class UpdateController : public QObject {
     Q_PROPERTY(QString licenseUrl READ licenseUrl CONSTANT)
 
     Q_PROPERTY(bool autoCheckEnabled READ autoCheckEnabled WRITE setAutoCheckEnabled NOTIFY autoCheckEnabledChanged)
+    Q_PROPERTY(QString updateSource READ updateSource WRITE setUpdateSource NOTIFY updateSourceChanged)
+    Q_PROPERTY(QString lastUsedSource READ lastUsedSource NOTIFY stateChanged)
     Q_PROPERTY(QString status READ status NOTIFY stateChanged)
     Q_PROPERTY(bool checking READ checking NOTIFY stateChanged)
     Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY stateChanged)
@@ -60,7 +63,7 @@ class UpdateController : public QObject {
     Q_PROPERTY(QString downloadedFilePath READ downloadedFilePath NOTIFY stateChanged)
 
 public:
-    static constexpr qint64 kAutoCheckCooldownMs = 6LL * 3600 * 1000;
+    static constexpr qint64 kAutoCheckCooldownMs = 24LL * 3600 * 1000;
 
     explicit UpdateController(QObject* parent);
     ~UpdateController() override;
@@ -73,6 +76,9 @@ public:
     void shutdown();
 
     void setAutoCheckEnabled(bool enabled);
+    void setUpdateSource(const QString& source);
+    [[nodiscard]] bool canAutoCheckToday(const QDateTime& now = QDateTime::currentDateTime()) const;
+    void recordAutoCheckDateForTest(const QString& isoDate);
 
     Q_INVOKABLE void checkForUpdates(bool manual = true);
     Q_INVOKABLE void downloadUpdate();
@@ -97,6 +103,8 @@ public:
     [[nodiscard]] QString licenseUrl() const { return QStringLiteral("https://github.com/LLLEIHH/MiaoPic/blob/main/LICENSE"); }
 
     [[nodiscard]] bool autoCheckEnabled() const noexcept { return m_autoCheckEnabled; }
+    [[nodiscard]] QString updateSource() const { return m_updateSource; }
+    [[nodiscard]] QString lastUsedSource() const { return m_lastUsedSource; }
     [[nodiscard]] QString status() const { return m_status; }
     [[nodiscard]] bool checking() const noexcept { return m_checking; }
     [[nodiscard]] bool updateAvailable() const noexcept { return m_updateAvailable; }
@@ -124,6 +132,7 @@ public:
 
 signals:
     void autoCheckEnabledChanged();
+    void updateSourceChanged();
     void stateChanged();
     void progressChanged();
 
@@ -143,9 +152,12 @@ private:
     bool m_shuttingDown = false;
 
     bool m_autoCheckEnabled = true;
+    QString m_updateSource = QStringLiteral("auto");
+    QString m_lastAutoCheckDate;
     qint64 m_lastCheckMs = 0;
 
     QString m_status = QStringLiteral("idle");
+    QString m_lastUsedSource;
     bool m_checking = false;
     bool m_updateAvailable = false;
     bool m_hasRelease = false;

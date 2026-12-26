@@ -1546,12 +1546,14 @@ struct MiaoFfiResult miaopic_update_check_async(const struct MiaoEngineHandle *h
                                                 uint64_t request_id,
                                                 const char *current_version,
                                                 const char *repo,
+                                                const char *source_mode,
                                                 MiaoFfiAsyncCallback callback,
                                                 void *user_data);
 
 struct MiaoFfiResult miaopic_update_download_async(const struct MiaoEngineHandle *handle,
                                                    uint64_t request_id,
                                                    const char *download_url,
+                                                   const char *source_mode,
                                                    const char *dest_path,
                                                    MiaoFfiAsyncCallback callback,
                                                    void *user_data);

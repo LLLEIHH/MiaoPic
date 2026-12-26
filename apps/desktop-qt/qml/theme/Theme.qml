@@ -298,6 +298,11 @@ QtObject {
     readonly property real glassAiLuminosity:         isDark ? 0.72 : 0.74
     readonly property real glassPopoverLuminosity:    isDark ? 0.68 : 0.70
     readonly property real glassModalLuminosity:      isDark ? 0.76 : 0.78
+    // 文件夹前袋 8px 纯净亚克力柔焦（0.5× 采样下 blurMax=24 等效屏幕 8px 可分离高斯金字塔，彻底消除格子伪影）
+    readonly property int  folderGlassBlurMax:        48
+    readonly property real folderGlassBlurStrength:   1.0
+    readonly property real folderGlassBlurMultiplier: 0.16
+    readonly property real folderGlassLuminosity:     isDark ? 0.44 : 0.48
 
     readonly property int animInstant:        motion(90)
     readonly property int animExit:           motion(115)

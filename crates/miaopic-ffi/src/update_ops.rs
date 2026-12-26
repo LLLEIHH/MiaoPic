@@ -18,6 +18,69 @@ use crate::runtime::MiaoFfiEventCallback;
 
 pub const DEFAULT_GITHUB_REPO: &str = "LLLEIHH/MiaoPic";
 
+/// 内置可信国内 GitHub 镜像加速节点（仅 HTTPS，按稳定性顺序自动回退）。
+pub const CHINA_GITHUB_MIRRORS: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+    "https://github.akams.cn/",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateSourceMode {
+    Auto,
+    Mirror,
+    Official,
+}
+
+impl UpdateSourceMode {
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mirror" | "cn" | "china" => Self::Mirror,
+            "official" | "github" | "direct" => Self::Official,
+            _ => Self::Auto,
+        }
+    }
+}
+
+fn mirror_host_label(prefix: &str) -> String {
+    prefix
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn wrap_mirror_url(mirror_prefix: &str, canonical_url: &str) -> String {
+    let base = mirror_prefix.trim_end_matches('/');
+    format!("{base}/{canonical_url}")
+}
+
+pub(crate) fn build_download_candidates(
+    canonical_url: &str,
+    mode: UpdateSourceMode,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match mode {
+        UpdateSourceMode::Official => {
+            out.push(("official".to_string(), canonical_url.to_string()));
+        }
+        UpdateSourceMode::Mirror => {
+            for prefix in CHINA_GITHUB_MIRRORS {
+                out.push((mirror_host_label(prefix), wrap_mirror_url(prefix, canonical_url)));
+            }
+        }
+        UpdateSourceMode::Auto => {
+            for prefix in CHINA_GITHUB_MIRRORS {
+                out.push((mirror_host_label(prefix), wrap_mirror_url(prefix, canonical_url)));
+            }
+            out.push(("official".to_string(), canonical_url.to_string()));
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 struct ProgressTarget {
     func: extern "C" fn(
@@ -251,6 +314,7 @@ pub(crate) struct UpdateCheckPayload {
     pub asset_download_url: String,
     pub asset_size: u64,
     pub asset_is_installer: bool,
+    pub used_source: String,
 }
 
 fn score_windows_asset(name: &str) -> Option<(u32, bool)> {
@@ -291,6 +355,7 @@ fn build_payload_from_release(
     current_version: &str,
     repo: &str,
     rel: &GhRelease,
+    used_source: &str,
 ) -> UpdateCheckPayload {
     let parsed_latest = SemVer::parse(&rel.tag_name)
         .or_else(|| SemVer::parse(&rel.name))
@@ -332,10 +397,64 @@ fn build_payload_from_release(
         asset_download_url,
         asset_size,
         asset_is_installer,
+        used_source: used_source.to_string(),
     }
 }
 
-fn github_get(url: &str) -> MiaoResult<miaopic_ai::http::HttpResponse> {
+#[derive(Debug, Deserialize)]
+struct GhWebLatest {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    update_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhErrorBody {
+    #[serde(default)]
+    message: String,
+}
+
+fn is_github_not_found_json(body: &[u8]) -> bool {
+    serde_json::from_slice::<GhErrorBody>(body)
+        .map(|e| e.message.eq_ignore_ascii_case("Not Found"))
+        .unwrap_or(false)
+}
+
+fn extract_expanded_assets(repo: &str, tag_name: &str, html: &str) -> Vec<GhAsset> {
+    let needle = format!("/{repo}/releases/download/{tag_name}/");
+    let mut assets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ' ' | '\n' | '\r' | '\t'))
+            .unwrap_or(after.len());
+        let rel_path = &after[..end];
+        if let Some(name) = rel_path.rsplit('/').next() {
+            let clean_name = name.split(['?', '#']).next().unwrap_or(name).trim();
+            if !clean_name.is_empty() && seen.insert(clean_name.to_string()) {
+                let download_url = format!("https://github.com{rel_path}");
+                if validate_github_download_url(&download_url).is_ok() {
+                    assets.push(GhAsset {
+                        name: clean_name.to_string(),
+                        browser_download_url: download_url,
+                        size: 0,
+                    });
+                }
+            }
+        }
+        rest = &after[end..];
+    }
+    assets
+}
+
+fn github_get_with_accept(
+    url: &str,
+    accept: &str,
+    timeout_ms: u32,
+) -> MiaoResult<miaopic_ai::http::HttpResponse> {
     send_request(&HttpRequest {
         method: "GET".into(),
         url: url.into(),
@@ -344,56 +463,86 @@ fn github_get(url: &str) -> MiaoResult<miaopic_ai::http::HttpResponse> {
                 "User-Agent".into(),
                 concat!("MiaoPic/", env!("CARGO_PKG_VERSION")).into(),
             ),
-            ("Accept".into(), "application/vnd.github+json".into()),
+            ("Accept".into(), accept.into()),
             ("X-GitHub-Api-Version".into(), "2022-11-28".into()),
         ],
         body: None,
-        timeout_ms: 15_000,
+        timeout_ms,
     })
+}
+
+fn github_get(url: &str, timeout_ms: u32) -> MiaoResult<miaopic_ai::http::HttpResponse> {
+    github_get_with_accept(url, "application/vnd.github+json", timeout_ms)
 }
 
 fn map_github_http_error(status: u16) -> MiaoError {
     if status == 403 || status == 429 {
         return MiaoError::IoPermission(
-            "GitHub API 请求频率受限，请稍后重试或直接前往 Releases 页面查看".into(),
+            "当前访问更新源受限，请稍后重试或切换更新源".into(),
         );
     }
-    MiaoError::IoPermission(format!("GitHub 版本检查失败（HTTP {status}）"))
+    MiaoError::IoPermission(format!("检查更新失败（HTTP {status}）"))
 }
 
-pub(crate) fn check_github_release_inner(
-    current_version: &str,
-    repo_raw: &str,
+fn make_no_release_payload(cur: &str, repo: &str, used_source: &str) -> UpdateCheckPayload {
+    UpdateCheckPayload {
+        current_version: cur.to_string(),
+        latest_version: cur.to_string(),
+        tag_name: String::new(),
+        release_name: String::new(),
+        release_notes: String::new(),
+        release_url: format!("https://github.com/{repo}/releases"),
+        published_at: String::new(),
+        prerelease: false,
+        update_available: false,
+        has_release: false,
+        asset_name: String::new(),
+        asset_download_url: String::new(),
+        asset_size: 0,
+        asset_is_installer: false,
+        used_source: used_source.to_string(),
+    }
+}
+
+fn check_via_github_api(
+    cur: &str,
+    repo: &str,
+    mirror_prefix: Option<&str>,
+    timeout_ms: u32,
 ) -> MiaoResult<UpdateCheckPayload> {
-    let cur = {
-        let t = current_version.trim();
-        if t.is_empty() {
-            env!("CARGO_PKG_VERSION")
-        } else {
-            t
-        }
+    let source_label = mirror_prefix
+        .map(mirror_host_label)
+        .unwrap_or_else(|| "official".to_string());
+    let build_url = |canonical: String| match mirror_prefix {
+        Some(prefix) => wrap_mirror_url(prefix, &canonical),
+        None => canonical,
     };
-    let repo = validate_repo_slug(repo_raw)?;
 
     // 1. 优先查询最新正式发行版 `/releases/latest`
-    let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-    let resp = github_get(&latest_url).map_err(|_| {
-        MiaoError::IoPermission("无法连接 GitHub，请检查网络连接或系统代理设置".into())
+    let latest_url = build_url(format!("https://api.github.com/repos/{repo}/releases/latest"));
+    let resp = github_get(&latest_url, timeout_ms).map_err(|_| {
+        MiaoError::IoPermission("无法连接更新服务器，请检查网络或切换更新源".into())
     })?;
 
     if resp.status == 200 {
         let rel: GhRelease = serde_json::from_slice(&resp.body)
-            .map_err(|e| MiaoError::Unknown(format!("解析 GitHub Release 响应失败: {e}")))?;
-        return Ok(build_payload_from_release(cur, &repo, &rel));
+            .map_err(|e| MiaoError::Unknown(format!("解析更新响应失败: {e}")))?;
+        if rel.tag_name.trim().is_empty() && rel.name.trim().is_empty() {
+            return Err(MiaoError::IoPermission("更新源返回内容异常".into()));
+        }
+        return Ok(build_payload_from_release(cur, repo, &rel, &source_label));
     }
 
     if resp.status != 404 {
         return Err(map_github_http_error(resp.status));
     }
+    if mirror_prefix.is_some() && !is_github_not_found_json(&resp.body) {
+        return Err(MiaoError::IoPermission("当前镜像节点暂不支持 API 查询".into()));
+    }
 
     // 2. 尚无正式 Release（404）时回退查询最近 Release 列表（兼容预发布版）
-    let list_url = format!("https://api.github.com/repos/{repo}/releases?per_page=5");
-    if let Ok(list_resp) = github_get(&list_url) {
+    let list_url = build_url(format!("https://api.github.com/repos/{repo}/releases?per_page=5"));
+    if let Ok(list_resp) = github_get(&list_url, timeout_ms) {
         if list_resp.status == 200 {
             if let Ok(releases) = serde_json::from_slice::<Vec<GhRelease>>(&list_resp.body) {
                 let candidate = releases
@@ -401,7 +550,7 @@ pub(crate) fn check_github_release_inner(
                     .find(|r| !r.draft && !r.prerelease)
                     .or_else(|| releases.iter().find(|r| !r.draft));
                 if let Some(rel) = candidate {
-                    return Ok(build_payload_from_release(cur, &repo, rel));
+                    return Ok(build_payload_from_release(cur, repo, rel, &source_label));
                 }
             }
         } else if list_resp.status != 404 {
@@ -410,8 +559,8 @@ pub(crate) fn check_github_release_inner(
     }
 
     // 3. 若也无 Release，回退查询 Git Tags（兼容仅打 Tag 未建 Release 的发版方式）
-    let tags_url = format!("https://api.github.com/repos/{repo}/tags?per_page=10");
-    if let Ok(tags_resp) = github_get(&tags_url) {
+    let tags_url = build_url(format!("https://api.github.com/repos/{repo}/tags?per_page=10"));
+    if let Ok(tags_resp) = github_get(&tags_url, timeout_ms) {
         if tags_resp.status == 200 {
             if let Ok(tags) = serde_json::from_slice::<Vec<GhTag>>(&tags_resp.body) {
                 if let Some((best_ver, best_tag)) = tags
@@ -436,6 +585,7 @@ pub(crate) fn check_github_release_inner(
                         asset_download_url: String::new(),
                         asset_size: 0,
                         asset_is_installer: false,
+                        used_source: source_label,
                     });
                 }
             }
@@ -445,29 +595,152 @@ pub(crate) fn check_github_release_inner(
     }
 
     // 4. 仓库尚未创建任何 Release / Tag
-    Ok(UpdateCheckPayload {
-        current_version: cur.to_string(),
-        latest_version: cur.to_string(),
-        tag_name: String::new(),
-        release_name: String::new(),
-        release_notes: String::new(),
-        release_url: format!("https://github.com/{repo}/releases"),
-        published_at: String::new(),
-        prerelease: false,
-        update_available: false,
-        has_release: false,
-        asset_name: String::new(),
-        asset_download_url: String::new(),
-        asset_size: 0,
-        asset_is_installer: false,
-    })
+    Ok(make_no_release_payload(cur, repo, &source_label))
 }
 
-pub(crate) fn check_github_release_sync(current_version: &str, repo: &str) -> MiaoFfiResult {
-    match check_github_release_inner(current_version, repo) {
+fn check_via_mirror_web_latest(
+    cur: &str,
+    repo: &str,
+    mirror_prefix: &str,
+    timeout_ms: u32,
+) -> MiaoResult<UpdateCheckPayload> {
+    let source_label = mirror_host_label(mirror_prefix);
+    let web_latest_url = wrap_mirror_url(
+        mirror_prefix,
+        &format!("https://github.com/{repo}/releases/latest"),
+    );
+    let resp = github_get_with_accept(&web_latest_url, "application/json", timeout_ms)?;
+    if resp.status != 200 {
+        return Err(map_github_http_error(resp.status));
+    }
+    let meta: GhWebLatest = serde_json::from_slice(&resp.body)
+        .map_err(|_| MiaoError::IoPermission("镜像站未返回有效版本数据".into()))?;
+    let tag = meta.tag_name.trim().to_string();
+    if tag.is_empty() {
+        return Err(MiaoError::IoPermission("镜像站未返回有效版本号".into()));
+    }
+
+    let expanded_url = wrap_mirror_url(
+        mirror_prefix,
+        &format!("https://github.com/{repo}/releases/expanded_assets/{tag}"),
+    );
+    let assets = github_get_with_accept(&expanded_url, "text/html", timeout_ms)
+        .ok()
+        .filter(|r| r.status == 200)
+        .map(|r| extract_expanded_assets(repo, &tag, &r.body_text()))
+        .unwrap_or_default();
+
+    let html_url = if meta.update_url.trim().starts_with('/') {
+        format!("https://github.com{}", meta.update_url.trim())
+    } else {
+        format!("https://github.com/{repo}/releases/tag/{tag}")
+    };
+    let rel = GhRelease {
+        tag_name: tag.clone(),
+        name: format!("MiaoPic {tag}"),
+        body: String::new(),
+        html_url,
+        published_at: String::new(),
+        draft: false,
+        prerelease: SemVer::parse(&tag).and_then(|v| v.prerelease).is_some(),
+        assets,
+    };
+    Ok(build_payload_from_release(cur, repo, &rel, &source_label))
+}
+
+pub(crate) fn check_github_release_inner(
+    current_version: &str,
+    repo_raw: &str,
+    source_mode_raw: &str,
+) -> MiaoResult<UpdateCheckPayload> {
+    let cur = {
+        let t = current_version.trim();
+        if t.is_empty() {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            t
+        }
+    };
+    let repo = validate_repo_slug(repo_raw)?;
+    let mode = UpdateSourceMode::parse(source_mode_raw);
+
+    match mode {
+        UpdateSourceMode::Official => check_via_github_api(cur, &repo, None, 12_000),
+        UpdateSourceMode::Mirror => {
+            let mut last_err: Option<MiaoError> = None;
+            for prefix in CHINA_GITHUB_MIRRORS {
+                if let Ok(payload) = check_via_github_api(cur, &repo, Some(prefix), 7_000) {
+                    return Ok(payload);
+                }
+                match check_via_mirror_web_latest(cur, &repo, prefix, 7_000) {
+                    Ok(payload) => return Ok(payload),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            // 公共镜像仅代理 github.com 而无 Release 或 API 均不可达时，兜底直连一次官方 API
+            if let Ok(payload) = check_via_github_api(cur, &repo, None, 8_000) {
+                return Ok(payload);
+            }
+            Err(last_err.unwrap_or_else(|| {
+                MiaoError::IoPermission("国内镜像源暂时不可用，请稍后重试或切换为 GitHub 官方源".into())
+            }))
+        }
+        UpdateSourceMode::Auto => {
+            // 自动模式：优先官方 API（快速 6s 超时以获取完整更新日志与文件大小），不可达时自动切换国内镜像
+            let official_err = match check_via_github_api(cur, &repo, None, 6_000) {
+                Ok(payload) => return Ok(payload),
+                Err(e) => e,
+            };
+            for prefix in CHINA_GITHUB_MIRRORS {
+                if let Ok(payload) = check_via_github_api(cur, &repo, Some(prefix), 7_000) {
+                    return Ok(payload);
+                }
+                if let Ok(payload) = check_via_mirror_web_latest(cur, &repo, prefix, 7_000) {
+                    return Ok(payload);
+                }
+            }
+            Err(official_err)
+        }
+    }
+}
+
+pub(crate) fn check_github_release_sync(
+    current_version: &str,
+    repo: &str,
+    source_mode: &str,
+) -> MiaoFfiResult {
+    match check_github_release_inner(current_version, repo, source_mode) {
         Ok(payload) => json_ok(&payload),
         Err(err) => MiaoFfiResult::from_core_error(&err),
     }
+}
+
+/// 校验下载的安装包文件头魔数，防止失效镜像站返回 HTTP 200 HTML 误当作安装包保存。
+pub(crate) fn verify_downloaded_installer_magic(path: &Path) -> MiaoResult<()> {
+    use std::io::Read;
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| MiaoError::IoPermission(format!("读取已下载文件失败: {e}")))?;
+    let mut hdr = [0u8; 8];
+    let n = f
+        .read(&mut hdr)
+        .map_err(|e| MiaoError::IoPermission(format!("校验文件头失败: {e}")))?;
+    let ok = match ext.as_str() {
+        "exe" => n >= 2 && hdr[0] == b'M' && hdr[1] == b'Z',
+        "msi" => n >= 4 && hdr[..4] == [0xD0, 0xCF, 0x11, 0xE0],
+        "zip" => n >= 4 && hdr[0] == b'P' && hdr[1] == b'K' && (hdr[2] == 3 || hdr[2] == 5),
+        _ => n > 0,
+    };
+    if !ok {
+        return Err(MiaoError::IoPermission(
+            "镜像返回的文件内容无效，正在尝试其他更新源".into(),
+        ));
+    }
+    Ok(())
 }
 
 struct ActiveDownloadGuard;
@@ -477,8 +750,12 @@ impl Drop for ActiveDownloadGuard {
     }
 }
 
-pub(crate) fn download_update_sync(download_url: &str, dest_path: &Path) -> MiaoFfiResult {
-    let url = match validate_github_download_url(download_url) {
+pub(crate) fn download_update_sync(
+    download_url: &str,
+    source_mode: &str,
+    dest_path: &Path,
+) -> MiaoFfiResult {
+    let canonical_url = match validate_github_download_url(download_url) {
         Ok(u) => u,
         Err(err) => return MiaoFfiResult::from_core_error(&err),
     };
@@ -493,28 +770,62 @@ pub(crate) fn download_update_sync(download_url: &str, dest_path: &Path) -> Miao
     let _guard = ActiveDownloadGuard;
     DOWNLOAD_CANCEL.store(false, AtomicOrdering::SeqCst);
 
-    let mut last_emit = Instant::now();
-    let mut last_bytes: u64 = 0;
-    let res = download_to_file(&url, dest_path, 300_000, &DOWNLOAD_CANCEL, |written, total| {
-        let now = Instant::now();
-        if written == total
-            || last_bytes == 0
-            || now.duration_since(last_emit).as_millis() >= 80
-            || written.saturating_sub(last_bytes) >= 256 * 1024
-        {
-            last_emit = now;
-            last_bytes = written;
-            emit_progress_event(written, total);
-        }
-    });
+    let mode = UpdateSourceMode::parse(source_mode);
+    let candidates = build_download_candidates(&canonical_url, mode);
+    let mut last_err: Option<MiaoError> = None;
 
-    match res {
-        Ok(bytes) => json_ok(&json!({
-            "savedPath": dest_path.to_string_lossy(),
-            "bytes": bytes,
-        })),
-        Err(err) => MiaoFfiResult::from_core_error(&err),
+    for (src_label, candidate_url) in candidates {
+        if DOWNLOAD_CANCEL.load(AtomicOrdering::SeqCst) {
+            return MiaoFfiResult::from_core_error(&MiaoError::Cancelled("已取消下载".into()));
+        }
+        let mut last_emit = Instant::now();
+        let mut last_bytes: u64 = 0;
+        let per_op_timeout = if src_label == "official" { 30_000 } else { 18_000 };
+        let res = download_to_file(
+            &candidate_url,
+            dest_path,
+            per_op_timeout,
+            &DOWNLOAD_CANCEL,
+            |written, total| {
+                let now = Instant::now();
+                if written == total
+                    || last_bytes == 0
+                    || now.duration_since(last_emit).as_millis() >= 80
+                    || written.saturating_sub(last_bytes) >= 256 * 1024
+                {
+                    last_emit = now;
+                    last_bytes = written;
+                    emit_progress_event(written, total);
+                }
+            },
+        );
+        match res {
+            Ok(bytes) => match verify_downloaded_installer_magic(dest_path) {
+                Ok(()) => {
+                    return json_ok(&json!({
+                        "savedPath": dest_path.to_string_lossy(),
+                        "bytes": bytes,
+                        "usedSource": src_label,
+                    }));
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(dest_path);
+                    last_err = Some(err);
+                }
+            },
+            Err(err @ MiaoError::Cancelled(_)) => {
+                return MiaoFfiResult::from_core_error(&err);
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
     }
+
+    let err = last_err.unwrap_or_else(|| {
+        MiaoError::IoPermission("所有更新源均下载失败，请检查网络后重试".into())
+    });
+    MiaoFfiResult::from_core_error(&err)
 }
 
 #[cfg(test)]
@@ -582,15 +893,61 @@ mod tests {
         }))
         .unwrap();
 
-        let payload = build_payload_from_release("1.0.0", "LLLEIHH/MiaoPic", &rel);
+        let payload = build_payload_from_release("1.0.0", "LLLEIHH/MiaoPic", &rel, "official");
         assert!(payload.update_available);
         assert!(payload.has_release);
         assert_eq!(payload.latest_version, "1.1.0");
         assert_eq!(payload.asset_name, "MiaoPic-Setup-win-x64.exe");
         assert!(payload.asset_is_installer);
         assert_eq!(payload.asset_size, 31000000);
+        assert_eq!(payload.used_source, "official");
 
-        let same = build_payload_from_release("1.1.0", "LLLEIHH/MiaoPic", &rel);
+        let same = build_payload_from_release("1.1.0", "LLLEIHH/MiaoPic", &rel, "gh-proxy.com");
         assert!(!same.update_available);
+        assert_eq!(same.used_source, "gh-proxy.com");
+    }
+
+    #[test]
+    fn mirror_candidates_and_html_asset_extraction() {
+        let canonical =
+            "https://github.com/LLLEIHH/MiaoPic/releases/download/v1.1.0/MiaoPic-Setup-win-x64.exe";
+
+        let off = build_download_candidates(canonical, UpdateSourceMode::Official);
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].0, "official");
+        assert_eq!(off[0].1, canonical);
+
+        let mir = build_download_candidates(canonical, UpdateSourceMode::Mirror);
+        assert_eq!(mir.len(), CHINA_GITHUB_MIRRORS.len());
+        assert!(mir[0].1.starts_with("https://gh-proxy.com/https://github.com/"));
+
+        let auto = build_download_candidates(canonical, UpdateSourceMode::Auto);
+        assert_eq!(auto.len(), CHINA_GITHUB_MIRRORS.len() + 1);
+        assert_eq!(auto.last().unwrap().0, "official");
+
+        let html = r#"
+            <a href="/LLLEIHH/MiaoPic/releases/download/v1.1.0/MiaoPic-win-x64-portable.zip">zip</a>
+            <a href="/LLLEIHH/MiaoPic/releases/download/v1.1.0/MiaoPic-Setup-win-x64.exe">exe</a>
+        "#;
+        let assets = extract_expanded_assets("LLLEIHH/MiaoPic", "v1.1.0", html);
+        assert_eq!(assets.len(), 2);
+        let (best, is_inst) = pick_best_asset(&assets).unwrap();
+        assert_eq!(best.name, "MiaoPic-Setup-win-x64.exe");
+        assert!(is_inst);
+    }
+
+    #[test]
+    fn verify_installer_magic_rejects_html_mirror_error_pages() {
+        let dir = std::env::temp_dir().join("miaopic_update_magic_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let good_exe = dir.join("good.exe");
+        let bad_exe = dir.join("bad.exe");
+        std::fs::write(&good_exe, b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
+        std::fs::write(&bad_exe, b"<!DOCTYPE html><html>502 Bad Gateway</html>").unwrap();
+        assert!(verify_downloaded_installer_magic(&good_exe).is_ok());
+        assert!(verify_downloaded_installer_magic(&bad_exe).is_err());
+        let _ = std::fs::remove_file(&good_exe);
+        let _ = std::fs::remove_file(&bad_exe);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

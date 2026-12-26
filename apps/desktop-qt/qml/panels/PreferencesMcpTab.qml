@@ -61,11 +61,19 @@ ColumnLayout {
         AiMcpController.updateMcpSettings(AiMcpController.mcpPort, AiMcpController.mcpAutoStart, p)
     }
 
-    Component.onCompleted: {
+    property double _lastRefreshMs: 0
+    function refreshIfVisible(): void {
+        if (!visible) return
+        const now = Date.now()
+        if (now - _lastRefreshMs < 1500) return
+        _lastRefreshMs = now
         AiMcpController.loadConfig()
         AiMcpController.refreshBatches()
         AiMcpController.refreshProposals("pending")
     }
+
+    Component.onCompleted: refreshIfVisible()
+    onVisibleChanged: refreshIfVisible()
 
     // ═══════════════════════ 顶部二级分区导航 ═══════════════════════
     RowLayout {
@@ -442,11 +450,18 @@ ColumnLayout {
         }
     }
 
-    // ═══════════════════════ 分区 2：权限与操作记录 ═══════════════════════
-    ColumnLayout {
+    // ═══════════════════════ 分区 2：权限与操作记录（按需挂载并常驻缓存） ═══════════════════════
+    Loader {
+        id: securitySectionLoader
+        property bool mounted: false
         visible: mcpTab.activeSection === "security"
         Layout.fillWidth: true
-        spacing: 0
+        active: mcpTab.activeSection === "security" || mounted
+        onActiveChanged: if (active) mounted = true
+        sourceComponent: Component {
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
 
         // 1. 外部 AI 修改确认方式 + 待审提案快捷入口
         MSettingsRow {
@@ -677,13 +692,22 @@ ColumnLayout {
                 }
             ]
         }
+            }
+        }
     }
 
-    // ═══════════════════════ 分区 3：外部 MCP 扩展（MiaoPic 连出第三方工具） ═══════════════════════
-    ColumnLayout {
+    // ═══════════════════════ 分区 3：外部 MCP 扩展（按需挂载并常驻缓存） ═══════════════════════
+    Loader {
+        id: externalSectionLoader
+        property bool mounted: false
         visible: mcpTab.activeSection === "external"
         Layout.fillWidth: true
-        spacing: 0
+        active: mcpTab.activeSection === "external" || mounted
+        onActiveChanged: if (active) mounted = true
+        sourceComponent: Component {
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
 
         MSettingsRow {
             showDivider: false
@@ -904,6 +928,8 @@ ColumnLayout {
                     }
                 }
             ]
+        }
+            }
         }
     }
 }

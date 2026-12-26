@@ -10,7 +10,16 @@ ColumnLayout {
     id: colorTab
     spacing: 0
 
-    Component.onCompleted: ColorController.refreshCmykProfiles()
+    property double _lastRefreshMs: 0
+    function refreshIfVisible(): void {
+        if (!visible) return
+        const now = Date.now()
+        if (now - _lastRefreshMs < 1500) return
+        _lastRefreshMs = now
+        ColorController.refreshCmykProfiles()
+    }
+    Component.onCompleted: refreshIfVisible()
+    onVisibleChanged: refreshIfVisible()
 
     function sourceTagLabel(src: string): string {
         if (src === "user") return "本地导入"
@@ -18,11 +27,21 @@ ColumnLayout {
         return "内置"
     }
 
-    FileDialog {
-        id: cmykIccDialog
-        title: "选择 CMYK 色彩配置文件 (.icc / .icm)"
-        nameFilters: ["ICC 配置文件 (*.icc *.icm)", "所有文件 (*)"]
-        onAccepted: ColorController.importCmykIcc(selectedFile.toString())
+    function openCmykIccDialog(): void {
+        if (!cmykIccDialogLoader.active) cmykIccDialogLoader.active = true
+        if (cmykIccDialogLoader.item) cmykIccDialogLoader.item.open()
+    }
+
+    Loader {
+        id: cmykIccDialogLoader
+        active: false
+        sourceComponent: Component {
+            FileDialog {
+                title: "选择 CMYK 色彩配置文件 (.icc / .icm)"
+                nameFilters: ["ICC 配置文件 (*.icc *.icm)", "所有文件 (*)"]
+                onAccepted: ColorController.importCmykIcc(selectedFile.toString())
+            }
+        }
     }
 
     // 1. 当前显示器 ICC 与广色域防过饱和 3D LUT 校准
@@ -95,7 +114,7 @@ ColumnLayout {
             text: "导入 ICC..."
             variant: "primary"
             compact: true
-            onClicked: cmykIccDialog.open()
+            onClicked: colorTab.openCmykIccDialog()
         }
 
         MButton {

@@ -1,4 +1,4 @@
-// PreferencesAboutTab.qml — 偏好设置：关于 MiaoPic（版本、GitHub 链接、GPL-3.0 开源协议与自动/手动版本更新）
+// PreferencesAboutTab.qml — 偏好设置：面向用户的精简关于页（版本、国内镜像/官方更新源、每日自动检查、项目链接与开源协议）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -12,13 +12,13 @@ ColumnLayout {
 
     readonly property string updateBadgeLabel: {
         const st = UpdateController.status
-        if (st === "checking") return "正在检查…"
-        if (st === "available") return "发现 v" + UpdateController.latestVersion
-        if (st === "downloading") return "正在下载…"
-        if (st === "downloaded") return "更新已就绪"
-        if (st === "up_to_date") return "已是最新版本"
+        if (st === "checking") return "检查中…"
+        if (st === "available") return "有新版本 v" + UpdateController.latestVersion
+        if (st === "downloading") return "下载中…"
+        if (st === "downloaded") return "已下载，待安装"
+        if (st === "up_to_date") return "已是最新"
         if (st === "error") return "检查失败"
-        return "GitHub Releases"
+        return ""
     }
 
     readonly property color updateBadgeDotColor: {
@@ -30,12 +30,18 @@ ColumnLayout {
         return Theme.textMuted
     }
 
-    // ═══════════════════════ 1. 品牌与版本摘要卡 ═══════════════════════
+    readonly property string updateSourceHint: {
+        if (UpdateController.updateSource === "mirror") return "优先通过国内镜像检查并下载更新"
+        if (UpdateController.updateSource === "official") return "仅直接连接 GitHub 官方源"
+        return "自动选择可用线路，下载优先国内镜像加速"
+    }
+
+    // ═══════════════════════ 1. 品牌与当前版本 ═══════════════════════
     Rectangle {
         Layout.fillWidth: true
         Layout.topMargin: 6
         Layout.bottomMargin: 8
-        implicitHeight: heroRow.implicitHeight + 28
+        implicitHeight: heroRow.implicitHeight + 26
         radius: Theme.radiusCard
         antialiasing: true
         color: Theme.bgSurfaceSubtle
@@ -53,12 +59,11 @@ ColumnLayout {
             }
             spacing: 14
 
-            // 应用高分图标
             Rectangle {
                 Layout.alignment: Qt.AlignVCenter
-                implicitWidth: 52
-                implicitHeight: 52
-                radius: 13
+                implicitWidth: 48
+                implicitHeight: 48
+                radius: 12
                 antialiasing: true
                 color: Theme.bgCard
                 border.width: 1
@@ -66,8 +71,8 @@ ColumnLayout {
 
                 Image {
                     anchors.centerIn: parent
-                    width: 40
-                    height: 40
+                    width: 36
+                    height: 36
                     source: "qrc:/qt/qml/MiaoPic/icons/app-icon-64.png"
                     sourceSize.width: 64
                     sourceSize.height: 64
@@ -76,7 +81,6 @@ ColumnLayout {
                 }
             }
 
-            // 软件名称、版本号与平台简介
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
@@ -106,25 +110,16 @@ ColumnLayout {
 
                 MText {
                     Layout.fillWidth: true
-                    text: "本地优先的视觉素材管理与自由白板工具"
+                    text: "视觉素材管理与灵感白板"
                     color: Theme.textSecondary
                     fontSize: Theme.fontSizeXs
-                    elideRight: true
-                }
-
-                MText {
-                    Layout.fillWidth: true
-                    text: UpdateController.platformSummary
-                    color: Theme.textMuted
-                    fontFamily: Theme.fontMono
-                    fontSize: Theme.fontSize2xs
                     elideRight: true
                 }
             }
 
             MButton {
                 Layout.alignment: Qt.AlignVCenter
-                text: "复制信息"
+                text: "复制版本信息"
                 variant: "ghost"
                 compact: true
                 pill: true
@@ -133,15 +128,16 @@ ColumnLayout {
         }
     }
 
-    // ═══════════════════════ 2. 版本更新（GitHub Releases） ═══════════════════════
+    // ═══════════════════════ 2. 版本更新 ═══════════════════════
     MSettingsRow {
-        title: "版本更新"
-        description: "从 GitHub 获取最新发行版 · 上次检查：" + UpdateController.lastCheckedLabel
+        title: "检查更新"
+        description: "上次检查：" + UpdateController.lastCheckedLabel
 
         RowLayout {
             spacing: 8
 
             MPill {
+                visible: aboutTab.updateBadgeLabel.length > 0
                 label: aboutTab.updateBadgeLabel
                 dotColor: aboutTab.updateBadgeDotColor
                 active: UpdateController.updateAvailable || UpdateController.status === "downloaded"
@@ -163,15 +159,14 @@ ColumnLayout {
             ColumnLayout {
                 Layout.fillWidth: true
                 visible: UpdateController.updateAvailable
-                    || UpdateController.status === "error"
-                    || (UpdateController.status === "up_to_date" && !UpdateController.hasRelease)
+                    || (UpdateController.status === "error" && UpdateController.errorMessage.length > 0)
                 spacing: 8
 
-                // 错误提示卡（网络不可达 / GitHub 限流 / 下载异常）
+                // 错误提示卡
                 Rectangle {
                     visible: UpdateController.status === "error" && UpdateController.errorMessage.length > 0
                     Layout.fillWidth: true
-                    implicitHeight: errRow.implicitHeight + 18
+                    implicitHeight: errRow.implicitHeight + 16
                     radius: Theme.radiusSm
                     color: Theme.dangerSoft
                     border.width: 1
@@ -196,7 +191,7 @@ ColumnLayout {
                             wrap: true
                         }
                         MButton {
-                            text: "前往 Releases"
+                            text: "手动下载"
                             variant: "ghost"
                             compact: true
                             pill: true
@@ -205,35 +200,11 @@ ColumnLayout {
                     }
                 }
 
-                // 仓库尚无 Release 时的温和说明
-                Rectangle {
-                    visible: UpdateController.status === "up_to_date" && !UpdateController.hasRelease
-                    Layout.fillWidth: true
-                    implicitHeight: noRelTxt.implicitHeight + 16
-                    radius: Theme.radiusSm
-                    color: Theme.bgSurfaceSubtle
-
-                    MText {
-                        id: noRelTxt
-                        anchors {
-                            left: parent.left
-                            right: parent.right
-                            verticalCenter: parent.verticalCenter
-                            leftMargin: 12
-                            rightMargin: 12
-                        }
-                        text: "GitHub 仓库当前尚未发布更高版本的发行包，您正在使用 v" + UpdateController.appVersion + "。"
-                        color: Theme.textMuted
-                        fontSize: Theme.fontSizeXs
-                        wrap: true
-                    }
-                }
-
-                // 发现新版本详情与手动下载/安装卡片
+                // 发现新版本卡片
                 Rectangle {
                     visible: UpdateController.updateAvailable
                     Layout.fillWidth: true
-                    implicitHeight: relCol.implicitHeight + 24
+                    implicitHeight: relCol.implicitHeight + 22
                     radius: Theme.radiusCard
                     antialiasing: true
                     color: Theme.bgSurfaceSubtle
@@ -277,11 +248,11 @@ ColumnLayout {
                             }
                         }
 
-                        // 更新日志预览区（超长可滚动）
+                        // 更新说明
                         Rectangle {
                             visible: UpdateController.releaseNotes.length > 0
                             Layout.fillWidth: true
-                            implicitHeight: Math.min(132, notesText.implicitHeight + 16)
+                            implicitHeight: Math.min(128, notesText.implicitHeight + 16)
                             radius: Theme.radiusSm
                             color: Theme.bgCard
                             border.width: 1
@@ -320,7 +291,7 @@ ColumnLayout {
                                     Layout.fillWidth: true
                                     text: UpdateController.assetName.length > 0
                                         ? ("正在下载 " + UpdateController.assetName)
-                                        : "正在下载更新包…"
+                                        : "正在下载安装包…"
                                     color: Theme.textBody
                                     fontSize: Theme.fontSizeXs
                                     elideRight: true
@@ -353,14 +324,14 @@ ColumnLayout {
                             }
                         }
 
-                        // 手动更新动作行
+                        // 操作按钮
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
 
                             MButton {
                                 visible: UpdateController.status === "downloaded"
-                                text: UpdateController.assetIsInstaller ? "立即安装并重启" : "打开更新包目录"
+                                text: UpdateController.assetIsInstaller ? "立即安装并重启" : "打开安装包目录"
                                 variant: "primary"
                                 compact: true
                                 pill: true
@@ -369,7 +340,7 @@ ColumnLayout {
 
                             MButton {
                                 visible: !UpdateController.downloading && UpdateController.status !== "downloaded"
-                                text: UpdateController.assetDownloadUrl.length > 0 ? "下载更新" : "前往 GitHub 下载"
+                                text: UpdateController.assetDownloadUrl.length > 0 ? "下载更新" : "前往下载"
                                 variant: "primary"
                                 compact: true
                                 pill: true
@@ -386,7 +357,7 @@ ColumnLayout {
                             }
 
                             MButton {
-                                text: "打开发布页"
+                                text: "查看详情"
                                 variant: "ghost"
                                 compact: true
                                 pill: true
@@ -401,10 +372,10 @@ ColumnLayout {
         ]
     }
 
-    // ═══════════════════════ 3. 自动检查更新开关 ═══════════════════════
+    // ═══════════════════════ 3. 自动检查与更新源 ═══════════════════════
     MSettingsRow {
         title: "自动检查更新"
-        description: "应用启动后在后台静默查询 GitHub 是否有新版本，仅发现新版本时提醒"
+        description: "每天最多自动检查一次，有新版本时提醒"
 
         MToggleSwitch {
             objectName: "autoCheckUpdateSwitch"
@@ -413,61 +384,61 @@ ColumnLayout {
         }
     }
 
-    // ═══════════════════════ 4. GitHub 项目与社区链接 ═══════════════════════
     MSettingsRow {
-        title: "GitHub 开源仓库"
-        description: UpdateController.repoUrl
+        title: "更新源"
+        description: aboutTab.updateSourceHint
+
+        MOptionChipsRow {
+            objectName: "updateSourceChips"
+            model: [
+                { id: "auto",     label: "自动" },
+                { id: "mirror",   label: "国内镜像" },
+                { id: "official", label: "GitHub 官方" }
+            ]
+            currentValue: UpdateController.updateSource
+            onSelected: (v) => { UpdateController.updateSource = String(v) }
+        }
+    }
+
+    // ═══════════════════════ 4. 项目主页与反馈 ═══════════════════════
+    MSettingsRow {
+        title: "项目主页"
+        description: "GitHub · 查看源码、历史版本或提交反馈"
 
         RowLayout {
             spacing: 6
 
             MButton {
-                text: "复制链接"
-                variant: "ghost"
-                compact: true
-                pill: true
-                onClicked: AppShellController.copyText(UpdateController.repoUrl, "已复制 GitHub 仓库地址")
-            }
-
-            MButton {
-                text: "打开主页"
+                text: "GitHub 主页"
                 variant: "default"
                 compact: true
                 pill: true
                 onClicked: UpdateController.openRepoUrl()
             }
-        }
 
-        footer: [
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-
-                MButton {
-                    text: "发行版本 (Releases)"
-                    variant: "ghost"
-                    compact: true
-                    pill: true
-                    onClicked: UpdateController.openReleasesUrl()
-                }
-
-                MButton {
-                    text: "问题反馈 (Issues)"
-                    variant: "ghost"
-                    compact: true
-                    pill: true
-                    onClicked: UpdateController.openIssuesUrl()
-                }
-
-                Item { Layout.fillWidth: true }
+            MButton {
+                text: "历史版本"
+                variant: "ghost"
+                compact: true
+                pill: true
+                onClicked: UpdateController.openReleasesUrl()
             }
-        ]
+
+            MButton {
+                text: "反馈问题"
+                variant: "ghost"
+                compact: true
+                pill: true
+                onClicked: UpdateController.openIssuesUrl()
+            }
+        }
     }
 
-    // ═══════════════════════ 5. 开源协议与第三方致谢 ═══════════════════════
+    // ═══════════════════════ 5. 开源协议 ═══════════════════════
     MSettingsRow {
+        showDivider: false
         title: "开源协议"
-        description: UpdateController.licenseName + " · 自由软件，按原样提供，不附带任何明示或默示担保"
+        description: "遵循 GPL-3.0 开源协议免费提供"
 
         RowLayout {
             spacing: 6
@@ -487,19 +458,6 @@ ColumnLayout {
                 pill: true
                 onClicked: UpdateController.openThirdPartyNotices()
             }
-        }
-    }
-
-    // ═══════════════════════ 6. 核心引擎与版权声明 ═══════════════════════
-    MSettingsRow {
-        showDivider: false
-        title: "核心组件与排版引擎"
-        description: "Rust FFI v" + UpdateController.ffiVersion + " · " + AppShellController.textEngineSummary
-
-        MPill {
-            label: "GPL-3.0"
-            monospace: true
-            interactive: false
         }
     }
 }

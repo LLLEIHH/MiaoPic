@@ -1,7 +1,8 @@
-// GlassFolderCard.qml — Atelier 精装画册透视文件夹卡片（三联/双联/单帧自适应画片扇 + 建筑缎面磨砂前袋 + 真实解析底影）
+// GlassFolderCard.qml — Atelier 精装画册透视文件夹卡片（三联/双联/单帧自适应画片扇 + 8px 亚克力磨砂前袋 + 真实解析底影）
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Effects
 import MiaoPic
 
 Item {
@@ -32,8 +33,19 @@ Item {
     readonly property real frontY: Math.round(124 * s)
     readonly property real frontH: Math.max(2, folderBottom - frontY)
     readonly property real frontBotRadius: Math.min(24 * s, stageW * 0.13, frontH * 0.32)
-    readonly property int blurTexW: Math.max(24, Math.round(stageW * 0.5))
-    readonly property int blurTexH: Math.max(24, Math.round(frontH * 0.5))
+    // 上沿外扩 16px 安全留白捕捉探出袋口的画片，让 8px 亚克力柔焦自然渗透至玻璃顶沿且零边缘拉伸
+    readonly property real capturePadTop: Math.min(frontY, 16.0)
+    readonly property real capturePadBot: Math.min(Math.max(0, stageH - (frontY + frontH)), 8.0)
+    readonly property real captureY: frontY - capturePadTop
+    readonly property real captureH: Math.max(2, frontH + capturePadTop + capturePadBot)
+    readonly property vector4d captureUvRect: Qt.vector4d(
+        0.0,
+        capturePadTop / captureH,
+        1.0,
+        frontH / captureH
+    )
+    readonly property int blurTexW: Math.max(24, Math.round(stageW * Theme.glassCaptureScale))
+    readonly property int blurTexH: Math.max(24, Math.round(captureH * Theme.glassCaptureScale))
 
     implicitWidth: AppShellController.folderIconSize
     implicitHeight: stageH
@@ -480,7 +492,7 @@ Item {
             }
         }
 
-        // Layer 3: 前景建筑缎面磨砂玻璃袋（静止/滚动零 FBO 开销；仅单个卡片悬停过渡 185ms 实时折射）
+        // Layer 3: 前景 8px Fluent 亚克力磨砂玻璃袋（静止/滚动零 FBO 重绘；仅单个卡片悬停过渡 185ms 实时折射）
         Item {
             id: frontGlassFlap
             x: 0
@@ -489,22 +501,88 @@ Item {
             height: card.frontH
             z: 6
 
-            // 懒加载前景抓拍 FBO：滚出视口或关闭磨砂时立即销毁释放显存与 D3D11 资源池
+            // 懒加载 8px 连续高斯亚克力管线：滚出视口或关闭磨砂时立即销毁释放显存与 D3D11 资源池
             Loader {
                 id: frontBackdropLoader
                 anchors.fill: parent
                 active: card.blurOn
                 onLoaded: card.scheduleStaticBackdrop(true)
                 sourceComponent: Component {
-                    ShaderEffectSource {
+                    Item {
+                        id: folderBlurPipe
                         anchors.fill: parent
-                        sourceItem: behindGlassContainer
-                        live: card.canCaptureNow && card.hoverTransitioning
-                        hideSource: false
-                        sourceRect: Qt.rect(0, card.frontY, card.stageW, card.frontH)
-                        textureSize: Qt.size(card.blurTexW, card.blurTexH)
-                        smooth: true
-                        visible: false
+
+                        readonly property bool liveCapture: card.canCaptureNow && card.hoverTransitioning
+                        readonly property alias blurTexture: folderAcrylicSource
+
+                        function scheduleUpdate(): void {
+                            folderBackdropCapture.scheduleUpdate()
+                            folderAcrylicSource.scheduleUpdate()
+                            if (!folderBlurPipe.liveCapture) {
+                                folderBlurRelayTimer.restart()
+                                folderBlurSettleTimer.restart()
+                            }
+                        }
+
+                        Timer {
+                            id: folderBlurRelayTimer
+                            interval: 16
+                            repeat: false
+                            onTriggered: if (card.blurOn) folderAcrylicSource.scheduleUpdate()
+                        }
+                        Timer {
+                            id: folderBlurSettleTimer
+                            interval: 48
+                            repeat: false
+                            onTriggered: if (card.blurOn) folderAcrylicSource.scheduleUpdate()
+                        }
+
+                        // 阶段 A：0.5× 抓拍前袋与上沿安全留白区域
+                        ShaderEffectSource {
+                            id: folderBackdropCapture
+                            x: 0
+                            y: 0
+                            width: card.blurTexW
+                            height: card.blurTexH
+                            sourceItem: behindGlassContainer
+                            live: folderBlurPipe.liveCapture
+                            hideSource: false
+                            sourceRect: Qt.rect(0, card.captureY, card.stageW, card.captureH)
+                            textureSize: Qt.size(card.blurTexW, card.blurTexH)
+                            smooth: true
+                            visible: false
+                        }
+
+                        // 阶段 B：真可分离多级高斯金字塔柔焦（0.5× 下 blurMax=24 等效屏幕 8px 亚克力模糊，零格子伪影）
+                        MultiEffect {
+                            id: folderBlurEffect
+                            x: 0
+                            y: 0
+                            width: card.blurTexW
+                            height: card.blurTexH
+                            source: folderBackdropCapture
+                            autoPaddingEnabled: false
+                            blurEnabled: true
+                            blurMax: Math.max(16, Math.round(Theme.folderGlassBlurMax * Theme.glassCaptureScale))
+                            blur: Theme.folderGlassBlurStrength
+                            blurMultiplier: Theme.folderGlassBlurMultiplier
+                            saturation: Theme.glassSaturation
+                        }
+
+                        // 阶段 C：1:1 对齐柔焦纹理，供 folder_glass_front.frag 单次采样合成
+                        ShaderEffectSource {
+                            id: folderAcrylicSource
+                            x: 0
+                            y: 0
+                            width: card.blurTexW
+                            height: card.blurTexH
+                            sourceItem: folderBlurEffect
+                            hideSource: true
+                            live: folderBlurPipe.liveCapture
+                            smooth: true
+                            textureSize: Qt.size(card.blurTexW, card.blurTexH)
+                            visible: false
+                        }
                     }
                 }
             }
@@ -512,17 +590,16 @@ Item {
             ShaderEffect {
                 anchors.fill: parent
                 visible: card.atlasReady && width > 2 && height > 2
-                property var backdropSource: (card.blurOn && frontBackdropLoader.item) ? frontBackdropLoader.item : (card.atlasReady ? card.effectiveAtlas.frontMaskTex : null)
+                property var backdropSource: (card.blurOn && frontBackdropLoader.item) ? frontBackdropLoader.item.blurTexture : (card.atlasReady ? card.effectiveAtlas.frontMaskTex : null)
                 property var maskSource: card.atlasReady ? card.effectiveAtlas.frontMaskTex : null
                 property var overlaySource: card.atlasReady ? card.effectiveAtlas.frontOverlayTex : null
                 property real blurEnabled: (card.blurOn && frontBackdropLoader.item) ? 1.0 : 0.0
                 property real darkMode: card.dark ? 1.0 : 0.0
                 property real hoverAmount: card.hoverProgress
-                property real texelX: 1.0 / card.blurTexW
-                property real texelY: 1.0 / card.blurTexH
-                property real itemWidth: width
-                property real itemHeight: height
+                property real luminosityOpacity: Theme.folderGlassLuminosity
+                property real vibrancy: Theme.glassVibrancy
                 property real hasFolderTint: card.hasFolderColor ? 1.0 : 0.0
+                property vector4d uvRect: card.captureUvRect
                 property color folderTintColor: card.parsedFolderColor
                 fragmentShader: "qrc:/qt/qml/MiaoPic/shaders/folder_glass_front.frag.qsb"
             }

@@ -369,6 +369,7 @@ Item {
                 activeTab: host.preferencesModalTab
                 open: preferencesModalLoader.shown
                 backdropSource: host.backdropSource
+                onTabSelected: (tabId) => { host.preferencesModalTab = tabId }
                 onClosed: host.preferencesModalOpen = false
             }
         }

@@ -1,4 +1,4 @@
-// PreferencesSearchTab.qml — 偏好设置：Omni-Bar 搜索指令与语法速查（支持分类筛选、关键词搜索与点击复制示例）
+// PreferencesSearchTab.qml — 偏好设置：面向用户的精简搜索指令速查（点击示例即复制，零逐项 Popup/SVG 开销）
 pragma ComponentBehavior: Bound
 
 import QtQuick
@@ -9,103 +9,103 @@ ColumnLayout {
     id: searchTab
 
     property string filterQuery: ""
-    property string activeCategory: "all" // "all" | "syntax" | "basic" | "ai" | "exif" | "smart"
+    property string activeCategory: "all" // "all" | "basic" | "syntax" | "ai" | "exif" | "smart"
 
     readonly property var categoryOptions: [
         { id: "all",    label: "全部" },
-        { id: "syntax", label: "作用域与语法" },
-        { id: "basic",  label: "基础属性" },
-        { id: "ai",     label: "AI 参数" },
-        { id: "exif",   label: "相机 EXIF" },
-        { id: "smart",  label: "视觉与扩展" }
+        { id: "basic",  label: "基础筛选" },
+        { id: "syntax", label: "范围与组合" },
+        { id: "ai",     label: "AI 生图" },
+        { id: "exif",   label: "相机参数" },
+        { id: "smart",  label: "识图与扩展" }
     ]
 
     readonly property var operatorCards: [
-        { op: "=",     label: "等于 / 包含", hint: "逗号分隔为 OR" },
-        { op: "+",     label: "大于",        hint: "星级与元数据含边界" },
-        { op: "-",     label: "小于 / 最近", hint: "日期如 D-7d" },
-        { op: "!",     label: "排除",        hint: "如 F!GIF / C!红" },
-        { op: "~",     label: "数值区间",    hint: "如 W=1000~2000" },
-        { op: "\"\"",  label: "精确词组",    hint: "双引号含空格短语" }
+        { op: "=",    label: "等于 / 多选", hint: "逗号隔开多个值" },
+        { op: "+",    label: "大于",        hint: "如 W+2000" },
+        { op: "-",    label: "小于 / 最近", hint: "如 D-7d" },
+        { op: "!",    label: "排除",        hint: "如 F!GIF" },
+        { op: "~",    label: "范围",        hint: "如 1000~2000" },
+        { op: "\"\"", label: "精确短语",    hint: "包含空格的词" }
     ]
 
     readonly property var directiveGroups: [
         {
             id: "scope",
             category: "syntax",
-            title: "搜索作用域前缀",
+            title: "搜索范围",
             items: [
-                { token: "默认",  title: "当前目录树", desc: "不加前缀时，检索当前文件夹及全部子文件夹", examples: ["海报", "\"concept art\""] },
-                { token: "A/",    title: "整个素材库", desc: "跨目录检索整个素材库（可紧贴或空格后接条件）", examples: ["A/W+2000", "A/ 赛博朋克"] },
-                { token: "./",    title: "仅当前层",   desc: "只检索当前文件夹直接包含的素材，不含子目录", examples: ["./F=PNG", "./*+4"] },
-                { token: "B/",    title: "白板范围",   desc: "仅检索已放入白板的素材，并同步匹配白板文字便签", examples: ["B/构图", "B/C=暖黄"] }
+                { token: "默认", title: "当前文件夹", desc: "搜当前文件夹及子文件夹", examples: ["海报", "\"concept art\""] },
+                { token: "A/",   title: "全部素材",   desc: "在整个素材库中搜索", examples: ["A/W+2000", "A/赛博朋克"] },
+                { token: "./",   title: "仅当前层",   desc: "只搜当前文件夹，不含子文件夹", examples: ["./F=PNG", "./*+4"] },
+                { token: "B/",   title: "白板素材",   desc: "只搜已加入白板的图片与便签", examples: ["B/构图", "B/C=暖黄"] }
             ]
         },
         {
             id: "basic",
             category: "basic",
-            title: "基础属性与画廊筛选",
+            title: "基础筛选",
             items: [
-                { token: "W",   title: "图像宽度",   desc: "按像素宽度筛选，支持区间与简写 W1000~2000", examples: ["W+2000", "W=1000~2000"] },
-                { token: "H",   title: "图像高度",   desc: "按像素高度筛选，支持 = + - ! ~ 操作符", examples: ["H+1080", "H=720~2160"] },
-                { token: "R",   title: "宽高比",     desc: "支持 16:9 比例或小数；R+1.5 筛横图，R-0.8 筛竖图", examples: ["R=16:9", "R+1.5"] },
-                { token: "S",   title: "文件体积",   desc: "支持 K / M / G 单位（1024 进制），无单位按字节", examples: ["S+5M", "S=500K~10M"] },
-                { token: "F",   title: "文件格式",   desc: "支持逗号多选与别名自动展开（JPG/TIFF/HEIC/PSD/RAW）", examples: ["F=PNG,PSD", "F!GIF"] },
-                { token: "T",   title: "标签筛选",   desc: "按标签名匹配，逗号分隔为 OR，输入 T= 自动联想", examples: ["T=人物,插画", "T!草稿"] },
-                { token: "*",   title: "星级评分",   desc: "0–5 星精确、范围或排除筛选（+ / - 含边界）", examples: ["*=5", "*+4", "*=3~5"] },
-                { token: "C",   title: "主色调",     desc: "支持中英文色名或 #HEX 色值，按视觉色差由近到远排序", examples: ["C=暖黄", "C=#2350D2", "C!红"] },
-                { token: "D",   title: "导入日期",   desc: "支持相对天数 d/w/m（D-7d 最近 7 天）与绝对日期 YYYYMMDD", examples: ["D-7d", "D=7d~30d", "D+20260101"] },
-                { token: "HDR", title: "HDR 动态范围", desc: "筛选 HDR/SDR 或细分格式（PQ / HLG / LINEAR / GAINMAP），也可用 C=HDR", examples: ["HDR=1", "HDR=PQ,HLG"] }
+                { token: "W",   title: "宽度",     desc: "按图片像素宽度筛选", examples: ["W+2000", "W=1000~2000"] },
+                { token: "H",   title: "高度",     desc: "按图片像素高度筛选", examples: ["H+1080", "H=720~2160"] },
+                { token: "R",   title: "宽高比",   desc: "比例或小数；+1.5 横图，-0.8 竖图", examples: ["R=16:9", "R+1.5"] },
+                { token: "S",   title: "文件大小", desc: "支持 K / M / G 单位", examples: ["S+5M", "S=500K~10M"] },
+                { token: "F",   title: "格式",     desc: "按文件格式筛选，支持逗号多选", examples: ["F=PNG,PSD", "F!GIF"] },
+                { token: "T",   title: "标签",     desc: "按标签筛选，输入 T= 自动提示", examples: ["T=人物,插画", "T!草稿"] },
+                { token: "*",   title: "评分",     desc: "按 0–5 星评分筛选", examples: ["*=5", "*+4", "*=3~5"] },
+                { token: "C",   title: "颜色",     desc: "输入颜色名或色号，按相近度排序", examples: ["C=暖黄", "C=#2350D2", "C!红"] },
+                { token: "D",   title: "导入时间", desc: "最近天数 d/w/m 或具体日期", examples: ["D-7d", "D=7d~30d", "D+20260101"] },
+                { token: "HDR", title: "HDR 图片", desc: "筛选高动态范围图片", examples: ["HDR=1", "HDR=PQ,HLG"] }
             ]
         },
         {
             id: "ai",
             category: "ai",
-            title: "AI 生成参数检索",
+            title: "AI 生图参数",
             items: [
-                { token: "MODEL",   title: "基础模型", desc: "按 AI 生图底模名称模糊匹配，支持逗号多选与 ! 排除", examples: ["MODEL=flux", "MODEL=sdxl,flux"] },
-                { token: "GEN",     title: "生成工具", desc: "按工作流来源筛选（comfyui / a1111 / novelai / midjourney）", examples: ["GEN=comfyui", "GEN!a1111"] },
-                { token: "LORA",    title: "LoRA 模型", desc: "检索使用了指定 LoRA 的作品，支持逗号多选与排除", examples: ["LORA=ghibli", "LORA!detail"] },
-                { token: "STEPS",   title: "采样步数", desc: "按采样步数精确、阈值或区间筛选", examples: ["STEPS+20", "STEPS=20~35"] },
-                { token: "CFG",     title: "引导系数", desc: "按 CFG Scale 数值或区间筛选", examples: ["CFG=7", "CFG=4~8"] },
-                { token: "SAMPLER", title: "采样器",   desc: "按采样器名称筛选（如 euler / dpmpp / uni_pc）", examples: ["SAMPLER=euler", "SAMPLER=dpmpp"] },
-                { token: "SEED",    title: "随机种子", desc: "按生成种子精确或子串检索同源出图", examples: ["SEED=998877"] }
+                { token: "MODEL",   title: "模型",     desc: "按生图底模名称筛选", examples: ["MODEL=flux", "MODEL=sdxl,flux"] },
+                { token: "GEN",     title: "生图工具", desc: "如 ComfyUI、A1111、Midjourney", examples: ["GEN=comfyui", "GEN!a1111"] },
+                { token: "LORA",    title: "LoRA",     desc: "按使用的 LoRA 名称筛选", examples: ["LORA=ghibli", "LORA!detail"] },
+                { token: "STEPS",   title: "步数",     desc: "按采样步数筛选", examples: ["STEPS+20", "STEPS=20~35"] },
+                { token: "CFG",     title: "引导值",   desc: "按 CFG 数值筛选", examples: ["CFG=7", "CFG=4~8"] },
+                { token: "SAMPLER", title: "采样器",   desc: "按采样器名称筛选", examples: ["SAMPLER=euler", "SAMPLER=dpmpp"] },
+                { token: "SEED",    title: "种子",     desc: "查找相同随机种子的出图", examples: ["SEED=998877"] }
             ]
         },
         {
             id: "exif",
             category: "exif",
-            title: "相机 EXIF 拍摄参数",
+            title: "相机参数",
             items: [
-                { token: "CAMERA",   title: "相机机身", desc: "按品牌或机身型号筛选（如 SONY / Canon / Fujifilm）", examples: ["CAMERA=SONY", "CAMERA=ILCE-7M4"] },
-                { token: "LENS",     title: "镜头型号", desc: "按镜头品牌或焦段标识筛选", examples: ["LENS=50mm", "LENS=24-70"] },
-                { token: "ISO",      title: "感光度",   desc: "按 ISO 数值、上限或区间筛选", examples: ["ISO+800", "ISO=100~800"] },
-                { token: "APERTURE", title: "光圈值",   desc: "支持数字或 f/ 写法（如 APERTURE-2.8 筛大光圈）", examples: ["APERTURE-2.8", "APERTURE=1.4~4"] },
-                { token: "FOCAL",    title: "拍摄焦距", desc: "按等效/物理焦距（mm）精确或区间筛选", examples: ["FOCAL=50mm", "FOCAL=24~70"] },
-                { token: "SHUTTER",  title: "快门速度", desc: "支持分数（1/500）与秒数（0.5s），数值越小快门越快", examples: ["SHUTTER-1/500", "SHUTTER=1/1000~1/60"] }
+                { token: "CAMERA",   title: "相机",   desc: "按品牌或机身型号筛选", examples: ["CAMERA=SONY", "CAMERA=ILCE-7M4"] },
+                { token: "LENS",     title: "镜头",   desc: "按镜头型号或焦段筛选", examples: ["LENS=50mm", "LENS=24-70"] },
+                { token: "ISO",      title: "感光度", desc: "按 ISO 数值筛选", examples: ["ISO+800", "ISO=100~800"] },
+                { token: "APERTURE", title: "光圈",   desc: "数值越小光圈越大", examples: ["APERTURE-2.8", "APERTURE=1.4~4"] },
+                { token: "FOCAL",    title: "焦距",   desc: "按拍摄焦距（mm）筛选", examples: ["FOCAL=50mm", "FOCAL=24~70"] },
+                { token: "SHUTTER",  title: "快门",   desc: "支持分数或秒数", examples: ["SHUTTER-1/500", "SHUTTER=1/1000~1/60"] }
             ]
         },
         {
             id: "smart",
             category: "smart",
-            title: "视觉搜图、图内文字与扩展",
+            title: "识图与扩展",
             items: [
-                { token: "?",      title: "自然语言视觉搜图", desc: "以英文 ? 或中文 ？ 开头描述画面并按回车搜索，可与前面指令胶囊联合过滤", examples: ["?雨夜霓虹街头", "?warm sunset portrait"] },
-                { token: "OCR",    title: "图内文字检索",     desc: "检索海报、截图与参考图中已提取的 OCR 文字内容", examples: ["OCR=新品发布", "OCR!水印"] },
-                { token: "SRC",    title: "来源与版权溯源",   desc: "按素材溯源分类筛选：ai / commercial / ref / unknown", examples: ["SRC=ai", "SRC=commercial"] },
-                { token: "META:",  title: "插件扩展元数据",   desc: "通用格式 META:<键><操作符><值>，自动识别文本与数值区间", examples: ["META:ext.tier=premium", "META:ext.score+20"] },
-                { token: "Ctrl+V", title: "剪贴板以图搜图",   desc: "搜索栏获得焦点时直接粘贴图片或图片文件，立即执行视觉相似搜图", examples: [] }
+                { token: "?",      title: "描述找图", desc: "以 ? 开头描述画面，按回车搜图", examples: ["?雨夜霓虹街头", "?日落人像"] },
+                { token: "OCR",    title: "图内文字", desc: "搜索图片中识别出的文字", examples: ["OCR=新品发布", "OCR!水印"] },
+                { token: "SRC",    title: "素材来源", desc: "按来源筛选：ai、commercial、ref", examples: ["SRC=ai", "SRC=commercial"] },
+                { token: "META:",  title: "插件字段", desc: "按插件附加信息筛选", examples: ["META:ext.tier=premium"] },
+                { token: "Ctrl+V", title: "粘贴搜图", desc: "在搜索栏直接粘贴图片查找相似图", examples: [] }
             ]
         },
         {
             id: "combos",
             category: "syntax",
-            title: "常用组合示例（点击复制）",
+            title: "常用组合",
             items: [
-                { token: "精选大图", title: "全库高分高清参考图", desc: "宽度 > 2000px、PNG 或 JPG 格式且评分 ≥ 4 星", examples: ["A/W+2000 F=PNG,JPG *+4"] },
-                { token: "暖色近作", title: "近 30 天暖色系横图", desc: "近一个月导入、主色调偏暖黄且画幅偏横版", examples: ["A/C=暖黄 D-30d R+1.5"] },
-                { token: "AI 工作流", title: "ComfyUI Flux 高步数作品", desc: "按生成工具、底模与采样步数组合定位作品", examples: ["A/GEN=comfyui MODEL=flux STEPS+20"] },
-                { token: "摄影人像", title: "大光圈中焦实拍原片", desc: "焦距 50~85mm、光圈 ≤ f/2.8 且排除 AI 来源", examples: ["A/FOCAL=50~85 APERTURE-2.8 SRC!ai"] }
+                { token: "精选大图", title: "全库高分大图", desc: "宽度 > 2000、PNG/JPG 且 4 星以上", examples: ["A/W+2000 F=PNG,JPG *+4"] },
+                { token: "暖色横图", title: "近期暖色横图", desc: "近 30 天导入的暖黄色横版图片", examples: ["A/C=暖黄 D-30d R+1.5"] },
+                { token: "AI 作品",  title: "ComfyUI Flux", desc: "ComfyUI 生成、Flux 模型、20 步以上", examples: ["A/GEN=comfyui MODEL=flux STEPS+20"] },
+                { token: "人像实拍", title: "大光圈人像",   desc: "50–85mm、光圈 ≤ 2.8 且排除 AI", examples: ["A/FOCAL=50~85 APERTURE-2.8 SRC!ai"] }
             ]
         }
     ]
@@ -139,7 +139,6 @@ ColumnLayout {
             }
         }
 
-        // 动态附加当前已安装插件注册的自定义搜索字段
         const pluginFields = PluginController.searchFields || []
         if (pluginFields.length > 0 && (cat === "all" || cat === "smart")) {
             const pItems = []
@@ -157,37 +156,31 @@ ColumnLayout {
                 pItems.push({ token: fk, title: lbl, desc: hint, examples: [sample] })
             }
             if (pItems.length > 0) {
-                result.push({ id: "plugin-fields", title: "已安装插件扩展字段", items: pItems })
+                result.push({ id: "plugin-fields", title: "插件扩展字段", items: pItems })
             }
         }
 
         return result
     }
 
-    spacing: 12
+    spacing: 10
 
-    // 顶部搜索筛选条
-    RowLayout {
+    // 顶部筛选条
+    MTextField {
+        id: directiveSearchField
+        objectName: "searchGuideFilterInput"
         Layout.fillWidth: true
-        Layout.minimumWidth: 0
-        spacing: 8
-
-        MTextField {
-            id: directiveSearchField
-            objectName: "searchGuideFilterInput"
-            Layout.fillWidth: true
-            fieldHeight: 32
-            radius: 16
-            leadingIconName: "search"
-            clearable: true
-            placeholder: "搜索指令、字段名或示例（如 C= / MODEL / 16:9）…"
-            bgColor: Theme.bgInput
-            focusBgColor: Theme.bgInputFocus
-            borderColor: Theme.borderSubtle
-            focusBorderColor: Theme.accent
-            onEdited: (txt) => { searchTab.filterQuery = txt }
-            onCleared: searchTab.filterQuery = ""
-        }
+        fieldHeight: 32
+        radius: 16
+        leadingIconName: "search"
+        clearable: true
+        placeholder: "搜索指令或示例，如 W+2000、暖黄…"
+        bgColor: Theme.bgInput
+        focusBgColor: Theme.bgInputFocus
+        borderColor: Theme.borderSubtle
+        focusBorderColor: Theme.accent
+        onEdited: (txt) => { searchTab.filterQuery = txt }
+        onCleared: searchTab.filterQuery = ""
     }
 
     // 分类筛选胶囊条
@@ -205,13 +198,13 @@ ColumnLayout {
         Item { Layout.fillWidth: true }
     }
 
-    // 通用运算符速查卡（全部或语法分类下未搜索时展示）
+    // 常用符号速查卡
     Rectangle {
         visible: (searchTab.activeCategory === "all" || searchTab.activeCategory === "syntax")
             && searchTab.filterQuery.trim().length === 0
         Layout.fillWidth: true
         Layout.minimumWidth: 0
-        implicitHeight: opCardCol.implicitHeight + 24
+        implicitHeight: opCardCol.implicitHeight + 20
         radius: Theme.radiusCard
         antialiasing: true
         color: Theme.bgSurfaceSubtle
@@ -220,22 +213,22 @@ ColumnLayout {
 
         ColumnLayout {
             id: opCardCol
-            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
-            spacing: 10
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 10 }
+            spacing: 8
 
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
 
                 MText {
-                    text: "通用运算符与组合规则"
+                    text: "常用符号"
                     color: Theme.textPrimary
                     fontSize: Theme.fontSizeSm
                     fontWeight: Theme.weightEmphasis
                 }
                 Item { Layout.fillWidth: true }
                 MText {
-                    text: "点击任意示例可复制"
+                    text: "输入指令按空格生效 · 点击示例可复制"
                     color: Theme.textMuted
                     fontSize: Theme.fontSizeXs
                 }
@@ -245,7 +238,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 columns: 3
                 columnSpacing: 8
-                rowSpacing: 8
+                rowSpacing: 6
 
                 Repeater {
                     model: searchTab.operatorCards
@@ -254,13 +247,13 @@ ColumnLayout {
                         required property var modelData
                         Layout.fillWidth: true
                         Layout.preferredWidth: 1
-                        implicitHeight: opRow.implicitHeight + 12
+                        implicitHeight: opRow.implicitHeight + 10
                         radius: Theme.radiusSm
                         color: Theme.bgChip
 
                         RowLayout {
                             id: opRow
-                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 9; rightMargin: 8 }
+                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 8; rightMargin: 8 }
                             spacing: 7
 
                             Rectangle {
@@ -308,14 +301,6 @@ ColumnLayout {
                     }
                 }
             }
-
-            MText {
-                Layout.fillWidth: true
-                text: "在顶部搜索栏输入指令后按空格即转为筛选胶囊；多个条件默认按 AND 联合过滤，指令内的逗号多值为 OR，大小写不敏感。"
-                color: Theme.textMuted
-                fontSize: Theme.fontSizeXs
-                wrap: true
-            }
         }
     }
 
@@ -327,12 +312,11 @@ ColumnLayout {
             required property var modelData
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            spacing: 4
+            spacing: 2
 
-            // 分组标题栏（与快捷键页保持一致节奏）
             RowLayout {
                 Layout.fillWidth: true
-                Layout.topMargin: 12
+                Layout.topMargin: 10
                 Layout.bottomMargin: 4
                 Layout.leftMargin: 2
                 spacing: 8
@@ -342,13 +326,6 @@ ColumnLayout {
                     color: Theme.textSecondary
                     fontSize: Theme.fontSizeXs
                     fontWeight: Theme.weightEmphasis
-                }
-                MText {
-                    text: String(grpCol.modelData.items.length) + " 项"
-                    color: Theme.textMuted
-                    fontSize: Theme.fontSizeXs
-                    fontFamily: Theme.fontMono
-                    tabularNums: true
                 }
                 Rectangle {
                     Layout.fillWidth: true
@@ -366,11 +343,10 @@ ColumnLayout {
 
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    implicitHeight: Math.max(48, rowInner.implicitHeight + 16)
+                    implicitHeight: Math.max(42, rowInner.implicitHeight + 12)
                     radius: Theme.radiusSm
                     antialiasing: true
                     color: rowHover.hovered ? Theme.bgHover : "transparent"
-                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
 
                     HoverHandler { id: rowHover }
 
@@ -380,16 +356,15 @@ ColumnLayout {
                             left: parent.left
                             right: parent.right
                             verticalCenter: parent.verticalCenter
-                            leftMargin: 10
-                            rightMargin: 10
+                            leftMargin: 8
+                            rightMargin: 8
                         }
-                        spacing: 12
+                        spacing: 10
 
-                        // 固定宽度语法标识牌
+                        // 指令标识
                         Rectangle {
-                            Layout.alignment: Qt.AlignTop
-                            Layout.topMargin: 2
-                            Layout.preferredWidth: 78
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.preferredWidth: 74
                             implicitHeight: 24
                             radius: Theme.radiusXs
                             color: Theme.bgChip
@@ -409,11 +384,11 @@ ColumnLayout {
                             }
                         }
 
-                        // 中间：标题 + 简明用法说明
+                        // 标题 + 简短说明
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.minimumWidth: 0
-                            spacing: 2
+                            spacing: 1
 
                             MText {
                                 Layout.fillWidth: true
@@ -431,69 +406,49 @@ ColumnLayout {
                                 fontSize: Theme.fontSizeXs
                                 wrap: true
                             }
+                        }
 
-                            // 可点击复制的指令示例胶囊
-                            Flow {
-                                visible: cmdRow.examples.length > 0
-                                Layout.fillWidth: true
-                                Layout.topMargin: 4
-                                spacing: 6
+                        // 右侧可点击复制的轻量示例胶囊（无逐项 Tooltip/SVG ShaderEffect，极速实例化）
+                        Flow {
+                            visible: cmdRow.examples.length > 0
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.maximumWidth: 240
+                            layoutDirection: Qt.RightToLeft
+                            spacing: 5
 
-                                Repeater {
-                                    model: cmdRow.examples
-                                    delegate: Rectangle {
-                                        id: exChip
-                                        required property string modelData
-                                        implicitWidth: exChipRow.implicitWidth + 14
-                                        implicitHeight: 22
-                                        radius: 11
-                                        antialiasing: true
-                                        color: exMouse.pressed
-                                            ? Theme.accentRing
-                                            : (exMouse.containsMouse ? Theme.accentSoft : Theme.bgChip)
-                                        border.width: 1
-                                        border.color: exMouse.containsMouse ? Theme.accentRing : Theme.borderSubtle
-                                        scale: exMouse.pressed ? 0.96 : 1.0
-                                        Behavior on color { ColorAnimation { duration: Theme.animMicro } }
-                                        Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
-                                        Behavior on scale { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+                            Repeater {
+                                model: cmdRow.examples
+                                delegate: Rectangle {
+                                    id: exChip
+                                    required property string modelData
+                                    implicitWidth: exLbl.implicitWidth + 14
+                                    implicitHeight: 22
+                                    radius: 11
+                                    antialiasing: true
+                                    color: exMouse.pressed
+                                        ? Theme.accentRing
+                                        : (exMouse.containsMouse ? Theme.accentSoft : Theme.bgChip)
+                                    border.width: 1
+                                    border.color: exMouse.containsMouse ? Theme.accentRing : Theme.borderSubtle
 
-                                        RowLayout {
-                                            id: exChipRow
-                                            anchors.centerIn: parent
-                                            spacing: 4
+                                    MText {
+                                        id: exLbl
+                                        anchors.centerIn: parent
+                                        text: exChip.modelData
+                                        color: exMouse.containsMouse ? Theme.accentText : Theme.textBody
+                                        fontFamily: Theme.fontMono
+                                        fontSize: Theme.fontSize2xs
+                                    }
 
-                                            MText {
-                                                Layout.alignment: Qt.AlignVCenter
-                                                text: exChip.modelData
-                                                color: exMouse.containsMouse ? Theme.accentText : Theme.textBody
-                                                fontFamily: Theme.fontMono
-                                                fontSize: Theme.fontSize2xs
-                                            }
-                                            MIcon {
-                                                Layout.alignment: Qt.AlignVCenter
-                                                name: "copy"
-                                                size: 10
-                                                color: exMouse.containsMouse ? Theme.accentText : Theme.textMuted
-                                                opacity: exMouse.containsMouse ? 1.0 : 0.65
-                                            }
-                                        }
-
-                                        MouseArea {
-                                            id: exMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: AppShellController.copyText(
-                                                exChip.modelData,
-                                                "已复制搜索指令：" + exChip.modelData
-                                            )
-                                        }
-
-                                        MTooltip {
-                                            visible: exMouse.containsMouse
-                                            text: "点击复制到剪贴板"
-                                        }
+                                    MouseArea {
+                                        id: exMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: AppShellController.copyText(
+                                            exChip.modelData,
+                                            "已复制：" + exChip.modelData
+                                        )
                                     }
                                 }
                             }
@@ -508,11 +463,11 @@ ColumnLayout {
     Item {
         Layout.fillWidth: true
         visible: searchTab.filteredGroups.length === 0
-        implicitHeight: 84
+        implicitHeight: 72
 
         MText {
             anchors.centerIn: parent
-            text: "未找到匹配的搜索指令"
+            text: "未找到匹配的指令"
             color: Theme.textMuted
             fontSize: Theme.fontSizeSm
         }
