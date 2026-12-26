@@ -29,6 +29,7 @@
 #include "platform/DisplayTierProbe.h"
 #include "platform/FontLoader.h"
 #include "platform/HdrDisplayMonitor.h"
+#include "platform/SystemTrayHelper.h"
 
 namespace {
 
@@ -609,6 +610,108 @@ private slots:
 
             ctrl2.resetUiDefaults();
             QCOMPARE(ctrl2.iconStyle(), QStringLiteral("outline"));
+        }
+    }
+
+    void closeToTrayPersistenceAndWindowLifecycle() {
+        QTemporaryDir cfgDir;
+        QVERIFY(cfgDir.isValid());
+
+        // 1) 配置持久化与恢复默认校验
+        {
+            miaopic::AppShellController ctrl(nullptr);
+            ctrl.initialize(cfgDir.path());
+            QVERIFY(!ctrl.closeToTray());
+
+            QSignalSpy spy(&ctrl, &miaopic::AppShellController::closeToTrayChanged);
+            ctrl.setCloseToTray(true);
+            QVERIFY(ctrl.closeToTray());
+            QCOMPARE(spy.count(), 1);
+            ctrl.setCloseToTray(true);
+            QCOMPARE(spy.count(), 1);
+            ctrl.saveState();
+        }
+        {
+            miaopic::AppShellController ctrl2(nullptr);
+            ctrl2.initialize(cfgDir.path());
+            QVERIFY(ctrl2.closeToTray());
+            ctrl2.resetUiDefaults();
+            QVERIFY(!ctrl2.closeToTray());
+        }
+
+        // 2) 窗口隐藏到托盘、恢复与系统关机放行状态机校验
+        QQuickWindow win;
+        win.resize(960, 640);
+        win.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&win, 3000));
+
+        miaopic::AppShellController ctrl(nullptr);
+        ctrl.initialize(cfgDir.path());
+        ctrl.setTraySupportOverrideForTest(true);
+        ctrl.attachWindow(&win);
+
+        QVERIFY(ctrl.traySupported());
+        QVERIFY(!ctrl.closeToTray());
+        QVERIFY(!ctrl.trayActive());
+        QVERIFY(!ctrl.shouldHideToTrayOnClose());
+        QVERIFY(QGuiApplication::quitOnLastWindowClosed());
+
+        // 开启「关闭到托盘」后，托盘激活且关闭主窗口会被拦截为隐藏
+        ctrl.setCloseToTray(true);
+        QVERIFY(ctrl.trayActive());
+        QVERIFY(ctrl.shouldHideToTrayOnClose());
+        QVERIFY(!QGuiApplication::quitOnLastWindowClosed());
+
+        // 隐藏到托盘并校验窗口隐藏与保持后台存活
+        ctrl.hideMainWindowToTray(true);
+        QVERIFY(ctrl.hiddenInTray());
+        QVERIFY(!win.isVisible());
+        QVERIFY(!QGuiApplication::quitOnLastWindowClosed());
+
+        // 通过 raiseMainWindow() / 托盘激活恢复主窗口
+        ctrl.raiseMainWindow();
+        QVERIFY(!ctrl.hiddenInTray());
+        QVERIFY(win.isVisible());
+
+        // 隐藏在托盘时若外部关闭「关闭到托盘」开关，必须自动恢复窗口并卸载托盘
+        ctrl.hideMainWindowToTray(false);
+        QVERIFY(ctrl.hiddenInTray());
+        QVERIFY(!win.isVisible());
+        ctrl.setCloseToTray(false);
+        QVERIFY(!ctrl.hiddenInTray());
+        QVERIFY(win.isVisible());
+        QVERIFY(!ctrl.trayActive());
+        QVERIFY(!ctrl.shouldHideToTrayOnClose());
+        QVERIFY(QGuiApplication::quitOnLastWindowClosed());
+
+        // 模拟系统关机/注销时放行关闭（不再拦截为隐藏到托盘）
+        ctrl.setCloseToTray(true);
+        QVERIFY(ctrl.shouldHideToTrayOnClose());
+        ctrl.prepareForSystemShutdown();
+        QVERIFY(!ctrl.shouldHideToTrayOnClose());
+        QVERIFY(!ctrl.trayActive());
+        QVERIFY(QGuiApplication::quitOnLastWindowClosed());
+
+        ctrl.attachWindow(nullptr);
+        QVERIFY(QGuiApplication::quitOnLastWindowClosed());
+    }
+
+    void nativeSystemTrayLifecycleMatchesPlatform() {
+        miaopic::SystemTrayHelper tray;
+        QVERIFY(!tray.isVisible());
+
+        if (miaopic::SystemTrayHelper::isPlatformSupported()) {
+            tray.setToolTip(QStringLiteral("MiaoPic 喵图（测试）"));
+            tray.setDarkMode(true);
+            tray.setVisible(true);
+            QVERIFY(tray.isVisible());
+            tray.setDarkMode(false);
+            tray.setToolTip(QStringLiteral("MiaoPic 喵图"));
+            tray.setVisible(false);
+            QVERIFY(!tray.isVisible());
+        } else {
+            tray.setVisible(true);
+            QVERIFY(!tray.isVisible());
         }
     }
 

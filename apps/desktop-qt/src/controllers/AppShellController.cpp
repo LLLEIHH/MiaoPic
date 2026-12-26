@@ -47,14 +47,42 @@ QVector<QRectF> parseInteractiveRectList(const QVariantList& rects) {
     return parsed;
 }
 
-void raiseAndActivateWindow(QQuickWindow* win) {
+void raiseAndActivateWindow(QQuickWindow* win, bool restoreMaximized = false) {
     if (win == nullptr) return;
-    if (win->visibility() == QWindow::Minimized || win->windowStates().testFlag(Qt::WindowMinimized)) {
+#ifdef Q_OS_WIN
+    const bool isWinPlatform =
+        QGuiApplication::platformName().compare(QStringLiteral("windows"), Qt::CaseInsensitive) ==
+        0;
+    HWND hwnd = isWinPlatform ? reinterpret_cast<HWND>(win->winId()) : nullptr;
+#endif
+    if (!win->isVisible()) {
+        if (restoreMaximized) {
+            win->showMaximized();
+        } else {
+            win->show();
+        }
+    } else if (win->visibility() == QWindow::Minimized ||
+               win->windowStates().testFlag(Qt::WindowMinimized)) {
+#ifdef Q_OS_WIN
+        if (hwnd != nullptr && IsIconic(hwnd) != FALSE) {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            win->showNormal();
+        }
+#else
         win->showNormal();
+#endif
     }
-    win->show();
     win->raise();
     win->requestActivate();
+#ifdef Q_OS_WIN
+    if (isWinPlatform) {
+        hwnd = reinterpret_cast<HWND>(win->winId());
+        if (hwnd != nullptr) {
+            SetForegroundWindow(hwnd);
+        }
+    }
+#endif
 }
 
 bool isTextInputItem(const QQuickItem* item) {
@@ -90,7 +118,11 @@ bool probeSystemReducedMotion() noexcept {
 }  // namespace
 
 AppShellController::AppShellController(QObject* parent)
-    : QObject(parent), m_frameless(this), m_boardFrameless(this), m_saveDebounceTimer(this) {
+    : QObject(parent),
+      m_frameless(this),
+      m_boardFrameless(this),
+      m_tray(this),
+      m_saveDebounceTimer(this) {
     m_saveDebounceTimer.setSingleShot(true);
     m_saveDebounceTimer.setInterval(450);
     connect(&m_saveDebounceTimer, &QTimer::timeout, this, [this]() {
@@ -114,6 +146,19 @@ AppShellController::AppShellController(QObject* parent)
             [this]() { blurActiveTextInputIn(m_boardWindow); });
     connect(&m_boardFrameless, &FramelessWindowHelper::backdropBlurActiveChanged, this,
             &AppShellController::boardWindowGlassActiveChanged);
+    connect(&m_tray, &SystemTrayHelper::activateRequested, this,
+            &AppShellController::restoreMainWindowFromTray);
+    connect(&m_tray, &SystemTrayHelper::hideWindowRequested, this,
+            [this]() { hideMainWindowToTray(false); });
+    connect(&m_tray, &SystemTrayHelper::openPreferencesRequested, this, [this]() {
+        restoreMainWindowFromTray();
+        emit openPreferencesRequested(QStringLiteral("appearance"));
+    });
+    connect(&m_tray, &SystemTrayHelper::quitRequested, this, &AppShellController::quitApplication);
+    connect(&m_tray, &SystemTrayHelper::sessionEnding, this, [this]() {
+        prepareForSystemShutdown();
+        quitApplication();
+    });
     if (auto* hints = QGuiApplication::styleHints()) {
         connect(hints, &QStyleHints::colorSchemeChanged, this, [this]() {
             if (m_themeMode == QStringLiteral("system")) {
@@ -149,6 +194,11 @@ AppShellController::~AppShellController() {
     m_saveDebounceTimer.stop();
     if (m_saveDirty) {
         saveState();
+    }
+    m_tray.setVisible(false);
+    if (m_managedQuitOnLastWindow && QCoreApplication::instance() != nullptr) {
+        QGuiApplication::setQuitOnLastWindowClosed(true);
+        m_managedQuitOnLastWindow = false;
     }
     attachBoardWindow(nullptr);
     if (m_window) {
@@ -203,6 +253,9 @@ void AppShellController::attachWindow(QQuickWindow* window) {
         }
     };
     if (m_window) {
+        m_quitting = false;
+        m_hiddenInTray = false;
+        m_wasMaximizedBeforeTray = false;
         m_window->installEventFilter(this);
         connect(m_window, &QWindow::windowStateChanged, this,
                 &AppShellController::windowStateChanged);
@@ -214,12 +267,25 @@ void AppShellController::attachWindow(QQuickWindow* window) {
         m_frameless.setDarkMode(isDarkTheme());
         m_frameless.setBackdropBlurEnabled(m_glassBlurEnabled);
         m_frameless.attach(m_window);
+        syncSystemTray();
     } else {
+        m_hiddenInTray = false;
+        m_wasMaximizedBeforeTray = false;
+        m_tray.setVisible(false);
+        if (m_trayActive) {
+            m_trayActive = false;
+            emit trayStateChanged();
+        }
+        if (m_managedQuitOnLastWindow && QCoreApplication::instance() != nullptr) {
+            QGuiApplication::setQuitOnLastWindowClosed(true);
+            m_managedQuitOnLastWindow = false;
+        }
         m_frameless.detach();
     }
     emit windowStateChanged();
     emit windowDprChanged();
     emit windowGlassActiveChanged();
+    emit hiddenInTrayChanged();
 }
 
 void AppShellController::setFontFamilies(const QString& uiFamily, const QString& monoFamily,
@@ -327,6 +393,7 @@ void AppShellController::resetUiDefaults() {
     setThumbDiskQuotaMb(4096);
     setSyncThumbsToLibrary(false);
     setIndexedDropPolicy(QStringLiteral("ask"));
+    setCloseToTray(false);
     if (!m_shortcutOverrides.isEmpty()) {
         m_shortcutOverrides.clear();
         ++m_shortcutRevision;
@@ -442,6 +509,7 @@ void AppShellController::syncPlatformTheme() {
     const bool dark = isDarkTheme();
     m_frameless.setDarkMode(dark);
     m_boardFrameless.setDarkMode(dark);
+    m_tray.setDarkMode(dark);
 }
 
 void AppShellController::syncPlatformBackdrop() {
@@ -482,6 +550,170 @@ void AppShellController::setActiveViewMode(const QString& mode) {
     setPersisted(m_activeViewMode,
                  PropUtil::normalizeChoice(mode, {"grid", "adaptive"}, QStringLiteral("masonry")),
                  &AppShellController::activeViewModeChanged);
+}
+
+bool AppShellController::traySupported() const noexcept {
+    if (m_systemTrayDisabled) return false;
+    if (m_traySupportOverrideForTest.has_value()) return *m_traySupportOverrideForTest;
+    return SystemTrayHelper::isPlatformSupported();
+}
+
+void AppShellController::setCloseToTray(bool enabled) {
+    if (m_closeToTray == enabled) return;
+    m_closeToTray = enabled;
+    if (!m_closeToTray && m_hiddenInTray) {
+        restoreMainWindowFromTray();
+    }
+    syncSystemTray();
+    emit closeToTrayChanged();
+    scheduleSaveState();
+}
+
+void AppShellController::setSystemTrayDisabled(bool disabled) {
+    if (m_systemTrayDisabled == disabled) return;
+    m_systemTrayDisabled = disabled;
+    syncSystemTray();
+    emit trayStateChanged();
+}
+
+void AppShellController::setTraySupportOverrideForTest(std::optional<bool> supported) {
+    m_traySupportOverrideForTest = supported;
+    syncSystemTray();
+    emit trayStateChanged();
+}
+
+void AppShellController::prepareForSystemShutdown() {
+    m_quitting = true;
+    if (m_hiddenInTray) {
+        m_hiddenInTray = false;
+        emit hiddenInTrayChanged();
+    }
+    syncSystemTray();
+}
+
+bool AppShellController::shouldHideToTrayOnClose() const noexcept {
+    return !m_quitting && m_closeToTray && m_trayActive && m_window != nullptr;
+}
+
+void AppShellController::hideMainWindowToTray(bool fromCloseAction) {
+    if (m_window == nullptr || m_quitting) return;
+    if (!m_trayActive) {
+        syncSystemTray();
+        if (!m_trayActive) return;
+    }
+
+    m_wasMaximizedBeforeTray = windowMaximized();
+    if (m_shortcutRecording) {
+        setShortcutRecording(false);
+        emit shortcutRecordCancelled();
+    }
+    blurActiveTextInput();
+
+    if (!m_hiddenInTray) {
+        m_hiddenInTray = true;
+        emit hiddenInTrayChanged();
+    }
+    syncQuitOnLastWindowClosed();
+    m_window->hide();
+
+    if (fromCloseAction && !m_trayHintShown && m_tray.isVisible()) {
+        m_trayHintShown = true;
+        m_tray.showMessage(QStringLiteral("MiaoPic 喵图"),
+                           QStringLiteral("已隐藏到系统托盘，点击托盘图标可重新打开，右键可退出。"));
+    }
+}
+
+void AppShellController::restoreMainWindowFromTray() {
+    if (m_window == nullptr) return;
+    const bool wasHidden = m_hiddenInTray || !m_window->isVisible();
+    const bool restoreMax = m_wasMaximizedBeforeTray;
+    if (m_hiddenInTray) {
+        m_hiddenInTray = false;
+        emit hiddenInTrayChanged();
+    }
+    m_wasMaximizedBeforeTray = false;
+    raiseAndActivateWindow(m_window, wasHidden && restoreMax);
+    syncSystemTray();
+    emit windowStateChanged();
+}
+
+void AppShellController::notifyMainWindowClosing() {
+    m_quitting = true;
+    if (m_hiddenInTray) {
+        m_hiddenInTray = false;
+        emit hiddenInTrayChanged();
+    }
+    const bool wasManagedKeepAlive =
+        m_managedQuitOnLastWindow && !QGuiApplication::quitOnLastWindowClosed();
+    syncSystemTray();
+    if (wasManagedKeepAlive) {
+        if (auto* app = QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(app, "quit", Qt::QueuedConnection);
+        }
+    }
+}
+
+void AppShellController::quitApplication() {
+    if (m_quitting) return;
+    m_quitting = true;
+    if (m_hiddenInTray) {
+        m_hiddenInTray = false;
+        emit hiddenInTrayChanged();
+    }
+    syncSystemTray();
+    emit appQuitRequested();
+    setBoardDetached(false);
+    if (m_window && m_window->isVisible()) {
+        m_window->close();
+    }
+    if (auto* app = QCoreApplication::instance()) {
+        QGuiApplication::setQuitOnLastWindowClosed(true);
+        m_managedQuitOnLastWindow = false;
+        QMetaObject::invokeMethod(app, "quit", Qt::QueuedConnection);
+    }
+}
+
+void AppShellController::syncSystemTray() {
+    const bool wantTray =
+        !m_quitting && !m_systemTrayDisabled && (m_closeToTray || m_hiddenInTray) &&
+        m_window != nullptr;
+
+    if (m_traySupportOverrideForTest.has_value()) {
+        m_tray.setVisible(false);
+        const bool active = wantTray && *m_traySupportOverrideForTest;
+        if (m_trayActive != active) {
+            m_trayActive = active;
+            emit trayStateChanged();
+        }
+        syncQuitOnLastWindowClosed();
+        return;
+    }
+
+    if (wantTray && SystemTrayHelper::isPlatformSupported()) {
+        m_tray.setDarkMode(isDarkTheme());
+        m_tray.setToolTip(QStringLiteral("MiaoPic 喵图"));
+        m_tray.setMainWindowVisibleProvider([this]() {
+            return m_window != nullptr && m_window->isVisible() && !m_hiddenInTray;
+        });
+        m_tray.setVisible(true);
+    } else {
+        m_tray.setVisible(false);
+    }
+
+    const bool active = m_tray.isVisible();
+    if (m_trayActive != active) {
+        m_trayActive = active;
+        emit trayStateChanged();
+    }
+    syncQuitOnLastWindowClosed();
+}
+
+void AppShellController::syncQuitOnLastWindowClosed() {
+    if (QCoreApplication::instance() == nullptr) return;
+    if (!m_window && !m_managedQuitOnLastWindow) return;
+    const bool keepAlive = !m_quitting && (m_hiddenInTray || (m_closeToTray && m_trayActive));
+    m_managedQuitOnLastWindow = true;
+    QGuiApplication::setQuitOnLastWindowClosed(!keepAlive);
 }
 
 void AppShellController::refreshTextEngineSummary() {
@@ -580,6 +812,11 @@ bool AppShellController::startWindowMove() {
 }
 
 void AppShellController::raiseMainWindow() {
+    if (m_window == nullptr) return;
+    if (m_hiddenInTray || !m_window->isVisible()) {
+        restoreMainWindowFromTray();
+        return;
+    }
     raiseAndActivateWindow(m_window);
 }
 
@@ -921,6 +1158,7 @@ void AppShellController::loadState() {
     m_thumbDiskQuotaMb = iVal("thumbDiskQuotaMb", 4096, 512, 65536);
     m_syncThumbsToLibrary = bVal("syncThumbsToLibrary", false);
     m_indexedDropPolicy = choice("indexedDropPolicy", {"move", "reference"}, "ask");
+    m_closeToTray = bVal("closeToTray", false);
     m_boardWindowAlwaysOnTop = bVal("boardWindowAlwaysOnTop", false);
     const QJsonValue bxVal = obj.value(QStringLiteral("boardWindowX"));
     const QJsonValue byVal = obj.value(QStringLiteral("boardWindowY"));
@@ -987,6 +1225,7 @@ void AppShellController::saveState() const {
             {QStringLiteral("thumbDiskQuotaMb"), m_thumbDiskQuotaMb},
             {QStringLiteral("syncThumbsToLibrary"), m_syncThumbsToLibrary},
             {QStringLiteral("indexedDropPolicy"), m_indexedDropPolicy},
+            {QStringLiteral("closeToTray"), m_closeToTray},
             {QStringLiteral("activeViewMode"), m_activeViewMode},
             {QStringLiteral("galleryColumns"), m_galleryColumns},
             {QStringLiteral("boardWindowAlwaysOnTop"), m_boardWindowAlwaysOnTop},

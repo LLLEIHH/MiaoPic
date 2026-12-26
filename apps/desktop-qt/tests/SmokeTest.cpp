@@ -380,6 +380,13 @@ int main(int argc, char* argv[]) {
                                                                   "missing in appearance tab";
                                                     prefsOk = false;
                                                 }
+                                                auto* traySwitch = loadedItem->findChild<QQuickItem*>(
+                                                    QStringLiteral("closeToTraySwitch"));
+                                                if (traySwitch == nullptr) {
+                                                    qWarning() << "[Smoke Prefs] closeToTraySwitch "
+                                                                  "missing in appearance tab";
+                                                    prefsOk = false;
+                                                }
                                             }
                                         }
                                         // 校验全量 104 个实心彩色图标目录、实时风格切换与 Qt SVG 渲染就绪状态

@@ -416,7 +416,6 @@ ColumnLayout {
 
     // 6. 详情面板形态
     MSettingsRow {
-        showDivider: false
         title: "详情面板 (" + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleInspector) + ")"
         MOptionChipsRow {
             model: [
@@ -425,6 +424,21 @@ ColumnLayout {
             ]
             currentValue: AppShellController.inspectorPinned
             onSelected: (v) => { AppShellController.inspectorPinned = Boolean(v) }
+        }
+    }
+
+    // 7. 关闭窗口时最小化到系统托盘
+    MSettingsRow {
+        showDivider: false
+        title: "关闭到托盘"
+        description: AppShellController.traySupported
+            ? "点击关闭按钮时隐藏至系统托盘并在后台运行，右键托盘图标可退出"
+            : "当前运行环境不支持系统托盘"
+        MToggleSwitch {
+            objectName: "closeToTraySwitch"
+            enabled: AppShellController.traySupported
+            checked: AppShellController.closeToTray
+            onToggled: (next) => { AppShellController.closeToTray = next }
         }
     }
 }

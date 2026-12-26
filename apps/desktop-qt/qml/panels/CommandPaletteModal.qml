@@ -69,7 +69,8 @@ MGlassSplitModal {
             list.push({ id: "sync", icon: "sync", title: "多设备同步", meta: "", badge: "同步", kw: "NAS 共享 目录" })
         }
         list.push({ id: "plugins", icon: "plugins", title: "插件管理", meta: "", badge: "插件", kw: "扩展 编解码" })
-        list.push({ id: "preferences", icon: "settings", title: "偏好设置", meta: "", badge: "设置", kw: "外观 画廊 色彩 AI 快捷键" })
+        list.push({ id: "preferences", icon: "settings", title: "偏好设置", meta: "", badge: "设置", kw: "外观 画廊 色彩 AI 快捷键 托盘 关闭" })
+        list.push({ id: "quitApp", icon: "close", title: "退出 MiaoPic", meta: "", badge: "应用", kw: "退出 关闭 结束 托盘 quit exit" })
         list.push({ id: "resetFilters", icon: "refresh", title: "重置全部筛选", meta: "", badge: "重置", kw: "清空 搜索 标签" })
         if (libOpen) {
             list.push({ id: "section:orphans", icon: "orphans", title: "未分类", meta: String(LibraryController.countOrphans), badge: "视图", kw: "未分组 孤儿" })

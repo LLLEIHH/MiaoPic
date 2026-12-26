@@ -13,9 +13,12 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <optional>
+
 #include "controllers/ControllerCommon.h"
 #include "platform/DisplayTierProbe.h"
 #include "platform/FramelessWindowHelper.h"
+#include "platform/SystemTrayHelper.h"
 
 namespace miaopic {
 
@@ -89,6 +92,10 @@ class AppShellController : public QObject {
     Q_PROPERTY(bool boardWindowMaximized READ boardWindowMaximized NOTIFY boardWindowStateChanged)
     Q_PROPERTY(bool boardWindowMaxHovered READ boardWindowMaxHovered NOTIFY boardWindowMaxHoveredChanged)
     Q_PROPERTY(double boardWindowDpr READ boardWindowDpr NOTIFY boardWindowDprChanged)
+    Q_PROPERTY(bool closeToTray READ closeToTray WRITE setCloseToTray NOTIFY closeToTrayChanged)
+    Q_PROPERTY(bool traySupported READ traySupported NOTIFY trayStateChanged)
+    Q_PROPERTY(bool trayActive READ trayActive NOTIFY trayStateChanged)
+    Q_PROPERTY(bool hiddenInTray READ hiddenInTray NOTIFY hiddenInTrayChanged)
 
 public:
     static constexpr double kMinSidebarWidth = 168.0;
@@ -150,6 +157,10 @@ public:
     void setActivePage(const QString& page);
     void setActiveViewMode(const QString& mode);
     void setGalleryColumns(int c) { setPersisted(m_galleryColumns, std::clamp(c, kMinGalleryColumns, kMaxGalleryColumns), &AppShellController::galleryColumnsChanged); }
+    void setCloseToTray(bool enabled);
+    void setSystemTrayDisabled(bool disabled);
+    void setTraySupportOverrideForTest(std::optional<bool> supported);
+    void prepareForSystemShutdown();
     void refreshTextEngineSummary();
 
     /// 立即落盘当前 UI 状态（供侧栏拖拽松手或测试调用）。
@@ -190,6 +201,11 @@ public:
     Q_INVOKABLE void toggleMaximizeWindow();
     Q_INVOKABLE bool startWindowMove();
     Q_INVOKABLE void closeWindow() { if (m_window) m_window->close(); }
+    Q_INVOKABLE bool shouldHideToTrayOnClose() const noexcept;
+    Q_INVOKABLE void hideMainWindowToTray(bool fromCloseAction = true);
+    Q_INVOKABLE void restoreMainWindowFromTray();
+    Q_INVOKABLE void notifyMainWindowClosing();
+    Q_INVOKABLE void quitApplication();
     Q_INVOKABLE void raiseMainWindow();
     Q_INVOKABLE void setTitleBarHeight(double h) { m_frameless.setTitleBarHeight(h); }
     Q_INVOKABLE void setMaximizeButtonRect(double x, double y, double w, double h) { m_frameless.setMaximizeButtonRect(QRectF(x, y, w, h)); }
@@ -283,6 +299,10 @@ public:
         return m_boardFrameless.isMaximizeHovered();
     }
     [[nodiscard]] double boardWindowDpr() const noexcept;
+    [[nodiscard]] bool closeToTray() const noexcept { return m_closeToTray; }
+    [[nodiscard]] bool traySupported() const noexcept;
+    [[nodiscard]] bool trayActive() const noexcept { return m_trayActive; }
+    [[nodiscard]] bool hiddenInTray() const noexcept { return m_hiddenInTray; }
 
 signals:
     void sidebarChanged();
@@ -328,6 +348,11 @@ signals:
     void boardWindowStateChanged();
     void boardWindowMaxHoveredChanged();
     void boardWindowDprChanged();
+    void closeToTrayChanged();
+    void trayStateChanged();
+    void hiddenInTrayChanged();
+    void openPreferencesRequested(const QString& tabId);
+    void appQuitRequested();
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -341,6 +366,8 @@ private:
     void scheduleSaveState();
     void syncPlatformTheme();
     void syncPlatformBackdrop();
+    void syncSystemTray();
+    void syncQuitOnLastWindowClosed();
     void applyBoardAlwaysOnTopNative();
     void blurActiveTextInput();
     void blurActiveTextInputIn(QQuickWindow* targetWin);
@@ -348,6 +375,7 @@ private:
 
     FramelessWindowHelper m_frameless;
     FramelessWindowHelper m_boardFrameless;
+    SystemTrayHelper m_tray;
     QPointer<QQuickWindow> m_window;
     QPointer<QScreen> m_connectedScreen;
     QPointer<QQuickWindow> m_boardWindow;
@@ -406,6 +434,15 @@ private:
     int m_boardWinY = 0;
     int m_boardWinWidth = kDefaultBoardWindowWidth;
     int m_boardWinHeight = kDefaultBoardWindowHeight;
+    bool m_closeToTray = false;
+    bool m_systemTrayDisabled = false;
+    bool m_trayActive = false;
+    bool m_hiddenInTray = false;
+    bool m_wasMaximizedBeforeTray = false;
+    bool m_trayHintShown = false;
+    bool m_quitting = false;
+    bool m_managedQuitOnLastWindow = false;
+    std::optional<bool> m_traySupportOverrideForTest;
 };
 
 }  // namespace miaopic

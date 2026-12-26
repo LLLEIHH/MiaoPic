@@ -62,11 +62,22 @@ Window {
         })
     }
 
-    onClosing: {
+    function prepareForAppQuit(): void {
         BoardController.flushDirtyPatchSync()
         if (boardWindowLoader.item) boardWindowLoader.item.prepareDockToMain()
         AppShellController.boardDetached = false
         modalsHost.closeAllPopups()
+    }
+
+    onClosing: (close) => {
+        if (AppShellController.shouldHideToTrayOnClose()) {
+            close.accepted = false
+            BoardController.flushDirtyPatchSync()
+            AppShellController.hideMainWindowToTray(true)
+            return
+        }
+        root.prepareForAppQuit()
+        AppShellController.notifyMainWindowClosing()
     }
     onActiveChanged: if (!active) root.boardSpaceHeld = false
 
@@ -160,6 +171,8 @@ Window {
         function onCanvasFocusRequested(): void { shellRoot.forceActiveFocus() }
         function onNavigationBackRequested(): void { if (!lightbox.open && !root.anyModalOpen && root.currentPageIndex === 0) LibraryController.goBack() }
         function onNavigationForwardRequested(): void { if (!lightbox.open && !root.anyModalOpen && root.currentPageIndex === 0) LibraryController.goForward() }
+        function onOpenPreferencesRequested(tabId: string): void { modalsHost.openPreferences(tabId) }
+        function onAppQuitRequested(): void { root.prepareForAppQuit() }
     }
 
     Connections {

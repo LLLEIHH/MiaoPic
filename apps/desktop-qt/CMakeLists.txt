@@ -77,6 +77,8 @@ add_library(miaopic_providers STATIC
     src/platform/FontLoader.cpp
     src/platform/FramelessWindowHelper.h
     src/platform/FramelessWindowHelper.cpp
+    src/platform/SystemTrayHelper.h
+    src/platform/SystemTrayHelper.cpp
     src/rendering/HdrRhiHelpers.h
     src/rendering/HdrUniformMath.h
     src/rendering/SGMaterialBase.h
@@ -103,7 +105,7 @@ target_link_libraries(miaopic_providers PUBLIC
 )
 
 if(WIN32)
-    target_link_libraries(miaopic_providers PUBLIC dwmapi gdi32 user32 comctl32 dxgi)
+    target_link_libraries(miaopic_providers PUBLIC dwmapi gdi32 user32 comctl32 dxgi shell32)
 endif()
 
 if(MSVC)

@@ -11,6 +11,9 @@
 #include <QQmlApplicationEngine>
 #include <QQuickWindow>
 #include <QScreen>
+#ifndef QT_NO_SESSIONMANAGER
+#include <QSessionManager>
+#endif
 #include <QThreadPool>
 
 #include <algorithm>
@@ -94,6 +97,7 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
 
     m_appShellController.setFontFamilies(fonts.uiFamily, fonts.monoFamily,
                                          fonts.usingBundledPrimary, fonts.bundledFileName);
+    m_appShellController.setSystemTrayDisabled(opts.disableSystemTray);
     m_appShellController.initialize(opts.customConfigDir);
     m_appShellController.refreshTextEngineSummary();
 
@@ -142,6 +146,11 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
             [this]() {
                 m_mediaLabController.setFastScrolling(m_appShellController.galleryFastScrolling());
             });
+    connect(&m_appShellController, &AppShellController::hiddenInTrayChanged, this, [this]() {
+        if (m_appShellController.hiddenInTray()) {
+            m_boardController.flushDirtyPatchSync();
+        }
+    });
     connect(&m_libraryController, &LibraryController::libraryStateChanged, this,
             &AppCoordinator::syncThumbConfig);
     connect(&m_libraryController, &LibraryController::rootRelocated, this,
@@ -207,6 +216,11 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
                 }
             });
 
+#ifndef QT_NO_SESSIONMANAGER
+    connect(&app, &QGuiApplication::commitDataRequest, this,
+            [this](QSessionManager&) { m_appShellController.prepareForSystemShutdown(); },
+            Qt::DirectConnection);
+#endif
     connect(&app, &QCoreApplication::aboutToQuit, this, &AppCoordinator::teardown);
 }
 
@@ -352,7 +366,8 @@ void AppCoordinator::teardown() {
     m_boardController.flushDirtyPatchSync();
     m_appShellController.saveState();
 
-    // 3. 静默解绑窗口（HdrDisplayMonitor 解绑时不再触发同步 DXGI 探测）
+    // 3. 静默解绑窗口与托盘图标（HdrDisplayMonitor 解绑时不再触发同步 DXGI 探测）
+    m_appShellController.prepareForSystemShutdown();
     m_hdrDisplayMonitor.attachWindow(nullptr);
     m_appShellController.attachBoardWindow(nullptr);
     m_appShellController.attachWindow(nullptr);

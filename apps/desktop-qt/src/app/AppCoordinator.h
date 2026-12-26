@@ -39,6 +39,7 @@ class AppCoordinator : public QObject {
 public:
     struct Options {
         bool disableBackgroundPregen = false;
+        bool disableSystemTray = false;
         QString customConfigDir;
     };
 

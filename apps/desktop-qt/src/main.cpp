@@ -60,6 +60,7 @@ int main(int argc, char* argv[]) {
     miaopic::AppCoordinator coordinator;
     miaopic::AppCoordinator::Options opts;
     opts.disableBackgroundPregen = healthCheck;
+    opts.disableSystemTray = healthCheck;
     coordinator.initialize(app, fonts, opts);
 
     QQmlApplicationEngine engine;

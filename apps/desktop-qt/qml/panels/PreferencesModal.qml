@@ -27,7 +27,7 @@ MGlassSplitModal {
     })
 
     readonly property var navItems: [
-        { id: "appearance",  icon: "sun",      label: "外观" },
+        { id: "appearance",  icon: "sun",      label: "常规与外观" },
         { id: "browse",      icon: "masonry",  label: "画廊与灯箱" },
         { id: "color",       icon: "palette",  label: "色彩管理" },
         { id: "performance", icon: "cpu",      label: "性能与缓存" },

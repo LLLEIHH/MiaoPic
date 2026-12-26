@@ -424,6 +424,7 @@ Item {
                     else if (act === "sync") host.syncModalOpen = true
                     else if (act === "plugins") host.pluginModalOpen = true
                     else if (act === "preferences") host.openPreferences("appearance")
+                    else if (act === "quitApp") AppShellController.quitApplication()
                     else if (act === "resetFilters") { if (host.lightboxOpen) host.closeLightboxRequested(); host.resetAllFiltersRequested() }
                     else if (act.indexOf("section:") === 0) {
                         const sec = act.substring(8)
