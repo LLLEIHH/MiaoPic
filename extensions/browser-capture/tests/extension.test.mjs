@@ -39,6 +39,7 @@ test("chromium and firefox manifests are valid, aligned, and reference existing 
 
   assert.equal(cm.manifest_version, 3);
   assert.equal(fm.manifest_version, 3);
+  assert.equal(cm.version, "1.0.0");
   assert.equal(cm.version, fm.version);
   assert.equal(cm.background.service_worker, "background.js");
   assert.deepEqual(fm.background.scripts, ["shared/webext.js", "background.js"]);
@@ -537,6 +538,8 @@ test("dist packaging produces chromium and firefox folders and zip archives", ()
   const dist = path.join(EXT_ROOT, "dist");
   const cm = JSON.parse(fs.readFileSync(path.join(dist, "chromium/manifest.json"), "utf8"));
   const fm = JSON.parse(fs.readFileSync(path.join(dist, "firefox/manifest.json"), "utf8"));
+  assert.equal(cm.version, "1.0.0");
+  assert.equal(fm.version, "1.0.0");
   assert.ok(cm.background.service_worker);
   assert.ok(Array.isArray(fm.background.scripts));
   assert.ok(fs.existsSync(path.join(dist, "chromium/shared/theme.js")));
@@ -658,7 +661,7 @@ test("[P1-05] loopback endpoint policy blocks non-loopback pairing codes and out
   };
   const mockChrome = {
     runtime: {
-      getManifest: () => ({ version: "3.1.0" }),
+      getManifest: () => ({ version: "1.0.0" }),
       onInstalled: { addListener: () => {} },
       onStartup: { addListener: () => {} },
       onMessage: {
@@ -813,7 +816,7 @@ test("[P2-28] concurrent 401 capture retries share single auto-pairing and never
   };
   const mockChrome = {
     runtime: {
-      getManifest: () => ({ version: "3.1.0" }),
+      getManifest: () => ({ version: "1.0.0" }),
       onInstalled: { addListener: () => {} },
       onStartup: { addListener: () => {} },
       onMessage: {

@@ -1,4 +1,4 @@
-# MiaoPic 灵感捕获助手（Chrome / Edge / Firefox 跨浏览器扩展 v3.1）
+# MiaoPic 灵感捕获助手（Chrome / Edge / Firefox 跨浏览器扩展 v1.0.0）
 
 零构建依赖的跨浏览器图片采集插件，与本机 MiaoPic 桌面端（`127.0.0.1:47821` + `Ingest Token` 安全鉴权）实时同步文件夹树，支持五种采集方式及 AI 绘图 Prompt 元数据自动提取。
 

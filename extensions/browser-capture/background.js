@@ -49,7 +49,7 @@ if (typeof importScripts === "function" && !globalThis.__MIAOPIC_WEBEXT__) {
         if (m && m.version) return String(m.version);
       }
     } catch {}
-    return "3.1.0";
+    return "1.0.0";
   }
 
   function setPairingSnapshot(status, message, extra) {

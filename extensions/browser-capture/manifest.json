@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MiaoPic 灵感捕获助手",
-  "version": "3.1.0",
+  "version": "1.0.0",
   "description": "跨浏览器图片采集插件：支持拖动采集、高清区域截图、可视范围采集、画板保存与批量筛选保存，并提取 Midjourney / 即梦 / 可灵 Prompt 元数据",
   "icons": {
     "16": "icons/icon-16.png",

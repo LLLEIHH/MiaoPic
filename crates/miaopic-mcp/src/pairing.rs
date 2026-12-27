@@ -432,7 +432,7 @@ mod tests {
         let payload = PairRequestPayload {
             client_name: "MiaoPic 灵感捕获助手".into(),
             browser: "Microsoft Edge".into(),
-            extension_version: "3.1.0".into(),
+            extension_version: "1.0.0".into(),
         };
 
         let c1 = mgr.create_request(origin, &payload).unwrap();
@@ -539,7 +539,7 @@ mod tests {
         let req_body = serde_json::to_string(&json!({
             "clientName": "MiaoPic 灵感捕获助手",
             "browser": "Google Chrome",
-            "extensionVersion": "3.1.0"
+            "extensionVersion": "1.0.0"
         }))
         .unwrap();
         let (st_req, j_req, raw_req) = send_raw_http(
