@@ -13,18 +13,20 @@ Rust 核心引擎 · Qt 6 GPU 渲染 · 全格式色彩管理 · 无限画布白
 [![Stack](https://img.shields.io/badge/built%20with-Rust%20%2B%20Qt%206-E46F2A?style=flat-square)](#架构与源码构建)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2EA043?style=flat-square)](LICENSE)
 
-[核心亮点](#为什么选择-miaopic) · [快速上手](#快速上手) · [浏览器采集](#浏览器灵感捕获助手) · [AI 与 MCP](#内置-ai-助手与-mcp-生态) · [支持格式](#全格式专业解码与色彩管线) · [源码构建](#架构与源码构建)
+[核心亮点](#为什么选择-miaopic) · [界面预览](#界面预览) · [快速上手](#快速上手) · [浏览器采集](#4-浏览器灵感捕获助手) · [AI 与 MCP](#5-内置-ai-助手与-mcp-生态) · [源码构建](#架构与源码构建)
 
 </div>
 
 ---
 
-<!--
-💡 推荐在此处补充 1–2 张高分界面预览图（例如将截图放到 docs/images/ 下并取消注释）：
 <p align="center">
-  <img src="docs/images/gallery-hero.png" alt="MiaoPic 主界面预览" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/gallery-hero-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/gallery-hero-light.webp" />
+    <img src="docs/images/gallery-hero-dark.webp" alt="MiaoPic 主画廊界面预览（支持深色与浅色主题自适应切换）" width="100%" />
+  </picture>
 </p>
--->
+<p align="center"><sub>主画廊瀑布流视图 · 自适应深色 / 浅色双主题、彩色文件夹树、标签云与悬浮缩放控制栏</sub></p>
 
 ## 为什么选择 MiaoPic？
 
@@ -34,6 +36,40 @@ Rust 核心引擎 · Qt 6 GPU 渲染 · 全格式色彩管理 · 无限画布白
 - **数据完全归你，不绑架目录**：支持 **托管库（去重收纳）** 与 **索引库（原地映射）** 两种模式，兼容本地硬盘、移动硬盘、NAS 与网盘同步目录；内置 **Eagle `.library` 导入**，轻松平滑迁移已有资产。
 - **开箱即用的专业解码与色彩还原**：从常规图片到 PSD/PSB、RAW、EXR、UltraHDR、AVIF、JXL、SVG、PDF/AI/EPS 全面原生内置，省去繁琐的外部解码器折腾。
 - **真正顺手的创作闭环**：内置独立窗口无限白板、挑图对比工作台、相似图查重、浏览器拖拽采集、本地/多模型 AI 助手与 MCP Server，既能独自高效工作，也能让 AI Agent 帮你整理灵感。
+
+---
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/board-moodboard.webp" alt="无限画布情绪板与灵感白板" width="100%" /><br />
+      <sub><b>自由白板 / 情绪板</b> · 点阵画布、自由排版、文字便签与高清拼图导出</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/lightbox-inspector.webp" alt="灯箱看图与悬浮详情检查器" width="100%" /><br />
+      <sub><b>超清灯箱与悬浮检查器</b> · 主色调一键复制（CSS/JSON/HEX）、星标备注与 C2PA / AI 溯源</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/ai-sidebar.webp" alt="内置画室 AI 助手侧边栏" width="100%" /><br />
+      <sub><b>画室 AI 助手</b> · 打标 + OCR、图钉批注、反推提示词、白板联动与语义检索</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/gallery-hero-light.webp" alt="浅色主题主画廊视图" width="100%" /><br />
+      <sub><b>浅色主题工作台</b> · 细腻中性灰层级、毛玻璃浮层与全格式原图缩略图管线</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary>查看自绘无边框单文件安装向导预览（~45 MB，免管理员权限安装）</summary>
+<p align="center">
+  <img src="docs/images/installer-welcome.webp" alt="MiaoPic 自绘 Windows 安装向导" width="72%" />
+</p>
+</details>
 
 ---
 
