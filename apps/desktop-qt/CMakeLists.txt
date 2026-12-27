@@ -1,4 +1,4 @@
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2 QuickDialogs2 ShaderTools)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Network Quick QuickControls2 QuickDialogs2 ShaderTools)
 if(MIAOPIC_BUILD_TESTS)
     find_package(Qt6 6.8 REQUIRED COMPONENTS Test)
 endif()
@@ -342,6 +342,8 @@ qt_add_qml_module(miaopic_controllers
         src/controllers/AiMcpControllerE2.cpp
         src/controllers/AiMcpControllerE3.cpp
         src/controllers/AiMcpControllerE4.cpp
+        src/controllers/SyncLanNotifier.h
+        src/controllers/SyncLanNotifier.cpp
         src/controllers/SyncController.h
         src/controllers/SyncController.cpp
         src/controllers/SyncControllerOps.cpp
@@ -436,6 +438,7 @@ target_include_directories(miaopic_controllers PUBLIC
 target_link_libraries(miaopic_controllers PUBLIC
     Qt6::Core
     Qt6::Gui
+    Qt6::Network
     Qt6::Qml
     Qt6::Quick
     Qt6::QuickControls2

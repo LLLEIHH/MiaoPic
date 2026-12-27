@@ -13,7 +13,7 @@ MModal {
     property string deviceIdInput: ""
     property bool thinClientInput: false
     property bool autoSyncInput: false
-    property int nasScanIntervalInput: 240
+    property int nasScanIntervalInput: 120
     property bool dirty: false
 
     title: "多设备同步"
@@ -27,7 +27,7 @@ MModal {
         if (deviceIdField.text !== deviceIdInput) deviceIdField.text = deviceIdInput
         thinClientInput = SyncController.thinClient
         autoSyncInput = SyncController.autoSync
-        nasScanIntervalInput = SyncController.nasDiskScanIntervalSec > 0 ? SyncController.nasDiskScanIntervalSec : 240
+        nasScanIntervalInput = SyncController.nasDiskScanIntervalSec > 0 ? SyncController.nasDiskScanIntervalSec : 120
         dirty = false
     }
 
@@ -200,7 +200,9 @@ MModal {
                 Item { Layout.preferredWidth: 88 }
                 MToggleSwitch {
                     compact: true
-                    label: SyncController.isNasShared ? "自动同步元数据（每 20 秒，不扫 SMB）" : "自动同步（每 20 秒）"
+                    label: SyncController.isNasShared
+                        ? "自动同步元数据（局域网 UDP 实时优先 · 8 秒保底，不扫 SMB）"
+                        : "自动同步（局域网 UDP 实时优先 · 10 秒保底）"
                     checked: modalRoot.autoSyncInput
                     onToggled: (next) => { modalRoot.autoSyncInput = next; modalRoot.dirty = true }
                 }
@@ -215,6 +217,21 @@ MModal {
             }
 
             RowLayout {
+                visible: SyncController.syncSupported && SyncController.lanRealtimeStatusText.length > 0
+                Layout.fillWidth: true
+                spacing: 6
+
+                Item { Layout.preferredWidth: 88 }
+                MText {
+                    Layout.fillWidth: true
+                    text: SyncController.lanRealtimeStatusText
+                    color: SyncController.lanRealtimeActive ? Theme.accent : Theme.textSecondary
+                    fontSize: Theme.fontSizeXs
+                    elideRight: true
+                }
+            }
+
+            RowLayout {
                 visible: SyncController.isNasShared
                 Layout.fillWidth: true
                 spacing: 6
@@ -222,9 +239,9 @@ MModal {
                 MText { Layout.preferredWidth: 82; text: "NAS 扫盘"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
                 MOptionChipsRow {
                     model: [
+                        { id: 60, label: "1 分钟" },
                         { id: 120, label: "2 分钟" },
                         { id: 240, label: "4 分钟" },
-                        { id: 300, label: "5 分钟" },
                         { id: 600, label: "10 分钟" }
                     ]
                     currentValue: modalRoot.nasScanIntervalInput

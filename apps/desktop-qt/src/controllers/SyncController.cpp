@@ -21,6 +21,13 @@ namespace miaopic {
 namespace {
 
 constexpr int kMaxRecentLibraries = 12;
+constexpr int kNasFallbackPollMs = 8'000;
+constexpr int kManagedFallbackPollMs = 10'000;
+constexpr int kNasMutationDebounceMs = 350;
+constexpr int kNasMutationMaxWaitMs = 1'200;
+constexpr int kManagedMutationDebounceMs = 800;
+constexpr int kManagedMutationMaxWaitMs = 2'500;
+constexpr int kLanPullCoalesceMs = 50;
 
 QString deriveLibraryName(const QString& dbPath) {
     const QFileInfo fi(dbPath);
@@ -34,26 +41,68 @@ QString deriveLibraryName(const QString& dbPath) {
 
 SyncController::SyncController(QObject* parent)
     : QObject(parent),
+      m_lanNotifier(this),
       m_autoSyncTimer(this),
       m_mutationSyncDebounce(this),
-      m_nasDiskScanTimer(this) {
-    // 20s 周期与 2.5s 编辑防抖在 NAS 共享库下仅同步 OpLog 元数据（不扫 SMB 磁盘），毫秒级完成
-    auto triggerFastSync = [this]() {
-        if (canAutoSyncNow() && !m_syncing) syncNowInternal(true, !m_isNasShared);
+      m_mutationMaxWaitTimer(this),
+      m_nasDiskScanTimer(this),
+      m_lanPullCoalesceTimer(this) {
+    // 优先级 1：局域网 UDP 组播 + 广播实时唤醒（50ms 合并窗，零 SMB 扫盘，毫秒级拉取）
+    m_lanPullCoalesceTimer.setSingleShot(true);
+    m_lanPullCoalesceTimer.setInterval(kLanPullCoalesceMs);
+    connect(&m_lanPullCoalesceTimer, &QTimer::timeout, this, [this]() {
+        if (!canAutoSyncNow()) return;
+        if (m_syncing) {
+            m_pendingRemotePull = true;
+            return;
+        }
+        syncNowInternal(true, !m_isNasShared);
+    });
+    connect(&m_lanNotifier, &SyncLanNotifier::remoteChangeNotified, this,
+            &SyncController::onLanRemoteChangeNotified);
+    connect(&m_lanNotifier, &SyncLanNotifier::activeChanged, this,
+            &SyncController::lanRealtimeChanged);
+
+    // 优先级 2：低延迟本地编辑防抖推送（NAS 350ms 防抖 / 最长 1.2s 强制刷出；托管库 800ms / 2.5s）
+    auto triggerLocalPush = [this]() {
+        m_mutationSyncDebounce.stop();
+        m_mutationMaxWaitTimer.stop();
+        if (!canAutoSyncNow()) return;
+        if (m_syncing) {
+            m_pendingLocalPush = true;
+            return;
+        }
+        syncNowInternal(true, !m_isNasShared);
     };
-    m_autoSyncTimer.setSingleShot(false);
-    m_autoSyncTimer.setInterval(20'000);
-    connect(&m_autoSyncTimer, &QTimer::timeout, this, triggerFastSync);
-
     m_mutationSyncDebounce.setSingleShot(true);
-    m_mutationSyncDebounce.setInterval(2500);
-    connect(&m_mutationSyncDebounce, &QTimer::timeout, this, triggerFastSync);
+    m_mutationSyncDebounce.setInterval(kNasMutationDebounceMs);
+    connect(&m_mutationSyncDebounce, &QTimer::timeout, this, triggerLocalPush);
 
-    // NAS 低频 SMB 磁盘增量扫描定时器（默认 4 分钟，可在同步弹窗配置）
+    m_mutationMaxWaitTimer.setSingleShot(true);
+    m_mutationMaxWaitTimer.setInterval(kNasMutationMaxWaitMs);
+    connect(&m_mutationMaxWaitTimer, &QTimer::timeout, this, triggerLocalPush);
+
+    // 优先级 3：无服务端定时轮询保底（NAS 8s 仅元数据 / 托管库 10s，跨网段或防火墙受限时自动兜底）
+    m_autoSyncTimer.setSingleShot(false);
+    m_autoSyncTimer.setInterval(kNasFallbackPollMs);
+    connect(&m_autoSyncTimer, &QTimer::timeout, this, [this]() {
+        if (!canAutoSyncNow()) return;
+        if (!m_lanNotifier.isActive() && (++m_fallbackPollTicks % 3 == 0)) {
+            m_lanNotifier.retryBindIfInactive();
+        }
+        if (!m_syncing) syncNowInternal(true, !m_isNasShared);
+    });
+
+    // NAS 低频 SMB 磁盘增量扫描保底（默认 2 分钟，可在同步弹窗配置 1~10 分钟）
     m_nasDiskScanTimer.setSingleShot(false);
     m_nasDiskScanTimer.setInterval(m_nasDiskScanIntervalSec * 1000);
     connect(&m_nasDiskScanTimer, &QTimer::timeout, this, [this]() {
-        if (m_isNasShared && canAutoSyncNow() && !m_syncing) syncNowInternal(true, true);
+        if (!m_isNasShared || !canAutoSyncNow()) return;
+        if (m_syncing) {
+            m_pendingDiskScan = true;
+            return;
+        }
+        syncNowInternal(true, true);
     });
 }
 
@@ -95,11 +144,84 @@ bool SyncController::canAutoSyncNow() const {
 }
 
 void SyncController::onLibraryDataMutated() {
-    if (canAutoSyncNow()) m_mutationSyncDebounce.start();
+    if (!canAutoSyncNow()) return;
+    const int debounceMs = m_isNasShared ? kNasMutationDebounceMs : kManagedMutationDebounceMs;
+    const int maxWaitMs = m_isNasShared ? kNasMutationMaxWaitMs : kManagedMutationMaxWaitMs;
+    m_mutationSyncDebounce.start(debounceMs);
+    if (!m_mutationMaxWaitTimer.isActive()) {
+        m_mutationMaxWaitTimer.start(maxWaitMs);
+    }
+}
+
+QString SyncController::resolveLanChannelKey() const {
+    if (m_isNasShared && !m_nasLibraryId.trimmed().isEmpty()) {
+        return QStringLiteral("nas:") + m_nasLibraryId.trimmed();
+    }
+    if (m_isManagedLibrary && !m_remotePath.trimmed().isEmpty()) {
+        return QStringLiteral("managed:") + AppPaths::canonicalPathKey(m_remotePath);
+    }
+    return QString();
+}
+
+void SyncController::updateLanNotifierState() {
+    const QString channelKey = resolveLanChannelKey();
+    m_lanNotifier.configure(channelKey, m_deviceId);
+    if (canAutoSyncNow() && !channelKey.isEmpty()) {
+        m_lanNotifier.start();
+    } else {
+        m_lanNotifier.stop();
+    }
+    emit lanRealtimeChanged();
+}
+
+void SyncController::onLanRemoteChangeNotified(const QString& /*senderDeviceId*/, quint64 /*seq*/,
+                                               int /*ops*/) {
+    if (!canAutoSyncNow()) return;
+    if (m_syncing) {
+        // 正在同步时记录高优先级待补拉标记，当前轮次结束立即接力拉取，避免漏掉同事变更
+        m_pendingRemotePull = true;
+        return;
+    }
+    if (!m_lanPullCoalesceTimer.isActive()) {
+        m_lanPullCoalesceTimer.start(kLanPullCoalesceMs);
+    }
+}
+
+void SyncController::flushPendingSyncIfNeeded() {
+    if (!canAutoSyncNow() || m_syncing) return;
+    const bool needDiskScan = m_pendingDiskScan && m_isNasShared;
+    const bool needFastSync = m_pendingRemotePull || m_pendingLocalPush;
+    m_pendingDiskScan = false;
+    m_pendingRemotePull = false;
+    m_pendingLocalPush = false;
+    if (!needDiskScan && !needFastSync) return;
+
+    const bool scanDisk = needDiskScan || !m_isNasShared;
+    const uint64_t expectedGen = m_libraryGen;
+    QTimer::singleShot(25, this, [this, expectedGen, scanDisk]() {
+        if (expectedGen == m_libraryGen && canAutoSyncNow() && !m_syncing) {
+            syncNowInternal(true, scanDisk);
+        }
+    });
+}
+
+QString SyncController::lanRealtimeStatusText() const {
+    if (!syncSupported()) return QString();
+    const int fallbackSec = m_isNasShared ? (kNasFallbackPollMs / 1000) : (kManagedFallbackPollMs / 1000);
+    if (!m_autoSync) {
+        return QStringLiteral("已关闭自动同步（开启后将启用局域网 UDP 实时推送 + 每 %1 秒保底）")
+            .arg(fallbackSec);
+    }
+    if (m_lanNotifier.isActive()) {
+        return QStringLiteral("%1 · 每 %2 秒定时保底").arg(m_lanNotifier.statusSummary()).arg(fallbackSec);
+    }
+    return QStringLiteral("局域网 UDP 端口受限，已自动降级为每 %1 秒定时轮询保底").arg(fallbackSec);
 }
 
 void SyncController::updateAutoSyncTimerState() {
     if (canAutoSyncNow()) {
+        const int pollMs = m_isNasShared ? kNasFallbackPollMs : kManagedFallbackPollMs;
+        if (m_autoSyncTimer.interval() != pollMs) m_autoSyncTimer.setInterval(pollMs);
         if (!m_autoSyncTimer.isActive()) m_autoSyncTimer.start();
         if (m_isNasShared) {
             const int desiredMs = std::clamp(m_nasDiskScanIntervalSec, 60, 3600) * 1000;
@@ -108,8 +230,10 @@ void SyncController::updateAutoSyncTimerState() {
         } else {
             m_nasDiskScanTimer.stop();
         }
+        updateLanNotifierState();
     } else {
         stopTimers();
+        emit lanRealtimeChanged();
     }
 }
 

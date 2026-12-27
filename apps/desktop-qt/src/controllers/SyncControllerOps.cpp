@@ -1,5 +1,6 @@
 #include "controllers/SyncController.h"
 
+#include <QDateTime>
 #include <QJsonObject>
 
 #include "controllers/EngineController.h"
@@ -61,7 +62,7 @@ void SyncController::applyStatusObject(const QJsonObject& obj) {
         m_thinClient = cfg.value(QStringLiteral("thinClient")).toBool(false);
         m_autoSync = cfg.value(QStringLiteral("autoSync")).toBool(false);
         m_nasDiskScanIntervalSec =
-            std::clamp(cfg.value(QStringLiteral("nasDiskScanIntervalSec")).toInt(240), 60, 3600);
+            std::clamp(cfg.value(QStringLiteral("nasDiskScanIntervalSec")).toInt(120), 60, 3600);
     }
     m_lastError.clear();
     if (m_isNasShared && !m_nasRootPath.isEmpty() && !currentDbPath().isEmpty()) {
@@ -225,6 +226,9 @@ void SyncController::syncNowInternal(bool silent, bool scanDisk) {
             }
             setSyncing(false);
             if (!res.isOk()) {
+                m_pendingRemotePull = false;
+                m_pendingLocalPush = false;
+                m_pendingDiskScan = false;
                 failSync(res, !silent);
                 emit syncCompleted(false, res.message);
                 return;
@@ -241,6 +245,18 @@ void SyncController::syncNowInternal(bool silent, bool scanDisk) {
             const int diskRelocated = iv("diskRelocated"), diskFolders = iv("diskFoldersAdded");
             const bool diskScanned = rep.value(QStringLiteral("diskScanned")).toBool(false);
             const int ms = iv("elapsedMs");
+
+            // 仅在本机真实推送出新 OpLog 时发 UDP 组播/广播唤醒局域网协作成员（纯 Pull 绝不二次转发，杜绝乒乓循环）
+            if (pushed > 0) {
+                if (const QString ch = resolveLanChannelKey(); !ch.isEmpty()) {
+                    m_lanNotifier.configure(ch, m_deviceId);
+                    m_lanNotifier.notifyChange(pushed);
+                }
+            }
+            // 智能重置保底轮询计时器：刚同步完则把下次保底轮询重新顺延，避免多余 SMB 列目录开销
+            if (m_autoSyncTimer.isActive()) {
+                m_autoSyncTimer.start();
+            }
 
             m_lastSyncSummary =
                 m_isNasShared
@@ -270,10 +286,14 @@ void SyncController::syncNowInternal(bool silent, bool scanDisk) {
             if (!silent) {
                 showToast(m_lastSyncSummary, QStringLiteral("success"));
             } else if (hasDelta) {
-                showToast(QStringLiteral("已自动同步 NAS 更新（新图 %1 · 变更 %2）")
-                              .arg(diskAdded)
-                              .arg(applied + diskFolders + diskUpdated + diskRelocated),
-                          QStringLiteral("info"));
+                const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                if (nowMs - m_lastSilentToastMs >= 8'000) {
+                    m_lastSilentToastMs = nowMs;
+                    showToast(QStringLiteral("已实时同步更新（新图 %1 · 变更 %2）")
+                                  .arg(diskAdded)
+                                  .arg(applied + diskFolders + diskUpdated + diskRelocated),
+                              QStringLiteral("info"));
+                }
             }
             if (m_library != nullptr && (!silent || hasDelta)) {
                 if (diskUpdated > 0 || !rep.value(QStringLiteral("updatedAssetIds")).toArray().isEmpty()) {
@@ -283,6 +303,7 @@ void SyncController::syncNowInternal(bool silent, bool scanDisk) {
                 m_library->refreshOffline();
             }
             emit syncCompleted(true, m_lastSyncSummary);
+            flushPendingSyncIfNeeded();
         },
         [this, silent](const FfiCallResult& sub) {
             setSyncing(false);

@@ -36,7 +36,7 @@ pub(crate) struct SyncConfigDto {
 }
 
 fn default_backend_type() -> String { "fs".to_string() }
-fn default_nas_disk_scan_interval_sec() -> u32 { 240 }
+fn default_nas_disk_scan_interval_sec() -> u32 { 120 }
 fn default_scan_disk() -> bool { true }
 
 impl Default for SyncConfigDto {

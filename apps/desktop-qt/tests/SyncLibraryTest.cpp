@@ -1,9 +1,12 @@
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QHostAddress>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QUdpSocket>
 #include <QtGlobal>
 
 #include "controllers/AppShellController.h"
@@ -13,6 +16,7 @@
 #include "controllers/LibraryController.h"
 #include "controllers/OrganizeController.h"
 #include "controllers/SyncController.h"
+#include "controllers/SyncLanNotifier.h"
 #include "providers/MediaRegistry.h"
 
 namespace {
@@ -276,6 +280,168 @@ private slots:
         QVERIFY(QFile::rename(parkedPath, fileInF1));
         library.shutdown();
         engine.shutdown();
+    }
+
+    void lanNotifierMulticastDedupAndChannelIsolation() {
+        constexpr quint16 kTestPort = 48921;
+        miaopic::SyncLanNotifier senderA;
+        miaopic::SyncLanNotifier receiverB;
+        miaopic::SyncLanNotifier otherLibC;
+
+        senderA.setPortOverride(kTestPort);
+        receiverB.setPortOverride(kTestPort);
+        otherLibC.setPortOverride(kTestPort);
+
+        senderA.configure(QStringLiteral("nas:lib-udp-test-001"), QStringLiteral("dev-a"));
+        receiverB.configure(QStringLiteral("nas:lib-udp-test-001"), QStringLiteral("dev-b"));
+        otherLibC.configure(QStringLiteral("nas:lib-udp-test-other"), QStringLiteral("dev-c"));
+
+        QVERIFY(senderA.start());
+        QVERIFY(receiverB.start());
+        QVERIFY(otherLibC.start());
+        QVERIFY(senderA.isActive());
+        QVERIFY(receiverB.isActive());
+
+        QSignalSpy spyA(&senderA, &miaopic::SyncLanNotifier::remoteChangeNotified);
+        QSignalSpy spyB(&receiverB, &miaopic::SyncLanNotifier::remoteChangeNotified);
+        QSignalSpy spyC(&otherLibC, &miaopic::SyncLanNotifier::remoteChangeNotified);
+
+        QVERIFY(senderA.notifyChange(3));
+        QTRY_COMPARE_WITH_TIMEOUT(spyB.count(), 1, 2000);
+        QCOMPARE(spyB.at(0).at(0).toString(), QStringLiteral("dev-a"));
+        QCOMPARE(spyB.at(0).at(1).toULongLong(), static_cast<qulonglong>(1));
+        QCOMPARE(spyB.at(0).at(2).toInt(), 3);
+
+        // 等待 200ms 确认多路（组播 + 子网广播 + 全局广播）未重复触发、自身回环与异频道均被过滤
+        QTest::qWait(200);
+        QCOMPARE(spyB.count(), 1);
+        QCOMPARE(spyA.count(), 0);
+        QCOMPARE(spyC.count(), 0);
+
+        // 注入畸形包、错误版本包与超大包，验证全部安全丢弃
+        QUdpSocket fuzz;
+        QVERIFY(fuzz.bind(QHostAddress::AnyIPv4, 0));
+        fuzz.writeDatagram(QByteArrayLiteral("not-json"), QHostAddress::Broadcast, kTestPort);
+        fuzz.writeDatagram(QByteArrayLiteral("{\"v\":99,\"p\":\"miaopic-sync\"}"),
+                           QHostAddress::Broadcast, kTestPort);
+        fuzz.writeDatagram(QByteArray(1024, 'x'), QHostAddress::Broadcast, kTestPort);
+        QTest::qWait(150);
+        QCOMPARE(spyB.count(), 1);
+
+        // 发送第二条单调序号通知，接收端立即再次放行
+        QVERIFY(senderA.notifyChange(7));
+        QTRY_COMPARE_WITH_TIMEOUT(spyB.count(), 2, 2000);
+        QCOMPARE(spyB.at(1).at(1).toULongLong(), static_cast<qulonglong>(2));
+        QCOMPARE(spyB.at(1).at(2).toInt(), 7);
+
+        senderA.stop();
+        receiverB.stop();
+        otherLibC.stop();
+    }
+
+    void nasDualDeviceUdpRealtimeSyncLowLatency() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString fixturePng = findFixturePng();
+        QVERIFY(!fixturePng.isEmpty());
+
+        const QString nasDir = tmp.filePath(QStringLiteral("nas-shared-team"));
+        QVERIFY(QDir().mkpath(nasDir));
+        QVERIFY(QFile::copy(fixturePng, QDir(nasDir).filePath(QStringLiteral("shared_shot.png"))));
+
+        const QString cfgA = tmp.filePath(QStringLiteral("cfg-nas-a"));
+        const QString cfgB = tmp.filePath(QStringLiteral("cfg-nas-b"));
+        QVERIFY(QDir().mkpath(cfgA));
+        QVERIFY(QDir().mkpath(cfgB));
+        constexpr quint16 kTestPort = 48923;
+
+        miaopic::AppShellController shellA(nullptr);
+        shellA.initialize(cfgA);
+        miaopic::EngineController engineA(nullptr);
+        QVERIFY(engineA.initialize());
+        miaopic::MediaRegistry regA(nullptr);
+        regA.setCacheRoot(tmp.filePath(QStringLiteral("cache-nas-a")));
+        miaopic::LibraryController libA(nullptr);
+        libA.initialize(&engineA, &regA, &shellA, cfgA, false);
+        miaopic::OrganizeController orgA(nullptr);
+        orgA.initialize(&engineA, &libA, &shellA);
+        miaopic::BoardController boardA(nullptr);
+        boardA.initialize(&engineA, &libA, &regA, &shellA);
+        miaopic::SyncController syncA(nullptr);
+        syncA.setLanNotifyPortForTest(kTestPort);
+        syncA.initialize(&engineA, &libA, &boardA, &regA, &shellA, cfgA);
+
+        miaopic::AppShellController shellB(nullptr);
+        shellB.initialize(cfgB);
+        miaopic::EngineController engineB(nullptr);
+        QVERIFY(engineB.initialize());
+        miaopic::MediaRegistry regB(nullptr);
+        regB.setCacheRoot(tmp.filePath(QStringLiteral("cache-nas-b")));
+        miaopic::LibraryController libB(nullptr);
+        libB.initialize(&engineB, &regB, &shellB, cfgB, false);
+        miaopic::OrganizeController orgB(nullptr);
+        orgB.initialize(&engineB, &libB, &shellB);
+        miaopic::BoardController boardB(nullptr);
+        boardB.initialize(&engineB, &libB, &regB, &shellB);
+        miaopic::SyncController syncB(nullptr);
+        syncB.setLanNotifyPortForTest(kTestPort);
+        syncB.initialize(&engineB, &libB, &boardB, &regB, &shellB, cfgB);
+
+        // 两端依次接入同一 NAS 共享库（自动开启 autoSync + UDP 组播/广播实时通道）
+        syncA.joinOrCreateNasSharedLibrary(nasDir);
+        QTRY_VERIFY_WITH_TIMEOUT(syncA.isNasShared() && libA.currentAssetCount() == 1 && !syncA.syncing(),
+                                 15000);
+        syncB.joinOrCreateNasSharedLibrary(nasDir);
+        QTRY_VERIFY_WITH_TIMEOUT(syncB.isNasShared() && libB.currentAssetCount() == 1 && !syncB.syncing(),
+                                 15000);
+        QVERIFY(syncA.lanRealtimeActive());
+        QVERIFY(syncB.lanRealtimeActive());
+
+        const QString assetIdA = libA.cardAssetIdForIndex(0);
+        const QString assetIdB = libB.cardAssetIdForIndex(0);
+        QCOMPARE(assetIdA, assetIdB);
+
+        QSignalSpy syncSpyB(&syncB, &miaopic::SyncController::syncCompleted);
+        QElapsedTimer elapsed;
+        elapsed.start();
+
+        // A 端打 5 星与标签（不手动触发同步，远快于 8 秒保底轮询：350ms 防抖推送 + UDP 实时唤醒 B）
+        orgA.setRating({assetIdA}, 5);
+        orgA.addTags({assetIdA}, {QStringLiteral("UDP秒同步")});
+
+        QTRY_VERIFY_WITH_TIMEOUT(syncSpyB.count() >= 1 &&
+                                     syncB.lastReport().value(QStringLiteral("appliedOps")).toInt() > 0,
+                                 4000);
+        const qint64 syncMs = elapsed.elapsed();
+        qInfo() << "[SyncLibraryTest] NAS UDP realtime end-to-end latency:" << syncMs << "ms";
+        QVERIFY2(syncMs < 4000, "UDP realtime sync should finish well before the 8s fallback poll");
+
+        orgB.loadAssetDetail(assetIdB);
+        QTRY_COMPARE_WITH_TIMEOUT(orgB.activeDetail().value(QStringLiteral("rating")).toInt(), 5, 3000);
+        bool hasUdpTag = false;
+        for (const QVariant& tv : orgB.activeDetail().value(QStringLiteral("tags")).toList()) {
+            const QString tagName = tv.typeId() == QMetaType::QVariantMap
+                                        ? tv.toMap().value(QStringLiteral("name")).toString()
+                                        : tv.toString();
+            if (tagName == QStringLiteral("UDP秒同步")) {
+                hasUdpTag = true;
+                break;
+            }
+        }
+        QVERIFY(hasUdpTag);
+
+        // 确认无乒乓转发风暴：额外等待 600ms 不应持续无限互相触发
+        const int countAfterSync = syncSpyB.count();
+        QTest::qWait(600);
+        QVERIFY(syncSpyB.count() <= countAfterSync + 1);
+
+        syncA.stopTimers();
+        syncB.stopTimers();
+        libA.shutdown();
+        libB.shutdown();
+        engineA.shutdown();
+        engineB.shutdown();
     }
 };
 

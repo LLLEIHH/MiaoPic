@@ -11,6 +11,7 @@
 #include <cstdint>
 
 #include "controllers/ControllerCommon.h"
+#include "controllers/SyncLanNotifier.h"
 
 namespace miaopic {
 
@@ -48,6 +49,8 @@ class SyncController : public QObject {
     Q_PROPERTY(bool thinClient READ thinClient NOTIFY syncStateChanged)
     Q_PROPERTY(bool autoSync READ autoSync NOTIFY syncStateChanged)
     Q_PROPERTY(int nasDiskScanIntervalSec READ nasDiskScanIntervalSec NOTIFY syncStateChanged)
+    Q_PROPERTY(bool lanRealtimeActive READ lanRealtimeActive NOTIFY lanRealtimeChanged)
+    Q_PROPERTY(QString lanRealtimeStatusText READ lanRealtimeStatusText NOTIFY lanRealtimeChanged)
 
     Q_PROPERTY(bool syncing READ syncing NOTIFY syncingChanged)
     Q_PROPERTY(QVariantMap lastReport READ lastReport NOTIFY lastReportChanged)
@@ -66,7 +69,13 @@ public:
     void stopTimers() {
         m_autoSyncTimer.stop();
         m_mutationSyncDebounce.stop();
+        m_mutationMaxWaitTimer.stop();
         m_nasDiskScanTimer.stop();
+        m_lanPullCoalesceTimer.stop();
+        m_pendingRemotePull = false;
+        m_pendingLocalPush = false;
+        m_pendingDiskScan = false;
+        m_lanNotifier.stop();
     }
 
     // 多库切换与创建
@@ -124,6 +133,9 @@ public:
     [[nodiscard]] bool thinClient() const noexcept { return m_thinClient; }
     [[nodiscard]] bool autoSync() const noexcept { return m_autoSync; }
     [[nodiscard]] int nasDiskScanIntervalSec() const noexcept { return m_nasDiskScanIntervalSec; }
+    [[nodiscard]] bool lanRealtimeActive() const noexcept { return m_lanNotifier.isActive(); }
+    [[nodiscard]] QString lanRealtimeStatusText() const;
+    void setLanNotifyPortForTest(quint16 port) { m_lanNotifier.setPortOverride(port); }
 
     [[nodiscard]] bool syncing() const noexcept { return m_syncing; }
     [[nodiscard]] QVariantMap lastReport() const { return m_lastReport; }
@@ -136,6 +148,7 @@ signals:
     void syncingChanged();
     void lastReportChanged();
     void nasTrashChanged();
+    void lanRealtimeChanged();
     void syncCompleted(bool ok, const QString& summary);
     void indexedRootInitialized(const QString& dbPath);
     void originalFetched(const QString& assetId, bool ok, bool downloaded, const QString& absPath);
@@ -157,6 +170,10 @@ private:
     void onLibraryStateUpdated();
     void onLibraryDataMutated();
     void updateAutoSyncTimerState();
+    void updateLanNotifierState();
+    [[nodiscard]] QString resolveLanChannelKey() const;
+    void onLanRemoteChangeNotified(const QString& senderDeviceId, quint64 seq, int ops);
+    void flushPendingSyncIfNeeded();
     void syncNowInternal(bool silent, bool scanDisk = true);
     void recordRecentLibrary(const QString& dbPath, const QString& nameHint = QString(),
                              const QString& displayDirOverride = QString(), bool nasShared = false,
@@ -203,9 +220,14 @@ private:
     QString m_deviceId;
     bool m_thinClient = false;
     bool m_autoSync = false;
-    int m_nasDiskScanIntervalSec = 240;
+    int m_nasDiskScanIntervalSec = 120;
 
     bool m_syncing = false;
+    bool m_pendingRemotePull = false;
+    bool m_pendingLocalPush = false;
+    bool m_pendingDiskScan = false;
+    qint64 m_lastSilentToastMs = 0;
+    int m_fallbackPollTicks = 0;
     QVariantMap m_lastReport;
     QString m_lastSyncSummary;
     QString m_lastError;
@@ -215,9 +237,12 @@ private:
     uint64_t m_libraryGen = 0;
     uint64_t m_nasOpenScanDoneGen = 0;
     uint64_t m_statusSeq = 0;
+    SyncLanNotifier m_lanNotifier;
     QTimer m_autoSyncTimer;
     QTimer m_mutationSyncDebounce;
+    QTimer m_mutationMaxWaitTimer;
     QTimer m_nasDiskScanTimer;
+    QTimer m_lanPullCoalesceTimer;
 };
 
 }  // namespace miaopic
