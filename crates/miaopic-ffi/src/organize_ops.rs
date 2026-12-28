@@ -108,10 +108,33 @@ pub(crate) fn remove_assets_sync(db_path: &Path, request_json: &str) -> MiaoFfiR
 }
 
 pub(crate) fn folder_create_sync(db_path: &Path, parent_id: Option<&str>, name: &str) -> MiaoFfiResult {
+    folder_create_at_sync(db_path, parent_id, name, None, false)
+}
+
+pub(crate) fn folder_create_at_sync(
+    db_path: &Path,
+    parent_id: Option<&str>,
+    name: &str,
+    after_folder_id: Option<&str>,
+    prepend: bool,
+) -> MiaoFfiResult {
     rw_json_op(db_path, |db| {
-        let f = folders::create(db.conn(), parent_id, name)?;
+        let pos = if prepend {
+            folders::InsertPosition::Start
+        } else if let Some(after) = after_folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+            folders::InsertPosition::After(after)
+        } else {
+            folders::InsertPosition::End
+        };
+        let f = folders::create_at(db.conn(), parent_id, name, pos)?;
         let _ = indexed_fs::sync_folder_create_disk(db.conn(), db_path, &f.id);
-        Ok(json!({ "id": f.id, "parentId": f.parent_id, "name": f.name, "path": f.path }))
+        Ok(json!({
+            "id": f.id,
+            "parentId": f.parent_id,
+            "name": f.name,
+            "path": f.path,
+            "sortOrder": f.sort_order,
+        }))
     })
 }
 

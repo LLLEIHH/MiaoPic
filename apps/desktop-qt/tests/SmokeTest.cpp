@@ -1798,7 +1798,7 @@ int main(int argc, char* argv[]) {
                                                                                                                     if (delPlanOk) {
                                                                                                                         sendClick(delBtn->mapToScene(QPointF(delBtn->width() * 0.5, delBtn->height() * 0.5)), Qt::LeftButton);
                                                                                                                     }
-                                                                                                                    QTimer::singleShot(260, smokeWin, [libCtrl, assetFirstOk, modalOpenedOk, escClosedOk, reopenOk, keepDeletedFolderKeptAssetOk, delPlanOk]() {
+                                                                                                                    QTimer::singleShot(260, smokeWin, [smokeWin, libCtrl, sendClick, assetFirstOk, modalOpenedOk, escClosedOk, reopenOk, keepDeletedFolderKeptAssetOk, delPlanOk]() {
                                                                                                                         const bool deletedFolderAndAssetOk =
                                                                                                                             libCtrl->totalFolderCount() == 0 &&
                                                                                                                             libCtrl->activeSection() == QStringLiteral("all") &&
@@ -1815,7 +1815,111 @@ int main(int argc, char* argv[]) {
                                                                                                                         const bool stage11Ok =
                                                                                                                             assetFirstOk && modalOpenedOk && escClosedOk && reopenOk &&
                                                                                                                             keepDeletedFolderKeptAssetOk && delPlanOk && deletedFolderAndAssetOk;
-                                                                                                                        QCoreApplication::exit(stage11Ok ? 0 : 19);
+                                                                                                                        if (!stage11Ok) {
+                                                                                                                            QCoreApplication::exit(19);
+                                                                                                                            return;
+                                                                                                                        }
+
+                                                                                                                        // 阶段 12：验证右键「新建子文件夹」插在子文件夹树顶部，右键「新建同级文件夹」插在所选文件夹下一个位置
+                                                                                                                        auto* orgCtrl = miaopic::OrganizeController::singletonSlot();
+                                                                                                                        auto* listBox = smokeWin->findChild<QQuickItem*>(QStringLiteral("folderListContainer"));
+                                                                                                                        if (orgCtrl == nullptr || listBox == nullptr) {
+                                                                                                                            QCoreApplication::exit(20);
+                                                                                                                            return;
+                                                                                                                        }
+                                                                                                                        auto findVisualByName = [](QQuickItem* root, const QString& name) -> QQuickItem* {
+                                                                                                                            QVector<QQuickItem*> stack;
+                                                                                                                            if (root) stack.append(root);
+                                                                                                                            while (!stack.isEmpty()) {
+                                                                                                                                QQuickItem* cur = stack.takeLast();
+                                                                                                                                if (cur->objectName() == name) return cur;
+                                                                                                                                const auto kids = cur->childItems();
+                                                                                                                                for (QQuickItem* k : kids) stack.append(k);
+                                                                                                                            }
+                                                                                                                            return nullptr;
+                                                                                                                        };
+                                                                                                                        orgCtrl->createFolder(QString(), QStringLiteral("位置一"));
+                                                                                                                        QTimer::singleShot(140, smokeWin, [smokeWin, listBox, libCtrl, orgCtrl, sendClick, findVisualByName]() {
+                                                                                                                            orgCtrl->createFolder(QString(), QStringLiteral("位置二"));
+                                                                                                                            QTimer::singleShot(160, smokeWin, [smokeWin, listBox, libCtrl, orgCtrl, sendClick, findVisualByName]() {
+                                                                                                                                const QString r1 = libCtrl->folderIdAtVisibleRow(0);
+                                                                                                                                const QString r2 = libCtrl->folderIdAtVisibleRow(1);
+                                                                                                                                if (r1.isEmpty() || r2.isEmpty()) {
+                                                                                                                                    QCoreApplication::exit(20);
+                                                                                                                                    return;
+                                                                                                                                }
+                                                                                                                                orgCtrl->createFolder(r1, QStringLiteral("旧子项"));
+                                                                                                                                QTimer::singleShot(180, smokeWin, [smokeWin, listBox, libCtrl, sendClick, findVisualByName, r1, r2]() {
+                                                                                                                                    const QString oldChild = libCtrl->folderIdAtVisibleRow(1);
+                                                                                                                                    // 1) 右键第 0 行(r1) -> 点击「新建子文件夹」，草稿行必须在 row 1（旧子项之前）
+                                                                                                                                    sendClick(listBox->mapToScene(QPointF(80.0, 15.0)), Qt::RightButton);
+                                                                                                                                    auto* subItem = smokeWin->findChild<QQuickItem*>(QStringLiteral("ctxCreateFolderItem"));
+                                                                                                                                    if (subItem != nullptr) {
+                                                                                                                                        sendClick(subItem->mapToScene(QPointF(subItem->width() * 0.5, subItem->height() * 0.5)), Qt::LeftButton);
+                                                                                                                                    }
+                                                                                                                                    QTimer::singleShot(160, smokeWin, [smokeWin, listBox, libCtrl, sendClick, findVisualByName, r1, r2, oldChild]() {
+                                                                                                                                        const bool subDraftTopOk =
+                                                                                                                                            libCtrl->inlineFolderCreateActive() &&
+                                                                                                                                            libCtrl->inlineDraftRowIndex() == 1 &&
+                                                                                                                                            libCtrl->folderIdAtVisibleRow(2) == oldChild;
+                                                                                                                                        auto* createIn = findVisualByName(listBox, QStringLiteral("folderInlineCreateInput"));
+                                                                                                                                        if (createIn != nullptr) {
+                                                                                                                                            createIn->setProperty("text", QStringLiteral("置顶子项"));
+                                                                                                                                            QMetaObject::invokeMethod(createIn, "commitEdit");
+                                                                                                                                            QCoreApplication::processEvents();
+                                                                                                                                        }
+                                                                                                                                        QTimer::singleShot(200, smokeWin, [smokeWin, listBox, libCtrl, sendClick, findVisualByName, r1, r2, oldChild, subDraftTopOk]() {
+                                                                                                                                            const QString topChild = libCtrl->folderIdAtVisibleRow(1);
+                                                                                                                                            const bool subCommittedTopOk =
+                                                                                                                                                !topChild.isEmpty() &&
+                                                                                                                                                topChild != oldChild &&
+                                                                                                                                                libCtrl->folderNameById(topChild) == QStringLiteral("置顶子项") &&
+                                                                                                                                                libCtrl->folderIdAtVisibleRow(2) == oldChild &&
+                                                                                                                                                libCtrl->folderIdAtVisibleRow(3) == r2;
+
+                                                                                                                                            // 2) 右键第 0 行(r1，含已展开的 2 个子项) -> 点击「新建同级文件夹」，草稿行必须在 row 3（r1 整棵子树之后、r2 之前）
+                                                                                                                                            sendClick(listBox->mapToScene(QPointF(80.0, 15.0)), Qt::RightButton);
+                                                                                                                                            auto* sibItem = smokeWin->findChild<QQuickItem*>(QStringLiteral("ctxCreateSiblingFolderItem"));
+                                                                                                                                            if (sibItem != nullptr) {
+                                                                                                                                                sendClick(sibItem->mapToScene(QPointF(sibItem->width() * 0.5, sibItem->height() * 0.5)), Qt::LeftButton);
+                                                                                                                                            }
+                                                                                                                                            QTimer::singleShot(160, smokeWin, [smokeWin, listBox, libCtrl, findVisualByName, r1, r2, topChild, oldChild, subDraftTopOk, subCommittedTopOk]() {
+                                                                                                                                                const bool sibDraftNextOk =
+                                                                                                                                                    libCtrl->inlineFolderCreateActive() &&
+                                                                                                                                                    libCtrl->inlineDraftRowIndex() == 3 &&
+                                                                                                                                                    libCtrl->folderIdAtVisibleRow(4) == r2;
+                                                                                                                                                auto* sibIn = findVisualByName(listBox, QStringLiteral("folderInlineCreateInput"));
+                                                                                                                                                if (sibIn != nullptr) {
+                                                                                                                                                    sibIn->setProperty("text", QStringLiteral("同级下位"));
+                                                                                                                                                    QMetaObject::invokeMethod(sibIn, "commitEdit");
+                                                                                                                                                    QCoreApplication::processEvents();
+                                                                                                                                                }
+                                                                                                                                                QTimer::singleShot(200, smokeWin, [libCtrl, r1, r2, topChild, oldChild, subDraftTopOk, subCommittedTopOk, sibDraftNextOk]() {
+                                                                                                                                                    const QString nextSib = libCtrl->folderIdAtVisibleRow(3);
+                                                                                                                                                    const bool sibCommittedNextOk =
+                                                                                                                                                        !nextSib.isEmpty() &&
+                                                                                                                                                        libCtrl->folderNameById(nextSib) == QStringLiteral("同级下位") &&
+                                                                                                                                                        libCtrl->folderIdAtVisibleRow(0) == r1 &&
+                                                                                                                                                        libCtrl->folderIdAtVisibleRow(1) == topChild &&
+                                                                                                                                                        libCtrl->folderIdAtVisibleRow(2) == oldChild &&
+                                                                                                                                                        libCtrl->folderIdAtVisibleRow(4) == r2;
+                                                                                                                                                    qInfo().noquote()
+                                                                                                                                                        << QStringLiteral("[Smoke FolderCreatePos] subDraft=%1 subCommit=%2 sibDraft=%3 sibCommit=%4")
+                                                                                                                                                               .arg(subDraftTopOk ? 1 : 0)
+                                                                                                                                                               .arg(subCommittedTopOk ? 1 : 0)
+                                                                                                                                                               .arg(sibDraftNextOk ? 1 : 0)
+                                                                                                                                                               .arg(sibCommittedNextOk ? 1 : 0);
+                                                                                                                                                    const bool stage12Ok =
+                                                                                                                                                        subDraftTopOk && subCommittedTopOk &&
+                                                                                                                                                        sibDraftNextOk && sibCommittedNextOk;
+                                                                                                                                                    QCoreApplication::exit(stage12Ok ? 0 : 20);
+                                                                                                                                                });
+                                                                                                                                            });
+                                                                                                                                        });
+                                                                                                                                    });
+                                                                                                                                });
+                                                                                                                            });
+                                                                                                                        });
                                                                                                                     });
                                                                                                                 });
                                                                                                             });

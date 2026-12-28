@@ -61,6 +61,7 @@ private slots:
     void libraryFolderExportAndMiaoPackRoundtrip();
     void folderReorderAndMoveTargetCandidatesPersistence();
     void folderDeleteChoiceKeepOrDeleteAssets();
+    void folderCreateSiblingAfterAndSubfolderAtTop();
 };
 
 void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
@@ -658,8 +659,8 @@ void OrganizeTest::folderReorderAndMoveTargetCandidatesPersistence() {
         const QString nm = QStringLiteral("目录_%1").arg(i, 2, 10, QLatin1Char('0'));
         rootNames.append(nm);
         org.createFolder(QString(), nm);
+        QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), i, 5000);
     }
-    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 12, 5000);
 
     QStringList rootIds;
     for (const QString& nm : rootNames) {
@@ -850,6 +851,128 @@ void OrganizeTest::folderDeleteChoiceKeepOrDeleteAssets() {
     QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 2, 5000);
 
     lib.shutdown();
+    engine.shutdown();
+}
+
+void OrganizeTest::folderCreateSiblingAfterAndSubfolderAtTop() {
+    // 1) FolderTreeModel 就地新建草稿行位置与树形连线校验
+    miaopic::FolderTreeModel tree;
+    tree.setTreeFromJson(QJsonArray{
+        QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("r1")},
+            {QStringLiteral("name"), QStringLiteral("根一")},
+            {QStringLiteral("children"),
+             QJsonArray{
+                 QJsonObject{{QStringLiteral("id"), QStringLiteral("c1")},
+                             {QStringLiteral("name"), QStringLiteral("子一")}},
+                 QJsonObject{{QStringLiteral("id"), QStringLiteral("c2")},
+                             {QStringLiteral("name"), QStringLiteral("子二")}},
+             }},
+        },
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("r2")},
+                    {QStringLiteral("name"), QStringLiteral("根二")}},
+    });
+
+    // 新建子文件夹（prepend = true）：展开 r1 且草稿行在子文件夹树顶部（row 1，位于 c1 之前）
+    tree.beginInlineCreate(QStringLiteral("r1"), QString(), true);
+    QCOMPARE(tree.rowCount(), 5);
+    QCOMPARE(tree.inlineDraftRowIndex(), 1);
+    QCOMPARE(tree.data(tree.index(1), miaopic::FolderTreeModel::IsInlineDraftRole).toBool(), true);
+    QCOMPARE(tree.data(tree.index(1), miaopic::FolderTreeModel::IsLastSiblingRole).toBool(), false);
+    QCOMPARE(tree.folderIdAtVisibleRow(2), QStringLiteral("c1"));
+    QCOMPARE(tree.folderIdAtVisibleRow(3), QStringLiteral("c2"));
+    QCOMPARE(tree.data(tree.index(3), miaopic::FolderTreeModel::IsLastSiblingRole).toBool(), true);
+    tree.cancelInlineCreate();
+
+    // 在已展开的 r1 上新建同级文件夹（after = r1）：草稿行出现在 r1 整棵子树之后、r2 之前（row 3）
+    tree.beginInlineCreate(QString(), QStringLiteral("r1"), false);
+    QCOMPARE(tree.rowCount(), 5);
+    QCOMPARE(tree.inlineDraftRowIndex(), 3);
+    QCOMPARE(tree.folderIdAtVisibleRow(0), QStringLiteral("r1"));
+    QCOMPARE(tree.folderIdAtVisibleRow(1), QStringLiteral("c1"));
+    QCOMPARE(tree.folderIdAtVisibleRow(2), QStringLiteral("c2"));
+    QCOMPARE(tree.data(tree.index(3), miaopic::FolderTreeModel::IsInlineDraftRole).toBool(), true);
+    QCOMPARE(tree.data(tree.index(3), miaopic::FolderTreeModel::DepthRole).toInt(), 0);
+    QCOMPARE(tree.folderIdAtVisibleRow(4), QStringLiteral("r2"));
+    tree.cancelInlineCreate();
+
+    // 在子级 c1 上新建同级文件夹（after = c1）：草稿行插在 c1 与 c2 之间（row 2）
+    tree.beginInlineCreate(QStringLiteral("r1"), QStringLiteral("c1"), false);
+    QCOMPARE(tree.inlineDraftRowIndex(), 2);
+    QCOMPARE(tree.data(tree.index(1), miaopic::FolderTreeModel::IsLastSiblingRole).toBool(), false);
+    QCOMPARE(tree.data(tree.index(2), miaopic::FolderTreeModel::IsLastSiblingRole).toBool(), false);
+    QCOMPARE(tree.data(tree.index(3), miaopic::FolderTreeModel::IsLastSiblingRole).toBool(), true);
+    tree.cancelInlineCreate();
+
+    // 在子级末位 c2 上新建同级文件夹（after = c2）：c2 不再是末位，草稿行成为末位（row 3）
+    tree.beginInlineCreate(QStringLiteral("r1"), QStringLiteral("c2"), false);
+    QCOMPARE(tree.inlineDraftRowIndex(), 3);
+    QCOMPARE(tree.data(tree.index(2), miaopic::FolderTreeModel::IsLastSiblingRole).toBool(), false);
+    QCOMPARE(tree.data(tree.index(3), miaopic::FolderTreeModel::IsLastSiblingRole).toBool(), true);
+    tree.cancelInlineCreate();
+
+    // 2) 端到端控制器 + SQLite 持久化校验
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("create-pos-lib/library.db"));
+    const QString cfgDir = tmp.filePath(QStringLiteral("cfg"));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(cfgDir);
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, cfgDir, false);
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    org.createFolder(QString(), QStringLiteral("根A"));
+    org.createFolder(QString(), QStringLiteral("根B"));
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 2, 5000);
+    const QString rootA = findFolderId(lib.flatFolders(), QStringLiteral("根A"));
+    const QString rootB = findFolderId(lib.flatFolders(), QStringLiteral("根B"));
+    QVERIFY(!rootA.isEmpty() && !rootB.isEmpty());
+
+    // 在根A 的下一个位置新建同级文件夹「根A之后」
+    org.createFolder(QString(), QStringLiteral("根A之后"), rootA, false);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 3, 5000);
+    const QString rootAfterA = findFolderId(lib.flatFolders(), QStringLiteral("根A之后"));
+    QCOMPARE(lib.folderIdAtVisibleRow(0), rootA);
+    QCOMPARE(lib.folderIdAtVisibleRow(1), rootAfterA);
+    QCOMPARE(lib.folderIdAtVisibleRow(2), rootB);
+
+    // 在根A 下依次以 prepend = true 新建子文件夹「子1」「子2」，「子2」应在子文件夹树顶部
+    org.createFolder(rootA, QStringLiteral("子1"), QString(), true);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 4, 5000);
+    org.createFolder(rootA, QStringLiteral("子2"), QString(), true);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 5, 5000);
+    const QString sub1 = findFolderId(lib.flatFolders(), QStringLiteral("子1"));
+    const QString sub2 = findFolderId(lib.flatFolders(), QStringLiteral("子2"));
+    QCOMPARE(lib.folderIdAtVisibleRow(0), rootA);
+    QCOMPARE(lib.folderIdAtVisibleRow(1), sub2);
+    QCOMPARE(lib.folderIdAtVisibleRow(2), sub1);
+    QCOMPARE(lib.folderIdAtVisibleRow(3), rootAfterA);
+    QCOMPARE(lib.folderIdAtVisibleRow(4), rootB);
+
+    // 重启库验证顺序完整持久化
+    lib.shutdown();
+    miaopic::LibraryController lib2(nullptr);
+    lib2.initialize(&engine, &registry, &shell, cfgDir, false);
+    lib2.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib2.libraryOpen() && lib2.totalFolderCount() == 5, 5000);
+    lib2.expandFolderPath(rootA);
+    QCOMPARE(lib2.folderIdAtVisibleRow(0), rootA);
+    QCOMPARE(lib2.folderIdAtVisibleRow(1), sub2);
+    QCOMPARE(lib2.folderIdAtVisibleRow(2), sub1);
+    QCOMPARE(lib2.folderIdAtVisibleRow(3), rootAfterA);
+    QCOMPARE(lib2.folderIdAtVisibleRow(4), rootB);
+
+    lib2.shutdown();
     engine.shutdown();
 }
 

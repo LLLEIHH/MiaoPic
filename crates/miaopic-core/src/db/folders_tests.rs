@@ -609,3 +609,62 @@
         assert!(fractional::is_strictly_sorted(&child_keys));
         let _ = f3;
     }
+
+    #[test]
+    fn create_at_inserts_after_sibling_and_prepends_subfolder_with_renumber_fallback() {
+        let (_tmp, db) = setup();
+        let r1 = create(db.conn(), None, "R1").unwrap();
+        let r2 = create(db.conn(), None, "R2").unwrap();
+        let r3 = create(db.conn(), None, "R3").unwrap();
+
+        // 新建同级文件夹：插在 R1 下一个位置 → [R1, R1_next, R2, R3]
+        let r1_next = create_at(db.conn(), None, "R1_next", InsertPosition::After(&r1.id)).unwrap();
+        // 插在末尾 R3 之后 → [R1, R1_next, R2, R3, R3_next]
+        let r3_next = create_at(db.conn(), None, "R3_next", InsertPosition::After(&r3.id)).unwrap();
+        // 参考节点不存在时优雅回退至末尾
+        let fallback_tail =
+            create_at(db.conn(), None, "Fallback", InsertPosition::After("nonexistent")).unwrap();
+
+        let roots: Vec<String> =
+            list_children(db.conn(), None).unwrap().into_iter().map(|f| f.id).collect();
+        assert_eq!(roots, vec![r1.id.clone(), r1_next.id, r2.id, r3.id, r3_next.id, fallback_tail.id]);
+
+        // 新建子文件夹：每次均插入子文件夹树顶部 → [S3, S2, S1]
+        let s1 = create_at(db.conn(), Some(&r1.id), "S1", InsertPosition::Start).unwrap();
+        let s2 = create_at(db.conn(), Some(&r1.id), "S2", InsertPosition::Start).unwrap();
+        let s3 = create_at(db.conn(), Some(&r1.id), "S3", InsertPosition::Start).unwrap();
+        let kids: Vec<String> =
+            list_children(db.conn(), Some(&r1.id)).unwrap().into_iter().map(|f| f.id).collect();
+        assert_eq!(kids, vec![s3.id.clone(), s2.id.clone(), s1.id.clone()]);
+
+        // 在子级里新建同级文件夹（插在 S2 之后）→ [S3, S2, S2_next, S1]
+        let s2_next =
+            create_at(db.conn(), Some(&r1.id), "S2_next", InsertPosition::After(&s2.id)).unwrap();
+        let kids2: Vec<String> =
+            list_children(db.conn(), Some(&r1.id)).unwrap().into_iter().map(|f| f.id).collect();
+        assert_eq!(kids2, vec![s3.id.clone(), s2.id.clone(), s2_next.id.clone(), s1.id.clone()]);
+
+        // 人为制造重复键 '0000'，验证 Start 与 After 均自动重排且严格升序
+        db.conn()
+            .execute("UPDATE folders SET sort_order = '0000' WHERE parent_id = ?1", [&r1.id])
+            .unwrap();
+        let s_top = create_at(db.conn(), Some(&r1.id), "S_top", InsertPosition::Start).unwrap();
+        let kids3 = list_children(db.conn(), Some(&r1.id)).unwrap();
+        assert_eq!(kids3[0].id, s_top.id);
+        let keys3: Vec<String> = kids3.iter().map(|f| f.sort_order.clone()).collect();
+        assert!(fractional::is_strictly_sorted(&keys3), "prepend renumber 后必须严格升序: {keys3:?}");
+
+        db.conn()
+            .execute("UPDATE folders SET sort_order = 'VVVV' WHERE parent_id = ?1", [&r1.id])
+            .unwrap();
+        let before_ids: Vec<String> =
+            list_children(db.conn(), Some(&r1.id)).unwrap().into_iter().map(|f| f.id).collect();
+        let anchor_id = before_ids[1].clone();
+        let s_mid =
+            create_at(db.conn(), Some(&r1.id), "S_mid", InsertPosition::After(&anchor_id)).unwrap();
+        let kids4 = list_children(db.conn(), Some(&r1.id)).unwrap();
+        assert_eq!(kids4[1].id, anchor_id);
+        assert_eq!(kids4[2].id, s_mid.id);
+        let keys4: Vec<String> = kids4.iter().map(|f| f.sort_order.clone()).collect();
+        assert!(fractional::is_strictly_sorted(&keys4), "after renumber 后必须严格升序: {keys4:?}");
+    }

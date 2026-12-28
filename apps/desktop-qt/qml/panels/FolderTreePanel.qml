@@ -16,6 +16,7 @@ ColumnLayout {
     property string pendingMenuAction: ""
     property string pendingTargetId: ""
     property string pendingTargetName: ""
+    property string pendingAnchorFolderId: ""
 
     readonly property int indentStep: 16
     readonly property int baseLeftMargin: 6
@@ -76,7 +77,7 @@ ColumnLayout {
 
             TextInput {
                 id: editorInput
-                objectName: editorBox.isRenameMode ? "folderInlineRenameInput" : ""
+                objectName: editorBox.isRenameMode ? "folderInlineRenameInput" : "folderInlineCreateInput"
                 anchors { fill: parent; leftMargin: 6; rightMargin: 6 }
                 verticalAlignment: TextInput.AlignVCenter
                 selectByMouse: true
@@ -98,8 +99,10 @@ ColumnLayout {
                         if (typed.length > 0 && typed !== oldName) OrganizeController.renameFolder(fid, typed)
                     } else {
                         const pid = editorBox.targetParentFolderId
+                        const afterId = LibraryController.inlineFolderCreateAfterId
+                        const prepend = LibraryController.inlineFolderCreatePrepend
                         LibraryController.cancelInlineCreateFolder()
-                        OrganizeController.createFolder(pid, typed.length > 0 ? typed : "新建文件夹")
+                        OrganizeController.createFolder(pid, typed.length > 0 ? typed : "新建文件夹", afterId, prepend)
                     }
                 }
 
@@ -370,9 +373,12 @@ ColumnLayout {
         interval: 45
         repeat: false
         onTriggered: {
-            const act = treeRoot.pendingMenuAction, fid = treeRoot.pendingTargetId, fname = treeRoot.pendingTargetName
+            const act = treeRoot.pendingMenuAction, fid = treeRoot.pendingTargetId, fname = treeRoot.pendingTargetName, anchorId = treeRoot.pendingAnchorFolderId
             treeRoot.pendingMenuAction = ""
-            if (act === "createFolder") LibraryController.beginInlineCreateFolder(fid)
+            treeRoot.pendingAnchorFolderId = ""
+            if (act === "createFolder") LibraryController.beginInlineCreateFolder(fid, "", false)
+            else if (act === "createSiblingFolder") LibraryController.beginInlineCreateFolder(fid, anchorId, false)
+            else if (act === "createSubfolder") LibraryController.beginInlineCreateFolder(fid, "", true)
             else if (act === "dissolveFolder") OrganizeController.requestDissolveFolder(fid)
             else if (act === "deleteFolderWithAssets") OrganizeController.requestDeleteFolderWithAssets(fid)
             else if (act === "renameFolder") treeRoot.beginInlineRename(fid)
@@ -472,13 +478,24 @@ ColumnLayout {
             enabled: folderContextMenu.canWrite
             leadingIconName: "folder-plus"
             text: folderContextMenu.isOnFolder ? "新建同级文件夹" : "新建文件夹"
-            onTriggered: treeRoot.scheduleMenuAction("createFolder", folderContextMenu.isOnFolder ? folderContextMenu.targetParentFolderId : "", folderContextMenu.targetFolderName)
+            onTriggered: {
+                if (folderContextMenu.isOnFolder) {
+                    treeRoot.pendingAnchorFolderId = folderContextMenu.targetFolderId
+                    treeRoot.scheduleMenuAction("createSiblingFolder", folderContextMenu.targetParentFolderId, folderContextMenu.targetFolderName)
+                } else {
+                    treeRoot.pendingAnchorFolderId = ""
+                    treeRoot.scheduleMenuAction("createFolder", "", "")
+                }
+            }
         }
         MContextMenuItem {
             objectName: "ctxCreateFolderItem"
             visible: folderContextMenu.isOnFolder; enabled: folderContextMenu.canWrite
             text: "新建子文件夹"
-            onTriggered: treeRoot.scheduleMenuAction("createFolder", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
+            onTriggered: {
+                treeRoot.pendingAnchorFolderId = ""
+                treeRoot.scheduleMenuAction("createSubfolder", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
+            }
         }
         MContextMenuItem {
             objectName: "ctxDissolveFolderItem"

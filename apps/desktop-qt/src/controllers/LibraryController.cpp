@@ -473,7 +473,8 @@ void LibraryController::openSubfolder(const QString& folderId) {
     selectSection(QStringLiteral("folder"), fid);
 }
 
-void LibraryController::beginInlineCreateFolder(const QString& parentId) {
+void LibraryController::beginInlineCreateFolder(const QString& parentId,
+                                                const QString& afterFolderId, bool prepend) {
     if (!m_libraryOpen || m_readOnly) {
         if (m_shellCtrl != nullptr) {
             m_shellCtrl->showToast(
@@ -483,7 +484,7 @@ void LibraryController::beginInlineCreateFolder(const QString& parentId) {
         }
         return;
     }
-    m_folderModel.beginInlineCreate(parentId);
+    m_folderModel.beginInlineCreate(parentId, afterFolderId, prepend);
 }
 
 struct LibraryController::ParsedSnapshotData {

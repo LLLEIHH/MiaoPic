@@ -1162,6 +1162,16 @@ struct MiaoFfiResult miaopic_folder_create_async(const struct MiaoEngineHandle *
                                                  MiaoFfiAsyncCallback callback,
                                                  void *user_data);
 
+struct MiaoFfiResult miaopic_folder_create_at_async(const struct MiaoEngineHandle *handle,
+                                                    uint64_t request_id,
+                                                    const char *db_path,
+                                                    const char *parent_id,
+                                                    const char *name,
+                                                    const char *after_folder_id,
+                                                    int32_t prepend,
+                                                    MiaoFfiAsyncCallback callback,
+                                                    void *user_data);
+
 struct MiaoFfiResult miaopic_folder_rename_async(const struct MiaoEngineHandle *handle,
                                                  uint64_t request_id,
                                                  const char *db_path,

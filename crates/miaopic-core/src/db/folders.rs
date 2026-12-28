@@ -154,8 +154,29 @@ fn rewrite_subtree_paths(
     Ok(())
 }
 
-/// 新建文件夹。`parent_id = None` 时创建在根层。
+/// 新建文件夹在同级中的插入位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertPosition<'a> {
+    /// 追加到同级末尾（默认行为）。
+    End,
+    /// 插入到同级顶部（第一个位置，用于新建子文件夹）。
+    Start,
+    /// 插入到指定同级文件夹之后（用于新建同级文件夹；若参考项不存在则回退至末尾）。
+    After(&'a str),
+}
+
+/// 新建文件夹。`parent_id = None` 时创建在根层（追加至同级末尾）。
 pub fn create(conn: &Connection, parent_id: Option<&str>, name: &str) -> MiaoResult<Folder> {
+    create_at(conn, parent_id, name, InsertPosition::End)
+}
+
+/// 按指定同级插入位置新建文件夹（默认分数索引 O(1) 分配；键空间耗尽或存在重复键时自动重排该层同级）。
+pub fn create_at(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    name: &str,
+    position: InsertPosition<'_>,
+) -> MiaoResult<Folder> {
     let name = validate_folder_name(name)?;
     let parent_path = match parent_id {
         None => "/".to_string(),
@@ -166,15 +187,60 @@ pub fn create(conn: &Connection, parent_id: Option<&str>, name: &str) -> MiaoRes
 
     let id = super::ids::new_id();
     let path = format!("{parent_path}{id}/");
-    let sort_order = next_sort_order(conn, parent_id)?;
     let now = now_ms();
 
-    conn.execute(
-        "INSERT INTO folders (id,parent_id,name,path,sort_order,color,icon,created_at,updated_at,hlc_ts)
-         VALUES (?1,?2,?3,?4,?5,NULL,NULL,?6,?6,'')",
-        params![id, parent_id, name, path, sort_order, now],
-    )?;
+    with_savepoint(conn, "sp_folder_create", || {
+        let sort_order = alloc_insert_sort_order(conn, parent_id, position, now)?;
+        conn.execute(
+            "INSERT INTO folders (id,parent_id,name,path,sort_order,color,icon,created_at,updated_at,hlc_ts)
+             VALUES (?1,?2,?3,?4,?5,NULL,NULL,?6,?6,'')",
+            params![id, parent_id, name, path, sort_order, now],
+        )?;
+        Ok(())
+    })?;
     get(conn, &id)?.ok_or_else(|| MiaoError::Unknown("新建文件夹后读取失败".into()))
+}
+
+fn alloc_insert_sort_order(
+    conn: &Connection,
+    parent_id: Option<&str>,
+    position: InsertPosition<'_>,
+    now: i64,
+) -> MiaoResult<String> {
+    let siblings = list_sibling_orders(conn, parent_id)?;
+    let insert_idx = match position {
+        InsertPosition::End => siblings.len(),
+        InsertPosition::Start => 0,
+        InsertPosition::After(raw_after) => {
+            let clean = raw_after.trim();
+            if clean.is_empty() {
+                siblings.len()
+            } else {
+                siblings
+                    .iter()
+                    .position(|(sid, _)| sid == clean)
+                    .map(|idx| idx + 1)
+                    .unwrap_or(siblings.len())
+            }
+        }
+    };
+
+    let prev = insert_idx.checked_sub(1).map(|i| siblings[i].1.as_str());
+    let next = siblings.get(insert_idx).map(|(_, s)| s.as_str());
+    if let Ok(key) = fractional::between(prev, next) {
+        return Ok(key);
+    }
+
+    // 键空间耗尽或同级存在历史重复键：为已有同级 + 新建项统一重排等间距分数键
+    let keys = fractional::renumber(siblings.len() + 1)
+        .ok_or_else(|| MiaoError::InvalidArgs("同级文件夹数量超出排序重排上限".into()))?;
+    let mut stmt =
+        conn.prepare_cached("UPDATE folders SET sort_order = ?2, updated_at = ?3 WHERE id = ?1")?;
+    for (idx, (sid, _)) in siblings.iter().enumerate() {
+        let slot = if idx < insert_idx { idx } else { idx + 1 };
+        stmt.execute(params![sid, &keys[slot], now])?;
+    }
+    Ok(keys[insert_idx].clone())
 }
 
 fn list_sibling_orders(

@@ -15,17 +15,27 @@
 
 namespace miaopic {
 
-void OrganizeController::createFolder(const QString& parentId, const QString& name) {
+void OrganizeController::createFolder(const QString& parentId, const QString& name,
+                                      const QString& afterFolderId, bool prepend) {
     const QString trimmed = name.trimmed();
     if (trimmed.isEmpty() || !ensureWritable(QStringLiteral("createFolder"))) return;
+    const QString cleanParent = parentId.trimmed();
+    const QString cleanAfter = prepend ? QString() : afterFolderId.trimmed();
+    const QByteArray parentUtf8 = cleanParent.toUtf8();
+    const QByteArray nameUtf8 = trimmed.toUtf8();
+    const QByteArray afterUtf8 = cleanAfter.toUtf8();
     dispatchOrg(
-        miaopic_folder_create_async, QStringLiteral("createFolder"),
+        miaopic_folder_create_at_async, QStringLiteral("createFolder"),
         QStringLiteral("新建文件夹失败："), false,
-        [this, trimmed](const QJsonObject&) {
+        [this, trimmed, cleanParent](const QJsonObject&) {
+            if (!cleanParent.isEmpty() && m_libraryCtrl != nullptr) {
+                m_libraryCtrl->expandFolderPath(cleanParent);
+            }
             completeMutation(QStringLiteral("createFolder"),
                              QStringLiteral("已创建文件夹「%1」").arg(trimmed), false);
         },
-        FfiAsync::cStrOrNull(parentId.trimmed().toUtf8()), trimmed.toUtf8().constData());
+        FfiAsync::cStrOrNull(parentUtf8), nameUtf8.constData(), FfiAsync::cStrOrNull(afterUtf8),
+        prepend ? 1 : 0);
 }
 
 void OrganizeController::renameFolder(const QString& folderId, const QString& newName) {

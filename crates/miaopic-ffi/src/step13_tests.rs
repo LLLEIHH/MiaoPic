@@ -296,6 +296,61 @@ fn step13_folders_tags_meta_multiselect_and_trash_full_cycle() {
             .collect();
         assert_eq!(root_ids, vec![fd.as_str(), fa.as_str(), fc.as_str()]);
 
+        // 10) 按位新建文件夹：在 fd 下一个位置新建同级，以及在 fa 子树顶部新建子文件夹
+        let name_after_fd = CString::new("同级插队").unwrap();
+        take_res(miaopic_folder_create_at_async(
+            eng,
+            68,
+            db_c.as_ptr(),
+            std::ptr::null(),
+            name_after_fd.as_ptr(),
+            fd_c.as_ptr(),
+            0,
+            Some(on_done),
+            ud,
+        ));
+        let (c_sib, m_sib, j_sib) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(c_sib, MiaoFfiErrorCode::Ok, "{m_sib}");
+        let f_sib = serde_json::from_str::<Value>(&j_sib).unwrap()["id"].as_str().unwrap().to_string();
+
+        let name_top_sub = CString::new("置顶子目录").unwrap();
+        take_res(miaopic_folder_create_at_async(
+            eng,
+            69,
+            db_c.as_ptr(),
+            fa_c.as_ptr(),
+            name_top_sub.as_ptr(),
+            std::ptr::null(),
+            1,
+            Some(on_done),
+            ud,
+        ));
+        let (c_sub, m_sub, j_sub) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(c_sub, MiaoFfiErrorCode::Ok, "{m_sub}");
+        let f_top_sub = serde_json::from_str::<Value>(&j_sub).unwrap()["id"].as_str().unwrap().to_string();
+
+        take_res(miaopic_library_snapshot_async(eng, 70, db_c.as_ptr(), std::ptr::null(), Some(on_done), ud));
+        let snap_pos: Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap().2).unwrap();
+        let root_ids2: Vec<&str> = snap_pos["folderTree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(root_ids2, vec![fd.as_str(), f_sib.as_str(), fa.as_str(), fc.as_str()]);
+        let fa_kids: Vec<&str> = snap_pos["folderTree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == fa)
+            .unwrap()["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(fa_kids.first().copied(), Some(f_top_sub.as_str()));
+
         take_res(miaopic_library_close(eng, db_c.as_ptr()));
         take_res(miaopic_engine_destroy(eng));
     }

@@ -71,7 +71,9 @@ public:
     Q_INVOKABLE void toggleExpanded(const QString& folderId);
     Q_INVOKABLE void setExpanded(const QString& folderId, bool expanded);
     Q_INVOKABLE void expandPathToFolder(const QString& folderId);
-    Q_INVOKABLE void beginInlineCreate(const QString& parentId);
+    Q_INVOKABLE void beginInlineCreate(const QString& parentId,
+                                       const QString& afterFolderId = QString(),
+                                       bool prepend = false);
     Q_INVOKABLE void cancelInlineCreate();
 
     [[nodiscard]] QVariantList allFoldersFlat() const;
@@ -84,6 +86,8 @@ public:
     [[nodiscard]] int inlineDraftRowIndex() const noexcept;
     [[nodiscard]] int totalFolders() const noexcept { return m_totalFolders; }
     [[nodiscard]] bool inlineCreateActive() const noexcept { return m_inlineCreateActive; }
+    [[nodiscard]] QString inlineCreateAfterFolderId() const { return m_inlineCreateAfterId; }
+    [[nodiscard]] bool inlineCreatePrepend() const noexcept { return m_inlineCreatePrepend; }
 
 signals:
     void treeChanged();
@@ -103,7 +107,7 @@ private:
     bool expandPathTo(const QVector<FolderTreeNode>& nodes, const QString& targetId);
     void rebuildVisibleRows();
     void appendVisible(const QVector<FolderTreeNode>& nodes, const QString& parentId, int depth,
-                       int ancestorMask, bool appendDraftAtEnd, QVector<VisibleFolderRow>& out);
+                       int ancestorMask, bool hasDraftAtLevel, QVector<VisibleFolderRow>& out);
 
     QVector<FolderTreeNode> m_roots;
     QVector<VisibleFolderRow> m_rows;
@@ -113,6 +117,8 @@ private:
     int m_totalFolders = 0;
     bool m_inlineCreateActive = false;
     QString m_inlineCreateParentId;
+    QString m_inlineCreateAfterId;
+    bool m_inlineCreatePrepend = false;
 };
 
 }  // namespace miaopic

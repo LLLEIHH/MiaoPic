@@ -68,6 +68,26 @@ pub unsafe extern "C" fn miaopic_folder_create_async(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn miaopic_folder_create_at_async(
+    handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, parent_id: *const c_char,
+    name: *const c_char, after_folder_id: *const c_char, prepend: i32,
+    callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let (db, parent, fname, after) = (
+            req_path(db_path, "db_path")?,
+            opt_cstr(parent_id, "parent_id")?,
+            req_cstr(name, "name")?,
+            opt_cstr(after_folder_id, "after_folder_id")?,
+        );
+        let is_prepend = prepend != 0;
+        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
+            folder_create_at_sync(&db, parent.as_deref(), &fname, after.as_deref(), is_prepend)
+        }))
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn miaopic_folder_rename_async(
     handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, folder_id: *const c_char,
     new_name: *const c_char, callback: MiaoFfiAsyncCallback, user_data: *mut c_void,

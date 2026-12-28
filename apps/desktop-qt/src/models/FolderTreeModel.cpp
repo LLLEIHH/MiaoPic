@@ -77,6 +77,8 @@ void FolderTreeModel::clear() {
     m_totalFolders = 0;
     m_inlineCreateActive = false;
     m_inlineCreateParentId.clear();
+    m_inlineCreateAfterId.clear();
+    m_inlineCreatePrepend = false;
     endResetModel();
     if (hadDraft) emit inlineCreateChanged();
     emit treeChanged();
@@ -107,9 +109,12 @@ void FolderTreeModel::expandPathToFolder(const QString& folderId) {
     }
 }
 
-void FolderTreeModel::beginInlineCreate(const QString& parentId) {
+void FolderTreeModel::beginInlineCreate(const QString& parentId, const QString& afterFolderId,
+                                        bool prepend) {
     m_inlineCreateActive = true;
     m_inlineCreateParentId = parentId.trimmed();
+    m_inlineCreateAfterId = prepend ? QString() : afterFolderId.trimmed();
+    m_inlineCreatePrepend = prepend;
     if (!m_inlineCreateParentId.isEmpty()) {
         expandPathTo(m_roots, m_inlineCreateParentId);
         m_expandedIds.insert(m_inlineCreateParentId);
@@ -122,6 +127,8 @@ void FolderTreeModel::cancelInlineCreate() {
     if (!m_inlineCreateActive) return;
     m_inlineCreateActive = false;
     m_inlineCreateParentId.clear();
+    m_inlineCreateAfterId.clear();
+    m_inlineCreatePrepend = false;
     rebuildVisibleRows();
     emit inlineCreateChanged();
 }
@@ -392,15 +399,40 @@ void FolderTreeModel::rebuildVisibleRows() {
 }
 
 void FolderTreeModel::appendVisible(const QVector<FolderTreeNode>& nodes, const QString& parentId,
-                                    int depth, int ancestorMask, bool appendDraftAtEnd,
+                                    int depth, int ancestorMask, bool hasDraftAtLevel,
                                     QVector<VisibleFolderRow>& out) {
-    const int totalSiblings = static_cast<int>(nodes.size()) + (appendDraftAtEnd ? 1 : 0);
+    int draftSlot = -1;
+    if (hasDraftAtLevel) {
+        if (m_inlineCreatePrepend) {
+            draftSlot = 0;
+        } else if (!m_inlineCreateAfterId.isEmpty()) {
+            int found = -1;
+            for (int i = 0; i < nodes.size(); ++i) {
+                if (nodes.at(i).id == m_inlineCreateAfterId) {
+                    found = i;
+                    break;
+                }
+            }
+            draftSlot = (found >= 0) ? (found + 1) : static_cast<int>(nodes.size());
+        } else {
+            draftSlot = static_cast<int>(nodes.size());
+        }
+    }
+
+    auto emitDraft = [&](bool draftIsLast) {
+        out.append(VisibleFolderRow{QStringLiteral("__inline_new__"), parentId, {}, {}, depth, 0, 0,
+                                    false, false, draftIsLast, ancestorMask, true});
+    };
+
+    if (draftSlot == 0) {
+        emitDraft(nodes.isEmpty());
+    }
     for (int i = 0; i < nodes.size(); ++i) {
         const FolderTreeNode& n = nodes.at(i);
         const bool childHasDraft = m_inlineCreateActive && m_inlineCreateParentId == n.id;
         const bool hasKids = !n.children.isEmpty() || childHasDraft;
         const bool isExpanded = hasKids && (m_expandedIds.contains(n.id) || childHasDraft);
-        const bool isLast = (i == totalSiblings - 1);
+        const bool isLast = (draftSlot > i) ? false : (i == nodes.size() - 1);
 
         out.append(VisibleFolderRow{n.id, parentId, n.name, n.color, depth, n.assetCount,
                                     n.totalCount, hasKids, isExpanded, isLast, ancestorMask, false});
@@ -409,10 +441,9 @@ void FolderTreeModel::appendVisible(const QVector<FolderTreeNode>& nodes, const 
                 (!isLast && depth < 30) ? (ancestorMask | (1 << depth)) : ancestorMask;
             appendVisible(n.children, n.id, depth + 1, nextMask, childHasDraft, out);
         }
-    }
-    if (appendDraftAtEnd) {
-        out.append(VisibleFolderRow{QStringLiteral("__inline_new__"), parentId, {}, {}, depth, 0, 0,
-                                    false, false, true, ancestorMask, true});
+        if (draftSlot == i + 1) {
+            emitDraft(i == nodes.size() - 1);
+        }
     }
 }
 

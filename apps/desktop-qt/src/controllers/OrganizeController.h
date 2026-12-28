@@ -66,7 +66,8 @@ public:
     }
 
     // 文件夹 CRUD 与一图多分组
-    Q_INVOKABLE void createFolder(const QString& parentId, const QString& name);
+    Q_INVOKABLE void createFolder(const QString& parentId, const QString& name,
+                                  const QString& afterFolderId = QString(), bool prepend = false);
     Q_INVOKABLE void renameFolder(const QString& folderId, const QString& newName);
     Q_INVOKABLE void moveFolder(const QString& folderId, const QString& newParentId);
     Q_INVOKABLE void reorderFolder(const QString& folderId,

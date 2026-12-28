@@ -44,7 +44,7 @@ MModal {
     function submit(): void {
         const val = nameInput.text.trim(), m = actionModal.actionMode, tid = actionModal.targetId
         if (val.length === 0) return
-        if (m === "createFolder") OrganizeController.createFolder(tid, val)
+        if (m === "createFolder") OrganizeController.createFolder(tid, val, "", tid.length > 0)
         else if (m === "renameFolder") OrganizeController.renameFolder(tid, val)
         else if (m === "renameTag") OrganizeController.renameTag(tid, val)
         else if (m === "createSmartFolder") {

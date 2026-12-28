@@ -109,6 +109,8 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(int totalFolderCount READ totalFolderCount NOTIFY snapshotChanged)
     Q_PROPERTY(QObject* folderModel READ folderModel CONSTANT)
     Q_PROPERTY(bool inlineFolderCreateActive READ inlineFolderCreateActive NOTIFY inlineFolderCreateChanged)
+    Q_PROPERTY(QString inlineFolderCreateAfterId READ inlineFolderCreateAfterId NOTIFY inlineFolderCreateChanged)
+    Q_PROPERTY(bool inlineFolderCreatePrepend READ inlineFolderCreatePrepend NOTIFY inlineFolderCreateChanged)
     Q_PROPERTY(QVariantList tags READ tags NOTIFY tagsChanged)
     Q_PROPERTY(QVariantList smartFolders READ smartFolders NOTIFY snapshotChanged)
     Q_PROPERTY(QVariantList boards READ boards NOTIFY snapshotChanged)
@@ -189,7 +191,9 @@ public:
     bool optimisticReorderFolder(const QString& folderId, const QString& beforeFolderId) {
         return m_folderModel.reorderSibling(folderId, beforeFolderId);
     }
-    Q_INVOKABLE void beginInlineCreateFolder(const QString& parentId = QString());
+    Q_INVOKABLE void beginInlineCreateFolder(const QString& parentId = QString(),
+                                             const QString& afterFolderId = QString(),
+                                             bool prepend = false);
     Q_INVOKABLE void cancelInlineCreateFolder() { m_folderModel.cancelInlineCreate(); }
     Q_INVOKABLE void toggleTagFilter(const QString& tagId);
     Q_INVOKABLE void clearTagFilters();
@@ -324,6 +328,12 @@ public:
     [[nodiscard]] QObject* folderModel() noexcept { return &m_folderModel; }
     [[nodiscard]] bool inlineFolderCreateActive() const noexcept {
         return m_folderModel.inlineCreateActive();
+    }
+    [[nodiscard]] QString inlineFolderCreateAfterId() const {
+        return m_folderModel.inlineCreateAfterFolderId();
+    }
+    [[nodiscard]] bool inlineFolderCreatePrepend() const noexcept {
+        return m_folderModel.inlineCreatePrepend();
     }
     [[nodiscard]] QVariantList tags() const { return m_tags; }
     [[nodiscard]] QVariantList smartFolders() const { return m_smartFolders; }
