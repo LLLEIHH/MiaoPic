@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     自动解析 v3/Cargo.lock 与 .cargo-vendor，生成满足 GPL-3.0 第 7 条义务的 v3/THIRD_PARTY_NOTICES.md。
 #>

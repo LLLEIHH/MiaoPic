@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     MiaoPic v3 GPL-3.0 开源合规自动化门禁（源码依赖审计 + 发版暂存区三件套/违禁文件终审）。
 .PARAMETER StageDir

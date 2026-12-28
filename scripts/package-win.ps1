@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     MiaoPic v3 Windows x64 一键生产打包脚本。
 .DESCRIPTION
