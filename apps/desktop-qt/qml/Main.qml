@@ -237,6 +237,12 @@ Window {
             if (AppShellController.sidebarCollapsed) AppShellController.sidebarCollapsed = false
             appSidebar.beginInlineRenameActiveFolder()
         }
+        onDeleteActiveFolder: {
+            if (LibraryController.inlineFolderCreateActive || appSidebar.isInlineRenaming() || appSidebar.isFolderDragActive()) return
+            if (LibraryController.activeSection === "folder" && LibraryController.activeFolderId.length > 0) {
+                OrganizeController.requestDeleteFolderChoice(LibraryController.activeFolderId)
+            }
+        }
         onQuickRating: (stars) => root.applyQuickRating(stars)
         onEscapePressed: root.handleEscape()
     }

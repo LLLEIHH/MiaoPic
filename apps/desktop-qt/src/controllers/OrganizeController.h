@@ -81,6 +81,7 @@ public:
     Q_INVOKABLE void exportLibraryToPack(const QString& targetFileOrUrl);
     Q_INVOKABLE void exportFolderToPack(const QString& folderId, const QString& targetFileOrUrl,
                                         const QString& folderName = QString());
+    Q_INVOKABLE void requestDeleteFolderChoice(const QString& folderId);
     Q_INVOKABLE void requestDeleteFolderWithAssets(const QString& folderId);
     Q_INVOKABLE void confirmDeleteFolderWithAssets(const QString& folderId);
     Q_INVOKABLE void assignFolders(const QStringList& assetIds, const QStringList& folderIds,
@@ -150,6 +151,7 @@ signals:
                                 int exportedFolders, int exportedFiles);
     void packExportCompleted(const QString& packPath, int exportedFolders, int exportedFiles);
     void exportingChanged();
+    void folderDeleteChoiceRequested(const QVariantMap& plan);
     void folderDeleteAssetsConfirmRequested(const QVariantMap& plan);
     void indexedMultiFolderConfirmRequested(const QVariantMap& plan);
     void indexedRealDeleteConfirmRequested(const QVariantMap& plan);

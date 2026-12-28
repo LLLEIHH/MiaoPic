@@ -49,6 +49,10 @@ Item {
         return folderTreePanel.editingFolderId.length > 0 || boardPanel.editingBoardId.length > 0 || smartPanel.editingSmartId.length > 0
     }
 
+    function isFolderDragActive(): bool {
+        return folderTreePanel.folderDragActive
+    }
+
     function cancelInlineRename(): void {
         folderTreePanel.cancelInlineRename()
         boardPanel.cancelInlineRename()

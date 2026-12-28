@@ -60,6 +60,7 @@ private slots:
     void folderTreeIncrementalSignalsBatchFiltersAndInPlacePatching();
     void libraryFolderExportAndMiaoPackRoundtrip();
     void folderReorderAndMoveTargetCandidatesPersistence();
+    void folderDeleteChoiceKeepOrDeleteAssets();
 };
 
 void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
@@ -745,6 +746,110 @@ void OrganizeTest::folderReorderAndMoveTargetCandidatesPersistence() {
     QVERIFY(foundMovedUnderParent);
 
     lib2.shutdown();
+    engine.shutdown();
+}
+
+void OrganizeTest::folderDeleteChoiceKeepOrDeleteAssets() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("del-choice-lib/library.db"));
+    const QString cfgDir = tmp.filePath(QStringLiteral("cfg"));
+    const QString imgDir = tmp.filePath(QStringLiteral("src-imgs"));
+    QDir().mkpath(imgDir);
+
+    QVERIFY(writeColoredPng(imgDir + QStringLiteral("/keep.png"), 64, 64, QColor(50, 150, 220),
+                            QColor(240, 200, 80)));
+    QVERIFY(writeColoredPng(imgDir + QStringLiteral("/excl1.png"), 64, 64, QColor(220, 70, 60),
+                            QColor(240, 180, 180)));
+    QVERIFY(writeColoredPng(imgDir + QStringLiteral("/excl2.png"), 64, 64, QColor(180, 50, 140),
+                            QColor(180, 220, 240)));
+    QVERIFY(writeColoredPng(imgDir + QStringLiteral("/shared.png"), 64, 64, QColor(60, 180, 90),
+                            QColor(220, 240, 180)));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(cfgDir);
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, cfgDir, false);
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({imgDir}, QStringLiteral("managed"));
+    QTRY_COMPARE_WITH_TIMEOUT(impSpy.count(), 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 4, 5000);
+
+    QString keepAid, excl1Aid, excl2Aid, sharedAid;
+    for (int i = 0; i < lib.currentAssetCount(); ++i) {
+        const QString title = lib.cardTitleForIndex(i);
+        const QString aid = lib.cardAssetIdForIndex(i);
+        if (title == QStringLiteral("keep.png")) keepAid = aid;
+        else if (title == QStringLiteral("excl1.png")) excl1Aid = aid;
+        else if (title == QStringLiteral("excl2.png")) excl2Aid = aid;
+        else if (title == QStringLiteral("shared.png")) sharedAid = aid;
+    }
+    QVERIFY(!keepAid.isEmpty() && !excl1Aid.isEmpty() && !excl2Aid.isEmpty() &&
+            !sharedAid.isEmpty());
+
+    org.createFolder(QString(), QStringLiteral("仅删目录组"));
+    org.createFolder(QString(), QStringLiteral("连素材删组"));
+    org.createFolder(QString(), QStringLiteral("共享留存组"));
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 3, 5000);
+
+    const QString keepFid = findFolderId(lib.flatFolders(), QStringLiteral("仅删目录组"));
+    const QString delParentFid = findFolderId(lib.flatFolders(), QStringLiteral("连素材删组"));
+    const QString otherFid = findFolderId(lib.flatFolders(), QStringLiteral("共享留存组"));
+    QVERIFY(!keepFid.isEmpty() && !delParentFid.isEmpty() && !otherFid.isEmpty());
+
+    org.createFolder(keepFid, QStringLiteral("仅删子目录"));
+    org.createFolder(delParentFid, QStringLiteral("连删子目录"));
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 5, 5000);
+    const QString keepChildFid = findFolderId(lib.flatFolders(), QStringLiteral("仅删子目录"));
+    const QString delChildFid = findFolderId(lib.flatFolders(), QStringLiteral("连删子目录"));
+    QVERIFY(!keepChildFid.isEmpty() && !delChildFid.isEmpty());
+
+    QSignalSpy mutSpy(&org, &miaopic::OrganizeController::mutationCompleted);
+    org.assignFolders({keepAid}, {keepChildFid}, QStringLiteral("add"));
+    org.assignFolders({excl1Aid}, {delParentFid}, QStringLiteral("add"));
+    org.assignFolders({excl2Aid}, {delChildFid}, QStringLiteral("add"));
+    org.assignFolders({sharedAid}, {delParentFid, otherFid}, QStringLiteral("add"));
+    QTRY_VERIFY_WITH_TIMEOUT(mutSpy.count() >= 4, 5000);
+
+    // 1) requestDeleteFolderChoice 返回准确的文件夹、子文件夹与独占/共享素材统计
+    QSignalSpy choiceSpy(&org, &miaopic::OrganizeController::folderDeleteChoiceRequested);
+    org.requestDeleteFolderChoice(delParentFid);
+    QTRY_COMPARE_WITH_TIMEOUT(choiceSpy.count(), 1, 5000);
+    const QVariantMap plan = choiceSpy.at(0).at(0).toMap();
+    QCOMPARE(plan.value(QStringLiteral("folderId")).toString(), delParentFid);
+    QCOMPARE(plan.value(QStringLiteral("folderName")).toString(), QStringLiteral("连素材删组"));
+    QCOMPARE(plan.value(QStringLiteral("subfolderCount")).toInt(), 1);
+    QCOMPARE(plan.value(QStringLiteral("exclusiveCount")).toInt(), 2);
+    QCOMPARE(plan.value(QStringLiteral("sharedCount")).toInt(), 1);
+
+    // 2) 选择「保留素材」：停留在子文件夹时删除父文件夹，子孙目录移除、视角回退到 all、全部 4 项素材保留
+    lib.selectSection(QStringLiteral("folder"), keepChildFid);
+    QCOMPARE(lib.activeFolderId(), keepChildFid);
+    org.deleteFolder(keepFid);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 3, 5000);
+    QCOMPARE(lib.activeSection(), QStringLiteral("all"));
+    QCOMPARE(lib.countAll(), 4);
+
+    // 3) 选择「删除素材」：删除父/子文件夹及 2 项独占素材，保留 1 项共享素材与未受影响素材
+    lib.selectSection(QStringLiteral("folder"), delParentFid);
+    org.confirmDeleteFolderWithAssets(delParentFid);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 1, 5000);
+    QCOMPARE(lib.activeSection(), QStringLiteral("all"));
+    QTRY_COMPARE_WITH_TIMEOUT(lib.countAll(), 2, 5000);
+
+    lib.shutdown();
     engine.shutdown();
 }
 

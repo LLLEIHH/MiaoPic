@@ -36,6 +36,7 @@ Item {
     signal openSystemTrashConfirm(var assetIds)
     signal openRenameAssets(var assetIds)
     signal inlineRenameActiveFolder()
+    signal deleteActiveFolder()
     signal quickRating(int stars)
     signal escapePressed()
 
@@ -106,8 +107,14 @@ Item {
         onActivated: {
             if (scRoot.pageIndex === 1) { BoardController.deleteSelectedNodes(); return }
             if (scRoot.pageIndex !== 0) return
+            const hasFolder = LibraryController.libraryOpen && LibraryController.activeSection === "folder" && LibraryController.activeFolderId.length > 0
             const ids = scRoot.gallerySelectedIds
-            if (!ids || ids.length === 0) return
+            const hasAssets = ids && ids.length > 0
+            if (hasFolder && (!hasAssets || scRoot.lastFocusScope === "folder")) {
+                scRoot.deleteActiveFolder()
+                return
+            }
+            if (!hasAssets) return
             if (LibraryController.activeSection === "trash") {
                 scRoot.openTrashConfirm(ids)
             } else {

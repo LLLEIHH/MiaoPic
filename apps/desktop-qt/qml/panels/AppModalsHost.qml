@@ -23,6 +23,8 @@ Item {
     property var batchExportAssetIds: []
     property bool trashConfirmOpen: false
     property var trashConfirmAssetIds: []
+    property bool folderDeleteChoiceOpen: false
+    property var folderDeleteChoicePlan: ({})
     property bool folderDeleteConfirmOpen: false
     property var folderDeletePlan: ({})
     property bool folderDissolveConfirmOpen: false
@@ -33,7 +35,7 @@ Item {
     readonly property bool anyModalOpen: host.preferencesModalOpen || host.pluginModalOpen
         || host.syncModalOpen || host.libraryManagerModalOpen || host.importModalOpen
         || host.duplicateStudioOpen || host.insightsModalOpen || host.batchExportModalOpen
-        || host.trashConfirmOpen || host.folderDeleteConfirmOpen || host.folderDissolveConfirmOpen
+        || host.trashConfirmOpen || host.folderDeleteChoiceOpen || host.folderDeleteConfirmOpen || host.folderDissolveConfirmOpen
         || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
         || LibraryController.lockConflictOpen || commandPalette.open
         || pluginActionDialog.open || AiMcpController.confirmOpen || AiMcpController.stackDrawerOpen
@@ -122,6 +124,7 @@ Item {
         if (host.insightsModalOpen) { host.insightsModalOpen = false; return true }
         if (host.batchExportModalOpen) { host.batchExportModalOpen = false; return true }
         if (host.trashConfirmOpen) { host.trashConfirmOpen = false; return true }
+        if (host.folderDeleteChoiceOpen) { host.folderDeleteChoiceOpen = false; return true }
         if (host.folderDeleteConfirmOpen) { host.folderDeleteConfirmOpen = false; return true }
         if (host.folderDissolveConfirmOpen) { host.folderDissolveConfirmOpen = false; return true }
         if (indexedFolderActionModal.open) { indexedFolderActionModal.cancelAndClose(); return true }
@@ -138,6 +141,7 @@ Item {
     Connections {
         target: OrganizeController
         function onFolderDissolveConfirmRequested(plan: var): void { host.folderDissolvePlan = plan || ({}); host.folderDissolveConfirmOpen = true }
+        function onFolderDeleteChoiceRequested(plan: var): void { host.folderDeleteChoicePlan = plan || ({}); host.folderDeleteChoiceOpen = true }
         function onFolderDeleteAssetsConfirmRequested(plan: var): void { host.folderDeletePlan = plan || ({}); host.folderDeleteConfirmOpen = true }
         function onIndexedMultiFolderConfirmRequested(plan: var): void { indexedFolderActionModal.openWithPlan(plan) }
         function onIndexedRealDeleteConfirmRequested(plan: var): void { indexedFolderActionModal.openWithPlan(plan) }
@@ -190,6 +194,79 @@ Item {
                 onProceedSystemTrash: (ids) => ctxOverlays.openSystemTrashConfirm(ids)
                 onClosed: indexedFolderActionModal.open = false
                 onOpenChanged: if (!open) indexedFolderActionModal.open = false
+            }
+        }
+    }
+    ModalLoader {
+        id: folderDeleteChoiceLoader
+        z: 12
+        shown: host.folderDeleteChoiceOpen
+        sourceComponent: Component {
+            MConfirmModal {
+                objectName: "folderDeleteChoiceModal"
+                readonly property string fid: host.folderDeleteChoicePlan.folderId ? String(host.folderDeleteChoicePlan.folderId) : ""
+                readonly property string fname: host.folderDeleteChoicePlan.folderName ? String(host.folderDeleteChoicePlan.folderName) : ""
+                readonly property int subCount: Number(host.folderDeleteChoicePlan.subfolderCount || 0)
+                readonly property int exclCount: Number(host.folderDeleteChoicePlan.exclusiveCount || 0)
+                readonly property int sharedCount: Number(host.folderDeleteChoicePlan.sharedCount || 0)
+                readonly property int relocateCount: Number(host.folderDeleteChoicePlan.sharedRelocateCount || 0)
+                readonly property string relocateTarget: host.folderDeleteChoicePlan.defaultRelocateTarget ? String(host.folderDeleteChoicePlan.defaultRelocateTarget) : ""
+                readonly property bool isNas: LibraryController.libraryKind === "nas_shared" || SyncController.isNasShared
+
+                dialogWidth: 480
+                open: folderDeleteChoiceLoader.shown
+                title: "删除文件夹"
+                summaryText: "请选择删除该文件夹时如何处理其中的素材："
+                warningTitle: "删除「" + fname + "」" + (subCount > 0 ? ("（含 " + subCount + " 个子文件夹）") : "")
+                bullets: {
+                    const list = [
+                        {
+                            text: "• 保留素材：仅删除文件夹" + (subCount > 0 ? "及子文件夹层级" : "层级")
+                                + "，内部素材将保留在「全部素材」中，不删除原文件。"
+                        }
+                    ]
+                    if (exclCount > 0) {
+                        list.push({
+                            text: "• 删除素材：仅在此文件夹的 " + exclCount + " 项素材原文件将移入"
+                                + (isNas ? " NAS 回收隔离区" : "系统回收站")
+                                + (sharedCount > 0 ? ("；同时在其他文件夹的 " + sharedCount + " 项素材将保留在其他文件夹中。") : "。"),
+                            danger: true
+                        })
+                    } else if (sharedCount > 0) {
+                        list.push({
+                            text: "• 删除素材：此文件夹内无独占素材，同时在其他文件夹的 " + sharedCount + " 项素材将保留在其他文件夹中。"
+                        })
+                    } else {
+                        list.push({
+                            text: "• 删除素材：当前文件夹内暂无素材，将直接删除文件夹" + (subCount > 0 ? "及子文件夹" : "") + "。"
+                        })
+                    }
+                    if (relocateCount > 0) {
+                        list.push({
+                            text: "• 若选择删除素材：其中 " + relocateCount + " 项物理驻留于本目录的共享原图将先迁往「"
+                                + (relocateTarget.length > 0 ? relocateTarget : "其他引用文件夹")
+                                + "」，非受管私有文件将保留不删。"
+                        })
+                    }
+                    return list
+                }
+                cancelOnLeft: true
+                cancelText: "取消"
+                secondaryText: "保留素材"
+                secondaryVariant: "default"
+                confirmText: "删除素材"
+                confirmVariant: "danger"
+                onClosed: host.folderDeleteChoiceOpen = false
+                onSecondaryClicked: {
+                    const target = fid
+                    host.folderDeleteChoiceOpen = false
+                    if (target.length > 0) OrganizeController.deleteFolder(target)
+                }
+                onPrimaryClicked: {
+                    const target = fid
+                    host.folderDeleteChoiceOpen = false
+                    if (target.length > 0) OrganizeController.confirmDeleteFolderWithAssets(target)
+                }
             }
         }
     }

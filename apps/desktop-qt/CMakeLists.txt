@@ -542,6 +542,7 @@ if(MIAOPIC_BUILD_TESTS)
     target_link_libraries(MiaoPicSmokeTest PRIVATE
         miaopic_controllers
         miaopic_controllersplugin
+        Qt6::Test
     )
     if(MSVC)
         target_compile_options(MiaoPicSmokeTest PRIVATE /W4 /utf-8)

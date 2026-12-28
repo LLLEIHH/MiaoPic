@@ -121,7 +121,7 @@ QtObject {
         { id: "seqPasteImport",       group: "画廊与素材管理", scope: "gallery|board",    defaultKey: "Ctrl+V",       key: seqPasteImport,       title: "粘贴图片 / 白板项", desc: "画廊粘贴导入，白板粘贴元素", editable: true },
         { id: "seqExportSelected",    group: "画廊与素材管理", scope: "gallery",          defaultKey: "Ctrl+E",       key: seqExportSelected,    title: "批量导出选中素材", desc: "", editable: true },
         { id: "seqRename",            group: "画廊与素材管理", scope: "gallery|board",    defaultKey: "F2",           key: seqRename,            title: "重命名", desc: "支持文件夹、素材与小画板", editable: true },
-        { id: "seqDelete",            group: "画廊与素材管理", scope: "gallery|board",    defaultKey: "Delete",       key: seqDelete,            title: "移入回收站 / 移出白板", desc: "索引库仅移出索引，托管库移入回收站", editable: true },
+        { id: "seqDelete",            group: "画廊与素材管理", scope: "gallery|board",    defaultKey: "Delete",       key: seqDelete,            title: "删除 / 移入回收站 / 移出白板", desc: "选中文件夹弹出保留或删除素材选项；素材索引库仅移出索引，托管库移入回收站", editable: true },
         { id: "seqSystemTrash",       group: "画廊与素材管理", scope: "gallery",          defaultKey: "Shift+Delete", key: seqSystemTrash,       title: "移入系统回收站", desc: "将原文件移入系统回收站", editable: true },
         { id: "seqRate0",             group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "0",            key: seqRate0,             title: "清除评分 / 灯箱适应窗口", desc: "", editable: true },
         { id: "seqRate1",             group: "画廊与素材管理", scope: "gallery|lightbox", defaultKey: "1",            key: seqRate1,             title: "评为 1 星 / 灯箱 100%", desc: "", editable: true },

@@ -15,6 +15,7 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QVector4D>
+#include <QtTest/QTest>
 
 #include <memory>
 
@@ -1671,7 +1672,7 @@ int main(int argc, char* argv[]) {
                                                                             }
                                                                         }
 
-                                                                        QTimer::singleShot(220, smokeWin, [libCtrl, id1, id2, dragStartedOk, optimisticOrderOk,
+                                                                        QTimer::singleShot(220, smokeWin, [smokeWin, libCtrl, sendClick, id0, id1, id2, dragStartedOk, optimisticOrderOk,
                                                                                                            clickSelectOk, persistedOrderOk, hiddenOnEmptyOk, moveMenuOk]() {
                                                                             bool movedChildOk = false;
                                                                             for (const QVariant& v : libCtrl->flatFolders()) {
@@ -1697,7 +1698,135 @@ int main(int argc, char* argv[]) {
                                                                             const bool stage10Ok = dragStartedOk && optimisticOrderOk && clickSelectOk &&
                                                                                                    persistedOrderOk && hiddenOnEmptyOk && moveMenuOk &&
                                                                                                    movedChildOk && recentTopOk;
-                                                                            QCoreApplication::exit(stage10Ok ? 0 : 18);
+                                                                            if (!stage10Ok) {
+                                                                                QCoreApplication::exit(18);
+                                                                                return;
+                                                                            }
+
+                                                                            // 阶段 11：验证按 Delete 键删除当前选中文件夹时弹出「保留素材 / 删除素材」选择弹窗，
+                                                                            // 且 Esc 取消、保留素材、删除素材三条路径全部生效
+                                                                            auto* orgCtrl = miaopic::OrganizeController::singletonSlot();
+                                                                            if (orgCtrl == nullptr) {
+                                                                                QCoreApplication::exit(19);
+                                                                                return;
+                                                                            }
+                                                                            libCtrl->selectSection(QStringLiteral("all"));
+                                                                            QTimer::singleShot(140, smokeWin, [smokeWin, libCtrl, orgCtrl, sendClick, id0, id2]() {
+                                                                                const QString sampleAid =
+                                                                                    libCtrl->currentAssetCount() > 0
+                                                                                        ? libCtrl->cardAssetIdForIndex(0)
+                                                                                        : QString();
+                                                                                if (sampleAid.isEmpty()) {
+                                                                                    qWarning() << "[Smoke FolderDeleteKey] missing sample asset";
+                                                                                    QCoreApplication::exit(19);
+                                                                                    return;
+                                                                                }
+                                                                                orgCtrl->assignFolders({sampleAid}, {id0}, QStringLiteral("add"));
+                                                                                QTimer::singleShot(160, smokeWin, [smokeWin, libCtrl, orgCtrl, sendClick, id0, id2, sampleAid]() {
+                                                                                    libCtrl->selectSection(QStringLiteral("folder"), id0);
+                                                                                    QTimer::singleShot(140, smokeWin, [smokeWin, libCtrl, orgCtrl, sendClick, id0, id2, sampleAid]() {
+                                                                                        smokeWin->requestActivate();
+                                                                                        QCoreApplication::processEvents();
+                                                                                        // 0) 文件夹内选中素材时，按 Delete 应优先删除素材而非弹出删除文件夹弹窗
+                                                                                        auto* gallery = smokeWin->findChild<QQuickItem*>(QStringLiteral("galleryView"));
+                                                                                        if (gallery != nullptr) {
+                                                                                            QMetaObject::invokeMethod(gallery, "selectAll");
+                                                                                            QCoreApplication::processEvents();
+                                                                                        }
+                                                                                        QTest::keyClick(smokeWin, Qt::Key_Delete);
+                                                                                        QTimer::singleShot(180, smokeWin, [smokeWin, libCtrl, orgCtrl, sendClick, id0, id2, sampleAid]() {
+                                                                                            auto* preModal = smokeWin->findChild<QQuickItem*>(QStringLiteral("folderDeleteChoiceModal"));
+                                                                                            const bool assetFirstOk =
+                                                                                                (preModal == nullptr || !preModal->property("open").toBool()) &&
+                                                                                                libCtrl->totalFolderCount() == 3 &&
+                                                                                                libCtrl->countTrashed() == 1;
+                                                                                            orgCtrl->removeAssets({sampleAid}, QStringLiteral("restore"));
+                                                                                            QTimer::singleShot(180, smokeWin, [smokeWin, libCtrl, orgCtrl, sendClick, id0, id2, sampleAid, assetFirstOk]() {
+                                                                                                libCtrl->selectSection(QStringLiteral("folder"), id0);
+                                                                                                QCoreApplication::processEvents();
+                                                                                                QTest::keyClick(smokeWin, Qt::Key_Delete);
+
+                                                                                                QTimer::singleShot(180, smokeWin, [smokeWin, libCtrl, orgCtrl, sendClick, id0, id2, sampleAid, assetFirstOk]() {
+                                                                                                    auto* modal = smokeWin->findChild<QQuickItem*>(QStringLiteral("folderDeleteChoiceModal"));
+                                                                                                    const bool modalOpenedOk =
+                                                                                                        modal != nullptr &&
+                                                                                                        modal->property("open").toBool() &&
+                                                                                                        modal->property("fid").toString() == id0 &&
+                                                                                                        modal->property("exclCount").toInt() == 1 &&
+                                                                                                        modal->property("secondaryText").toString() == QStringLiteral("保留素材") &&
+                                                                                                        modal->property("confirmText").toString() == QStringLiteral("删除素材");
+
+                                                                                                    // 1) 按 Esc 取消不删除文件夹
+                                                                                                    QTest::keyClick(smokeWin, Qt::Key_Escape);
+                                                                                                    QCoreApplication::processEvents();
+                                                                                                    const bool escClosedOk =
+                                                                                                        modal != nullptr &&
+                                                                                                        !modal->property("open").toBool() &&
+                                                                                                        libCtrl->totalFolderCount() == 3;
+
+                                                                                                    // 2) 再次按 Delete 并点击「保留素材」
+                                                                                                    QTest::keyClick(smokeWin, Qt::Key_Delete);
+                                                                                                    QTimer::singleShot(180, smokeWin, [smokeWin, libCtrl, orgCtrl, sendClick, id2, sampleAid, assetFirstOk, modalOpenedOk, escClosedOk]() {
+                                                                                                        auto* modal2 = smokeWin->findChild<QQuickItem*>(QStringLiteral("folderDeleteChoiceModal"));
+                                                                                                        auto* keepBtn = modal2 ? modal2->findChild<QQuickItem*>(QStringLiteral("confirmModalSecondaryBtn")) : nullptr;
+                                                                                                        const bool reopenOk = modal2 != nullptr && modal2->property("open").toBool() && keepBtn != nullptr;
+                                                                                                        if (reopenOk) {
+                                                                                                            sendClick(keepBtn->mapToScene(QPointF(keepBtn->width() * 0.5, keepBtn->height() * 0.5)), Qt::LeftButton);
+                                                                                                        }
+                                                                                                        QTimer::singleShot(220, smokeWin, [smokeWin, libCtrl, orgCtrl, sendClick, id2, sampleAid, assetFirstOk, modalOpenedOk, escClosedOk, reopenOk]() {
+                                                                                                            const bool keepDeletedFolderKeptAssetOk =
+                                                                                                                libCtrl->totalFolderCount() == 2 &&
+                                                                                                                libCtrl->activeSection() == QStringLiteral("all") &&
+                                                                                                                libCtrl->countAll() == 1;
+
+                                                                                                            // 3) 将素材归入含子文件夹的 id2，按 Delete 并点击「删除素材」
+                                                                                                            orgCtrl->assignFolders({sampleAid}, {id2}, QStringLiteral("add"));
+                                                                                                            QTimer::singleShot(160, smokeWin, [smokeWin, libCtrl, sendClick, id2, assetFirstOk, modalOpenedOk, escClosedOk, reopenOk, keepDeletedFolderKeptAssetOk]() {
+                                                                                                                libCtrl->selectSection(QStringLiteral("folder"), id2);
+                                                                                                                QCoreApplication::processEvents();
+                                                                                                                QTest::keyClick(smokeWin, Qt::Key_Delete);
+                                                                                                                QTimer::singleShot(180, smokeWin, [smokeWin, libCtrl, sendClick, id2, assetFirstOk, modalOpenedOk, escClosedOk, reopenOk, keepDeletedFolderKeptAssetOk]() {
+                                                                                                                    auto* modal3 = smokeWin->findChild<QQuickItem*>(QStringLiteral("folderDeleteChoiceModal"));
+                                                                                                                    auto* delBtn = modal3 ? modal3->findChild<QQuickItem*>(QStringLiteral("confirmModalPrimaryBtn")) : nullptr;
+                                                                                                                    const bool delPlanOk =
+                                                                                                                        modal3 != nullptr &&
+                                                                                                                        modal3->property("open").toBool() &&
+                                                                                                                        modal3->property("fid").toString() == id2 &&
+                                                                                                                        modal3->property("subCount").toInt() == 1 &&
+                                                                                                                        modal3->property("exclCount").toInt() == 1 &&
+                                                                                                                        delBtn != nullptr;
+                                                                                                                    if (delPlanOk) {
+                                                                                                                        sendClick(delBtn->mapToScene(QPointF(delBtn->width() * 0.5, delBtn->height() * 0.5)), Qt::LeftButton);
+                                                                                                                    }
+                                                                                                                    QTimer::singleShot(260, smokeWin, [libCtrl, assetFirstOk, modalOpenedOk, escClosedOk, reopenOk, keepDeletedFolderKeptAssetOk, delPlanOk]() {
+                                                                                                                        const bool deletedFolderAndAssetOk =
+                                                                                                                            libCtrl->totalFolderCount() == 0 &&
+                                                                                                                            libCtrl->activeSection() == QStringLiteral("all") &&
+                                                                                                                            libCtrl->countAll() == 0;
+                                                                                                                        qInfo().noquote()
+                                                                                                                            << QStringLiteral("[Smoke FolderDeleteKey] assetFirst=%1 open=%2 esc=%3 reopen=%4 keep=%5 delPlan=%6 delAll=%7")
+                                                                                                                                   .arg(assetFirstOk ? 1 : 0)
+                                                                                                                                   .arg(modalOpenedOk ? 1 : 0)
+                                                                                                                                   .arg(escClosedOk ? 1 : 0)
+                                                                                                                                   .arg(reopenOk ? 1 : 0)
+                                                                                                                                   .arg(keepDeletedFolderKeptAssetOk ? 1 : 0)
+                                                                                                                                   .arg(delPlanOk ? 1 : 0)
+                                                                                                                                   .arg(deletedFolderAndAssetOk ? 1 : 0);
+                                                                                                                        const bool stage11Ok =
+                                                                                                                            assetFirstOk && modalOpenedOk && escClosedOk && reopenOk &&
+                                                                                                                            keepDeletedFolderKeptAssetOk && delPlanOk && deletedFolderAndAssetOk;
+                                                                                                                        QCoreApplication::exit(stage11Ok ? 0 : 19);
+                                                                                                                    });
+                                                                                                                });
+                                                                                                            });
+                                                                                                        });
+                                                                                                    });
+                                                                                                });
+                                                                                            });
+                                                                                        });
+                                                                                    });
+                                                                                });
+                                                                            });
                                                                         });
                                                                     });
                                                                 });
@@ -1968,7 +2097,7 @@ int main(int argc, char* argv[]) {
 
     QObject::connect(qmlEngineCtrl, &miaopic::EngineController::pingFailed, &app,
                      []() { QCoreApplication::exit(3); });
-    QTimer::singleShot(12000, &app, []() { QCoreApplication::exit(4); });
+    QTimer::singleShot(18000, &app, []() { QCoreApplication::exit(4); });
     QTimer::singleShot(0, qmlEngineCtrl, [qmlEngineCtrl]() {
         qmlEngineCtrl->ping(QStringLiteral("smoke-test"), 50);
     });

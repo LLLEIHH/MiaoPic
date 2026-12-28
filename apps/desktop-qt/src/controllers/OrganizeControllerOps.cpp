@@ -114,11 +114,16 @@ void OrganizeController::setFolderColor(const QString& folderId, const QString& 
 
 void OrganizeController::deleteFolder(const QString& folderId) {
     if (folderId.isEmpty() || !ensureWritable(QStringLiteral("deleteFolder"))) return;
+    const QSet<QString> deletedSubtreeIds =
+        m_libraryCtrl != nullptr ? m_libraryCtrl->folderSubtreeIds(folderId)
+                                 : QSet<QString>{folderId};
     dispatchOrg(
         miaopic_folder_delete_async, QStringLiteral("deleteFolder"),
         QStringLiteral("删除文件夹失败："), false,
-        [this, folderId](const QJsonObject&) {
-            if (m_libraryCtrl != nullptr && m_libraryCtrl->activeFolderId() == folderId) {
+        [this, deletedSubtreeIds](const QJsonObject&) {
+            if (m_libraryCtrl != nullptr &&
+                m_libraryCtrl->activeSection() == QStringLiteral("folder") &&
+                deletedSubtreeIds.contains(m_libraryCtrl->activeFolderId())) {
                 m_libraryCtrl->selectSection(QStringLiteral("all"));
             }
             completeMutation(QStringLiteral("deleteFolder"),
@@ -414,25 +419,42 @@ void OrganizeController::dissolveFolder(const QString& folderId) {
         folderId.toUtf8().constData());
 }
 
+namespace {
+
+QVariantMap buildFolderDeletePlanMap(const QJsonObject& obj) {
+    return QVariantMap{
+        {QStringLiteral("folderId"), obj.value(QStringLiteral("folderId")).toString()},
+        {QStringLiteral("folderName"), obj.value(QStringLiteral("folderName")).toString()},
+        {QStringLiteral("subfolderCount"), obj.value(QStringLiteral("subfolderCount")).toInt()},
+        {QStringLiteral("exclusiveCount"), obj.value(QStringLiteral("exclusiveCount")).toInt()},
+        {QStringLiteral("sharedCount"), obj.value(QStringLiteral("sharedCount")).toInt()},
+        {QStringLiteral("sharedRelocateCount"),
+         obj.value(QStringLiteral("sharedRelocateCount")).toInt()},
+        {QStringLiteral("defaultRelocateTarget"),
+         obj.value(QStringLiteral("defaultRelocateTarget")).toString()},
+    };
+}
+
+}  // namespace
+
+void OrganizeController::requestDeleteFolderChoice(const QString& folderId) {
+    if (folderId.isEmpty() || !ensureWritable(QStringLiteral("deleteFolder"))) return;
+    dispatchOrg(
+        miaopic_folder_delete_plan_async, QStringLiteral("deleteFolder"),
+        QStringLiteral("查询文件夹素材失败："), false,
+        [this](const QJsonObject& obj) {
+            emit folderDeleteChoiceRequested(buildFolderDeletePlanMap(obj));
+        },
+        folderId.toUtf8().constData());
+}
+
 void OrganizeController::requestDeleteFolderWithAssets(const QString& folderId) {
     if (folderId.isEmpty() || !ensureWritable(QStringLiteral("deleteFolderWithAssets"))) return;
     dispatchOrg(
         miaopic_folder_delete_plan_async, QStringLiteral("deleteFolderWithAssets"),
         QStringLiteral("查询文件夹素材失败："), false,
         [this](const QJsonObject& obj) {
-            emit folderDeleteAssetsConfirmRequested(QVariantMap{
-                {QStringLiteral("folderId"), obj.value(QStringLiteral("folderId")).toString()},
-                {QStringLiteral("folderName"), obj.value(QStringLiteral("folderName")).toString()},
-                {QStringLiteral("subfolderCount"),
-                 obj.value(QStringLiteral("subfolderCount")).toInt()},
-                {QStringLiteral("exclusiveCount"),
-                 obj.value(QStringLiteral("exclusiveCount")).toInt()},
-                {QStringLiteral("sharedCount"), obj.value(QStringLiteral("sharedCount")).toInt()},
-                {QStringLiteral("sharedRelocateCount"),
-                 obj.value(QStringLiteral("sharedRelocateCount")).toInt()},
-                {QStringLiteral("defaultRelocateTarget"),
-                 obj.value(QStringLiteral("defaultRelocateTarget")).toString()},
-            });
+            emit folderDeleteAssetsConfirmRequested(buildFolderDeletePlanMap(obj));
         },
         folderId.toUtf8().constData());
 }

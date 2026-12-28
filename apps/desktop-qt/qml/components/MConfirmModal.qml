@@ -90,6 +90,7 @@ MModal {
             spacing: 8
 
             MButton {
+                objectName: confirmRoot.cancelOnLeft ? "confirmModalCancelBtn" : ""
                 visible: confirmRoot.cancelOnLeft
                 text: confirmRoot.cancelText
                 compact: confirmRoot.compactButtons
@@ -100,6 +101,7 @@ MModal {
             Item { Layout.fillWidth: true }
 
             MButton {
+                objectName: !confirmRoot.cancelOnLeft ? "confirmModalCancelBtn" : ""
                 visible: !confirmRoot.cancelOnLeft
                 text: confirmRoot.cancelText
                 compact: confirmRoot.compactButtons
@@ -108,6 +110,7 @@ MModal {
             }
 
             MButton {
+                objectName: "confirmModalSecondaryBtn"
                 visible: confirmRoot.secondaryText.length > 0
                 text: confirmRoot.secondaryText
                 compact: confirmRoot.compactButtons
@@ -116,6 +119,7 @@ MModal {
             }
 
             MButton {
+                objectName: "confirmModalPrimaryBtn"
                 text: confirmRoot.confirmText
                 compact: confirmRoot.compactButtons
                 variant: confirmRoot.confirmVariant
