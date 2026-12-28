@@ -272,6 +272,30 @@ fn step13_folders_tags_meta_multiselect_and_trash_full_cycle() {
         let v_clr: Value = serde_json::from_str(&j_clr).unwrap();
         assert!(v_clr["color"].is_null());
 
+        // 9) 同级文件夹手动重排（创建根级 C、D，将 D 移至最前并校验快照 folderTree 顺序）
+        let name_c = CString::new("排版灵感").unwrap();
+        take_res(miaopic_folder_create_async(eng, 64, db_c.as_ptr(), std::ptr::null(), name_c.as_ptr(), Some(on_done), ud));
+        let fc = serde_json::from_str::<Value>(&rx.recv_timeout(Duration::from_secs(5)).unwrap().2).unwrap()["id"].as_str().unwrap().to_string();
+
+        let name_d = CString::new("光影参考").unwrap();
+        take_res(miaopic_folder_create_async(eng, 65, db_c.as_ptr(), std::ptr::null(), name_d.as_ptr(), Some(on_done), ud));
+        let fd = serde_json::from_str::<Value>(&rx.recv_timeout(Duration::from_secs(5)).unwrap().2).unwrap()["id"].as_str().unwrap().to_string();
+
+        let fd_c = CString::new(fd.as_str()).unwrap();
+        take_res(miaopic_folder_reorder_async(eng, 66, db_c.as_ptr(), fd_c.as_ptr(), fa_c.as_ptr(), Some(on_done), ud));
+        let (c_reord, m_reord, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(c_reord, MiaoFfiErrorCode::Ok, "{m_reord}");
+
+        take_res(miaopic_library_snapshot_async(eng, 67, db_c.as_ptr(), std::ptr::null(), Some(on_done), ud));
+        let snap_reord: Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap().2).unwrap();
+        let root_ids: Vec<&str> = snap_reord["folderTree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(root_ids, vec![fd.as_str(), fa.as_str(), fc.as_str()]);
+
         take_res(miaopic_library_close(eng, db_c.as_ptr()));
         take_res(miaopic_engine_destroy(eng));
     }

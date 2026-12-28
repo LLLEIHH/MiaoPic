@@ -270,7 +270,7 @@ public:
 
 private:
     template <typename Fn>
-    decltype(auto) withPreviewLock(Fn&& fn) const {
+    auto withPreviewLock(Fn&& fn) const -> decltype(fn()) {
         std::lock_guard<std::mutex> g(m_previewLock);
         return fn();
     }

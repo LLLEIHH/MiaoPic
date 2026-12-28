@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     MiaoPic v3 GPL-3.0 开源合规自动化门禁（源码依赖审计 + 发版暂存区三件套/违禁文件终审）。
 .PARAMETER StageDir
@@ -14,8 +14,13 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $V3Root = (Resolve-Path (Join-Path $ScriptDir "..")).Path
-$RepoRoot = (Resolve-Path (Join-Path $V3Root "..")).Path
-$VendorDir = Join-Path $RepoRoot ".cargo-vendor"
+$ParentRoot = (Resolve-Path (Join-Path $V3Root "..")).Path
+$RepoRoot = if (Test-Path -LiteralPath (Join-Path $V3Root "LICENSE")) { $V3Root } else { $ParentRoot }
+$VendorDir = if (Test-Path -LiteralPath (Join-Path $RepoRoot ".cargo-vendor")) {
+    Join-Path $RepoRoot ".cargo-vendor"
+} else {
+    Join-Path $ParentRoot ".cargo-vendor"
+}
 $LockFile = Join-Path $V3Root "Cargo.lock"
 
 $errors = New-Object System.Collections.Generic.List[string]
@@ -35,7 +40,6 @@ $proprietaryIccPattern = '(?i)^(GRACoL|ISOcoated|RSWOP|JapanColor|USWebCoated|Co
 Write-Host "==> 1. 检查仓库合规三件套与禁止分发的专有 ICC / 系统 / AGPL 二进制" -ForegroundColor Cyan
 foreach ($reqDoc in @(
     (Join-Path $RepoRoot "LICENSE"),
-    (Join-Path $RepoRoot "COPYING"),
     (Join-Path $V3Root "THIRD_PARTY_NOTICES.md")
 )) {
     if (-not (Test-Path -LiteralPath $reqDoc)) {

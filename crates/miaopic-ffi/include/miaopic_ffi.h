@@ -1178,6 +1178,14 @@ struct MiaoFfiResult miaopic_folder_move_async(const struct MiaoEngineHandle *ha
                                                MiaoFfiAsyncCallback callback,
                                                void *user_data);
 
+struct MiaoFfiResult miaopic_folder_reorder_async(const struct MiaoEngineHandle *handle,
+                                                  uint64_t request_id,
+                                                  const char *db_path,
+                                                  const char *folder_id,
+                                                  const char *before_folder_id,
+                                                  MiaoFfiAsyncCallback callback,
+                                                  void *user_data);
+
 struct MiaoFfiResult miaopic_folder_set_color_async(const struct MiaoEngineHandle *handle,
                                                     uint64_t request_id,
                                                     const char *db_path,

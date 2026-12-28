@@ -87,6 +87,17 @@ pub unsafe extern "C" fn miaopic_folder_move_async(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn miaopic_folder_reorder_async(
+    handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, folder_id: *const c_char,
+    before_folder_id: *const c_char, callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let (db, fid, before) = (req_path(db_path, "db_path")?, req_cstr(folder_id, "folder_id")?, opt_cstr(before_folder_id, "before_folder_id")?);
+        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || folder_reorder_sync(&db, &fid, before.as_deref())))
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn miaopic_folder_set_color_async(
     handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, folder_id: *const c_char,
     color: *const c_char, callback: MiaoFfiAsyncCallback, user_data: *mut c_void,

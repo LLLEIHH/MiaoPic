@@ -177,6 +177,24 @@ pub fn create(conn: &Connection, parent_id: Option<&str>, name: &str) -> MiaoRes
     get(conn, &id)?.ok_or_else(|| MiaoError::Unknown("新建文件夹后读取失败".into()))
 }
 
+fn list_sibling_orders(
+    conn: &Connection,
+    parent_id: Option<&str>,
+) -> MiaoResult<Vec<(String, String)>> {
+    fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }
+    let cond = if parent_id.is_some() { "parent_id = ?1" } else { "parent_id IS NULL" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, sort_order FROM folders WHERE {cond} ORDER BY sort_order ASC, id ASC"
+    ))?;
+    let rows = match parent_id {
+        None => stmt.query_map([], map_row)?,
+        Some(pid) => stmt.query_map([pid], map_row)?,
+    };
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 fn next_sort_order(conn: &Connection, parent_id: Option<&str>) -> MiaoResult<String> {
     let last: Option<String> = match parent_id {
         None => conn
@@ -197,6 +215,25 @@ fn next_sort_order(conn: &Connection, parent_id: Option<&str>) -> MiaoResult<Str
     fractional::between(last.as_deref(), None)
 }
 
+fn next_sort_order_or_renumber(
+    tx: &Connection,
+    parent_id: Option<&str>,
+    now: i64,
+) -> MiaoResult<String> {
+    if let Ok(key) = next_sort_order(tx, parent_id) {
+        return Ok(key);
+    }
+    let siblings = list_sibling_orders(tx, parent_id)?;
+    let keys = fractional::renumber(siblings.len() + 1)
+        .ok_or_else(|| MiaoError::InvalidArgs("同级文件夹数量超出排序重排上限".into()))?;
+    let mut stmt =
+        tx.prepare_cached("UPDATE folders SET sort_order = ?2, updated_at = ?3 WHERE id = ?1")?;
+    for ((sid, _), key) in siblings.iter().zip(keys.iter()) {
+        stmt.execute(params![sid, key, now])?;
+    }
+    Ok(keys.last().cloned().unwrap_or_default())
+}
+
 /// 按 ID 读取。
 pub fn get(conn: &Connection, id: &str) -> MiaoResult<Option<Folder>> {
     Ok(conn
@@ -207,7 +244,9 @@ pub fn get(conn: &Connection, id: &str) -> MiaoResult<Option<Folder>> {
 /// 列出某层子文件夹（`parent_id = None` 表示根层），按 `sort_order` 升序。
 pub fn list_children(conn: &Connection, parent_id: Option<&str>) -> MiaoResult<Vec<Folder>> {
     let cond = if parent_id.is_some() { "parent_id = ?1" } else { "parent_id IS NULL" };
-    let mut stmt = conn.prepare(&format!("SELECT {SELECT_COLS} FROM folders WHERE {cond} ORDER BY sort_order ASC"))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SELECT_COLS} FROM folders WHERE {cond} ORDER BY sort_order ASC, id ASC"
+    ))?;
     let rows = match parent_id {
         None => stmt.query_map([], row_to_folder)?,
         Some(pid) => stmt.query_map([pid], row_to_folder)?,
@@ -243,7 +282,7 @@ pub fn rename(conn: &Connection, id: &str, new_name: &str) -> MiaoResult<()> {
     ensure_found(n, id)
 }
 
-/// 移动文件夹到新父节点：对整棵子树批量改写 `path` 前缀，不改动 `asset_folders` / `assets`。
+/// 移动文件夹到新父节点：对整棵子树批量改写 `path` 前缀，追加至目标父级末尾，不改动 `asset_folders` / `assets`。
 pub fn move_to(conn: &mut Connection, id: &str, new_parent_id: Option<&str>) -> MiaoResult<()> {
     let tx = conn.transaction()?;
     move_to_in_tx(&tx, id, new_parent_id)?;
@@ -280,12 +319,85 @@ pub(crate) fn move_to_in_tx(
     }
 
     let now = now_ms();
+    let sort_order = next_sort_order_or_renumber(tx, new_parent_id, now)?;
     tx.execute(
-        "UPDATE folders SET parent_id = ?2, path = ?3, updated_at = ?4 WHERE id = ?1",
-        params![id, new_parent_id, new_prefix, now],
+        "UPDATE folders SET parent_id = ?2, path = ?3, sort_order = ?4, updated_at = ?5 WHERE id = ?1",
+        params![id, new_parent_id, new_prefix, sort_order, now],
     )?;
     rewrite_subtree_paths(tx, id, &folder.path, &new_prefix, now)?;
     Ok(())
+}
+
+/// 在同一父级下调整文件夹顺序：将 `id` 插入到 `before_id` 之前（`None` 表示移至同级末尾）。
+///
+/// 默认通过分数索引单行更新 $O(1)$ 完成；遇到键空间耗尽或历史重复键时自动对该层同级整体重排。
+pub fn reorder(conn: &mut Connection, id: &str, before_id: Option<&str>) -> MiaoResult<String> {
+    let clean_before = before_id.map(str::trim).filter(|s| !s.is_empty());
+    let tx = conn.transaction()?;
+    let new_key = reorder_in_tx(&tx, id, clean_before)?;
+    tx.commit()?;
+    Ok(new_key)
+}
+
+fn reorder_in_tx(tx: &Connection, id: &str, before_id: Option<&str>) -> MiaoResult<String> {
+    let folder = require_folder(tx, id)?;
+    if before_id == Some(id) {
+        return Ok(folder.sort_order);
+    }
+
+    let siblings = list_sibling_orders(tx, folder.parent_id.as_deref())?;
+    let old_idx = siblings
+        .iter()
+        .position(|(sid, _)| sid == id)
+        .ok_or_else(|| MiaoError::AssetNotFound(format!("文件夹 {id} 不存在")))?;
+
+    if let Some(bid) = before_id {
+        if !siblings.iter().any(|(sid, _)| sid == bid) {
+            return if get(tx, bid)?.is_some() {
+                Err(MiaoError::InvalidArgs("仅支持在同一父级下拖动排序文件夹".into()))
+            } else {
+                Err(MiaoError::AssetNotFound(format!("目标参考文件夹 {bid} 不存在")))
+            };
+        }
+    }
+
+    let others: Vec<&(String, String)> = siblings.iter().filter(|(sid, _)| sid != id).collect();
+    let insert_idx = match before_id {
+        None => others.len(),
+        Some(bid) => others
+            .iter()
+            .position(|(sid, _)| sid == bid)
+            .ok_or_else(|| MiaoError::AssetNotFound(format!("目标参考文件夹 {bid} 不存在")))?,
+    };
+
+    let all_keys: Vec<String> = siblings.iter().map(|(_, s)| s.clone()).collect();
+    if old_idx == insert_idx && fractional::is_strictly_sorted(&all_keys) {
+        return Ok(folder.sort_order);
+    }
+
+    let prev = insert_idx.checked_sub(1).map(|i| others[i].1.as_str());
+    let next = others.get(insert_idx).map(|(_, s)| s.as_str());
+    let now = now_ms();
+
+    if let Ok(new_key) = fractional::between(prev, next) {
+        tx.execute(
+            "UPDATE folders SET sort_order = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, new_key, now],
+        )?;
+        return Ok(new_key);
+    }
+
+    // 键空间耗尽或同级存在重复 sort_order：对该层全部同级重新分配均匀分数键
+    let mut reordered_ids: Vec<String> = others.iter().map(|(sid, _)| sid.clone()).collect();
+    reordered_ids.insert(insert_idx, id.to_string());
+    let keys = fractional::renumber(reordered_ids.len())
+        .ok_or_else(|| MiaoError::InvalidArgs("同级文件夹数量超出排序重排上限".into()))?;
+    let mut stmt =
+        tx.prepare_cached("UPDATE folders SET sort_order = ?2, updated_at = ?3 WHERE id = ?1")?;
+    for (sid, key) in reordered_ids.iter().zip(keys.iter()) {
+        stmt.execute(params![sid, key, now])?;
+    }
+    Ok(keys[insert_idx].clone())
 }
 
 /// 删除文件夹（`ON DELETE CASCADE` 级联删除子文件夹与关联，素材本身保留）。

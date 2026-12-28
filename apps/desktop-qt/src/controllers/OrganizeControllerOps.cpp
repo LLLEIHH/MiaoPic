@@ -43,22 +43,58 @@ void OrganizeController::renameFolder(const QString& folderId, const QString& ne
 }
 
 void OrganizeController::moveFolder(const QString& folderId, const QString& newParentId) {
-    if (folderId.isEmpty() || !ensureWritable(QStringLiteral("moveFolder"))) return;
-    const QByteArray parentUtf8 = newParentId.trimmed().toUtf8();
+    const QString fid = folderId.trimmed();
+    const QString targetParent = newParentId.trimmed();
+    if (fid.isEmpty() || !ensureWritable(QStringLiteral("moveFolder"))) return;
+    const QByteArray parentUtf8 = targetParent.toUtf8();
     dispatchOrg(
         miaopic_folder_move_async, QStringLiteral("moveFolder"),
         QStringLiteral("移动文件夹失败："), false,
-        [this, newParentId](const QJsonObject&) {
-            if (!newParentId.trimmed().isEmpty() && m_libraryCtrl != nullptr) {
-                m_libraryCtrl->setFolderExpanded(newParentId.trimmed(), true);
+        [this, targetParent](const QJsonObject&) {
+            QString toastMsg = QStringLiteral("已将文件夹移至根层级");
+            if (!targetParent.isEmpty()) {
+                QString targetName;
+                if (m_libraryCtrl != nullptr) {
+                    targetName = m_libraryCtrl->folderNameById(targetParent);
+                    m_libraryCtrl->expandFolderPath(targetParent);
+                    m_libraryCtrl->recordRecentFolder(targetParent);
+                }
+                toastMsg = targetName.isEmpty()
+                               ? QStringLiteral("已移动文件夹")
+                               : QStringLiteral("已移动到「%1」").arg(targetName);
             }
-            completeMutation(QStringLiteral("moveFolder"),
-                             newParentId.trimmed().isEmpty()
-                                 ? QStringLiteral("已将文件夹移至根层级")
-                                 : QStringLiteral("已移动文件夹"),
-                             true);
+            completeMutation(QStringLiteral("moveFolder"), toastMsg, true);
         },
-        folderId.toUtf8().constData(), FfiAsync::cStrOrNull(parentUtf8));
+        fid.toUtf8().constData(), FfiAsync::cStrOrNull(parentUtf8));
+}
+
+void OrganizeController::reorderFolder(const QString& folderId, const QString& beforeFolderId) {
+    const QString fid = folderId.trimmed();
+    const QString bid = beforeFolderId.trimmed();
+    if (fid.isEmpty() || fid == bid || !ensureWritable(QStringLiteral("reorderFolder"))) return;
+    const bool optimisticallyMoved =
+        m_libraryCtrl != nullptr && m_libraryCtrl->optimisticReorderFolder(fid, bid);
+    const QByteArray fidUtf8 = fid.toUtf8();
+    const QByteArray beforeUtf8 = bid.toUtf8();
+    const uint64_t epoch = currentEpoch();
+    FfiAsync::dispatchOrFail(
+        engineHandle(), dispatcher(), this, miaopic_folder_reorder_async,
+        [this, epoch, optimisticallyMoved](const FfiCallResult& res) {
+            if (!isEpochCurrent(epoch)) return;
+            if (!res.isOk()) {
+                if (optimisticallyMoved) refreshAfterMutation(false);
+                failMutation(QStringLiteral("reorderFolder"),
+                             QStringLiteral("调整文件夹顺序失败："), res);
+                return;
+            }
+            completeMutation(QStringLiteral("reorderFolder"), QString(), false);
+        },
+        [this, optimisticallyMoved](const FfiCallResult& sub) {
+            if (optimisticallyMoved) refreshAfterMutation(false);
+            failMutation(QStringLiteral("reorderFolder"),
+                         QStringLiteral("调整文件夹顺序失败："), sub);
+        },
+        currentDbUtf8().constData(), fidUtf8.constData(), FfiAsync::cStrOrNull(beforeUtf8));
 }
 
 void OrganizeController::setFolderColor(const QString& folderId, const QString& color) {

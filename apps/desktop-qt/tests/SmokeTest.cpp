@@ -1558,8 +1558,149 @@ int main(int argc, char* argv[]) {
                                                                     mgrOpened && headerCompactOk &&
                                                                     exportMenuOk && recentCardOk &&
                                                                     folderMenuPackOk;
-                                                                QCoreApplication::exit(
-                                                                    stage9Ok ? 0 : 17);
+                                                                if (!stage9Ok) {
+                                                                    QCoreApplication::exit(17);
+                                                                    return;
+                                                                }
+
+                                                                // 阶段 10：验证文件夹树真实鼠标拖拽排序 + 文件夹右键「移动到文件夹」二级搜索/最近10个菜单
+                                                                auto* libCtrl = miaopic::LibraryController::singletonSlot();
+                                                                auto* orgCtrl = miaopic::OrganizeController::singletonSlot();
+                                                                if (libCtrl == nullptr || orgCtrl == nullptr || listBox == nullptr || ctxMenu == nullptr) {
+                                                                    QCoreApplication::exit(18);
+                                                                    return;
+                                                                }
+                                                                // 仅 1 个根文件夹时，listBox 下半部为空白区：验证空白右键隐藏「移动到文件夹」二级菜单
+                                                                sendClick(listBox->mapToScene(QPointF(80.0, listBox->height() - 12.0)), Qt::RightButton);
+                                                                const bool hiddenOnEmptyOk =
+                                                                    smokeWin->findChild<QObject*>(QStringLiteral("ctxMoveFolderSubMenu")) == nullptr;
+                                                                QMetaObject::invokeMethod(ctxMenu, "close");
+                                                                QCoreApplication::processEvents();
+
+                                                                orgCtrl->createFolder(QString(), QStringLiteral("排序二"));
+                                                                orgCtrl->createFolder(QString(), QStringLiteral("排序三"));
+                                                                QTimer::singleShot(260, smokeWin, [smokeWin, listBox, ctxMenu, sendClick, libCtrl, hiddenOnEmptyOk]() {
+                                                                    const QString id0 = libCtrl->folderIdAtVisibleRow(0);
+                                                                    const QString id1 = libCtrl->folderIdAtVisibleRow(1);
+                                                                    const QString id2 = libCtrl->folderIdAtVisibleRow(2);
+                                                                    if (id0.isEmpty() || id1.isEmpty() || id2.isEmpty()) {
+                                                                        qWarning() << "[Smoke FolderDragMove] missing 3 root folders";
+                                                                        QCoreApplication::exit(18);
+                                                                        return;
+                                                                    }
+                                                                    libCtrl->recordRecentFolder(id0);
+                                                                    libCtrl->recordRecentFolder(id1);
+                                                                    libCtrl->recordRecentFolder(id2);
+
+                                                                    auto* treePanel = smokeWin->findChild<QQuickItem*>(QStringLiteral("folderTreePanel"));
+                                                                    auto* dropInd = smokeWin->findChild<QQuickItem*>(QStringLiteral("folderDropIndicator"));
+                                                                    const auto* dev = QPointingDevice::primaryPointingDevice();
+                                                                    // 拖动第 1 行(y=45, id1) 到第 0 行顶部(y=6, id0 之前)，坐标严格处于 listBox 可视高度内
+                                                                    const QPointF pStart = listBox->mapToScene(QPointF(80.0, 45.0));
+                                                                    const QPointF pMid = listBox->mapToScene(QPointF(80.0, 24.0));
+                                                                    const QPointF pTop = listBox->mapToScene(QPointF(80.0, 6.0));
+                                                                    QMouseEvent pressEv(QEvent::MouseButtonPress, pStart, pStart, smokeWin->mapToGlobal(pStart),
+                                                                                        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier, dev);
+                                                                    pressEv.setTimestamp(200);
+                                                                    QCoreApplication::sendEvent(smokeWin, &pressEv);
+                                                                    QMouseEvent moveMidEv(QEvent::MouseMove, pMid, pMid, smokeWin->mapToGlobal(pMid),
+                                                                                          Qt::NoButton, Qt::LeftButton, Qt::NoModifier, dev);
+                                                                    moveMidEv.setTimestamp(220);
+                                                                    QCoreApplication::sendEvent(smokeWin, &moveMidEv);
+                                                                    QMouseEvent moveTopEv(QEvent::MouseMove, pTop, pTop, smokeWin->mapToGlobal(pTop),
+                                                                                          Qt::NoButton, Qt::LeftButton, Qt::NoModifier, dev);
+                                                                    moveTopEv.setTimestamp(240);
+                                                                    QCoreApplication::sendEvent(smokeWin, &moveTopEv);
+                                                                    QCoreApplication::processEvents();
+
+                                                                    const bool dragStartedOk = treePanel != nullptr &&
+                                                                                               treePanel->property("folderDragActive").toBool() &&
+                                                                                               treePanel->property("dragHasValidTarget").toBool() &&
+                                                                                               treePanel->property("dragTargetBeforeId").toString() == id0 &&
+                                                                                               dropInd != nullptr && dropInd->isVisible();
+
+                                                                    QMouseEvent relEv(QEvent::MouseButtonRelease, pTop, pTop, smokeWin->mapToGlobal(pTop),
+                                                                                      Qt::LeftButton, Qt::NoButton, Qt::NoModifier, dev);
+                                                                    relEv.setTimestamp(260);
+                                                                    QCoreApplication::sendEvent(smokeWin, &relEv);
+                                                                    QCoreApplication::processEvents();
+
+                                                                    const bool optimisticOrderOk =
+                                                                        treePanel != nullptr &&
+                                                                        !treePanel->property("folderDragActive").toBool() &&
+                                                                        libCtrl->folderIdAtVisibleRow(0) == id1 &&
+                                                                        libCtrl->folderIdAtVisibleRow(1) == id0 &&
+                                                                        libCtrl->folderIdAtVisibleRow(2) == id2;
+
+                                                                    // 单击第 1 行(现在是 id0)仍应正常选中文件夹
+                                                                    sendClick(listBox->mapToScene(QPointF(80.0, 45.0)), Qt::LeftButton);
+                                                                    const bool clickSelectOk =
+                                                                        libCtrl->activeSection() == QStringLiteral("folder") &&
+                                                                        libCtrl->activeFolderId() == id0;
+
+                                                                    QTimer::singleShot(200, smokeWin, [smokeWin, listBox, ctxMenu, sendClick, libCtrl,
+                                                                                                       id0, id1, id2, dragStartedOk, optimisticOrderOk, clickSelectOk, hiddenOnEmptyOk]() {
+                                                                        const bool persistedOrderOk =
+                                                                            libCtrl->folderIdAtVisibleRow(0) == id1 &&
+                                                                            libCtrl->folderIdAtVisibleRow(1) == id0 &&
+                                                                            libCtrl->folderIdAtVisibleRow(2) == id2;
+
+                                                                        // 右键第 0 行(id1)并打开「移动到文件夹」二级菜单，搜索「排序三」并移动成为其子文件夹
+                                                                        sendClick(listBox->mapToScene(QPointF(80.0, 15.0)), Qt::RightButton);
+                                                                        auto* moveSub = smokeWin->findChild<QObject*>(QStringLiteral("ctxMoveFolderSubMenu"));
+                                                                        bool moveMenuOk = false;
+                                                                        if (moveSub != nullptr) {
+                                                                            QMetaObject::invokeMethod(moveSub, "open");
+                                                                            QCoreApplication::processEvents();
+                                                                            auto* picker = moveSub->findChild<QObject*>(QStringLiteral("ctxMoveFolderSubMenuPicker"));
+                                                                            auto* searchField = moveSub->findChild<QQuickItem*>(QStringLiteral("ctxMoveFolderSubMenuSearchInput"));
+                                                                            auto* listView = moveSub->findChild<QQuickItem*>(QStringLiteral("ctxMoveFolderSubMenuListView"));
+                                                                            const int recentCount = listView != nullptr ? listView->property("count").toInt() : -1;
+                                                                            if (picker != nullptr) {
+                                                                                picker->setProperty("searchQuery", QStringLiteral("排序三"));
+                                                                                QCoreApplication::processEvents();
+                                                                            }
+                                                                            const int searchCount = listView != nullptr ? listView->property("count").toInt() : -1;
+                                                                            moveMenuOk = (searchField != nullptr && searchField->isVisible() &&
+                                                                                          recentCount == 2 && searchCount == 1);
+                                                                            if (picker != nullptr && moveMenuOk) {
+                                                                                QMetaObject::invokeMethod(picker, "commitFolder", Q_ARG(QString, id2));
+                                                                                QCoreApplication::processEvents();
+                                                                            } else {
+                                                                                QMetaObject::invokeMethod(ctxMenu, "close");
+                                                                            }
+                                                                        }
+
+                                                                        QTimer::singleShot(220, smokeWin, [libCtrl, id1, id2, dragStartedOk, optimisticOrderOk,
+                                                                                                           clickSelectOk, persistedOrderOk, hiddenOnEmptyOk, moveMenuOk]() {
+                                                                            bool movedChildOk = false;
+                                                                            for (const QVariant& v : libCtrl->flatFolders()) {
+                                                                                const QVariantMap m = v.toMap();
+                                                                                if (m.value(QStringLiteral("id")).toString() == id1) {
+                                                                                    movedChildOk = (m.value(QStringLiteral("parentId")).toString() == id2);
+                                                                                    break;
+                                                                                }
+                                                                            }
+                                                                            const bool recentTopOk =
+                                                                                !libCtrl->recentFolders().isEmpty() &&
+                                                                                libCtrl->recentFolders().first().toMap().value(QStringLiteral("id")).toString() == id2;
+                                                                            qInfo().noquote()
+                                                                                << QStringLiteral("[Smoke FolderDragMove] drag=%1 opt=%2 click=%3 persist=%4 hideEmpty=%5 menu=%6 moved=%7 recentTop=%8")
+                                                                                       .arg(dragStartedOk ? 1 : 0)
+                                                                                       .arg(optimisticOrderOk ? 1 : 0)
+                                                                                       .arg(clickSelectOk ? 1 : 0)
+                                                                                       .arg(persistedOrderOk ? 1 : 0)
+                                                                                       .arg(hiddenOnEmptyOk ? 1 : 0)
+                                                                                       .arg(moveMenuOk ? 1 : 0)
+                                                                                       .arg(movedChildOk ? 1 : 0)
+                                                                                       .arg(recentTopOk ? 1 : 0);
+                                                                            const bool stage10Ok = dragStartedOk && optimisticOrderOk && clickSelectOk &&
+                                                                                                   persistedOrderOk && hiddenOnEmptyOk && moveMenuOk &&
+                                                                                                   movedChildOk && recentTopOk;
+                                                                            QCoreApplication::exit(stage10Ok ? 0 : 18);
+                                                                        });
+                                                                    });
+                                                                });
                                                             });
                                                     });
                                             });

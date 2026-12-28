@@ -129,7 +129,7 @@ fn is_local_pid_alive(pid: u32) -> bool {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    unsafe { kill(pid as i32, 0) == 0 } || std::io::Error::last_os_error().raw_os_error() == Some(1)
+    (unsafe { kill(pid as i32, 0) == 0 }) || std::io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
 #[cfg(not(any(windows, unix)))]

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     MiaoPic v3 Windows x64 一键生产打包脚本。
 .DESCRIPTION
@@ -23,7 +23,8 @@ $global:LASTEXITCODE = 0
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $V3Root = (Resolve-Path (Join-Path $ScriptDir "..")).Path
-$RepoRoot = (Resolve-Path (Join-Path $V3Root "..")).Path
+$ParentRoot = (Resolve-Path (Join-Path $V3Root "..")).Path
+$RepoRoot = if (Test-Path -LiteralPath (Join-Path $V3Root "LICENSE")) { $V3Root } else { $ParentRoot }
 
 if ([string]::IsNullOrWhiteSpace($QtRoot)) {
     if (-not [string]::IsNullOrWhiteSpace($env:QT_ROOT) -and (Test-Path $env:QT_ROOT)) {
@@ -207,7 +208,11 @@ function Deploy-MinimalQmlModules {
 # -----------------------------------------------------------------------------
 if (-not $SkipBuild) {
     $vs = Find-VsDevVars
-    $vendorDir = Join-Path $RepoRoot ".cargo-vendor"
+    $vendorDir = if (Test-Path -LiteralPath (Join-Path $RepoRoot ".cargo-vendor")) {
+        Join-Path $RepoRoot ".cargo-vendor"
+    } else {
+        Join-Path $ParentRoot ".cargo-vendor"
+    }
     $cargoVendorCmd = ""
     if ((Test-Path $vendorDir) -and [string]::IsNullOrWhiteSpace($env:MIAOPIC_NO_VENDOR)) {
         $vendorNorm = $vendorDir.Replace("\", "/")

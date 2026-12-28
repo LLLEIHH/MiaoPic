@@ -622,6 +622,11 @@ Item {
         MContextMenuItem { leadingIconName: "folder-open"; text: "打开"; onTriggered: galleryRoot.openSubfolderById(subfolderCtxMenu.targetFolderId) }
         MContextMenuItem { enabled: subfolderCtxMenu.canWrite; leadingIconName: "folder-plus"; text: "新建子文件夹"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("createSubfolder", subfolderCtxMenu.targetFolderId) }
         MContextMenuItem { enabled: subfolderCtxMenu.canWrite; leadingIconName: "edit"; text: "重命名"; onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) galleryRoot.requestContextAction("renameSubfolder", { id: subfolderCtxMenu.targetFolderId, name: subfolderCtxMenu.targetFolderName }) }
+        FolderMoveSubMenu {
+            menuVisible: subfolderCtxMenu.targetFolderId.length > 0
+            enabled: subfolderCtxMenu.canWrite
+            sourceFolderId: subfolderCtxMenu.targetFolderId
+        }
         MContextMenuItem {
             enabled: subfolderCtxMenu.canWrite && !ImportController.importing; leadingIconName: "package"; text: "导入素材包 (子文件夹)…"
             onTriggered: if (subfolderCtxMenu.targetFolderId.length > 0) { subfolderImportPackDialog.targetParentId = subfolderCtxMenu.targetFolderId; subfolderImportPackDialog.targetParentName = subfolderCtxMenu.targetFolderName; subfolderImportPackDialog.open() }

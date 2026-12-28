@@ -1,0 +1,115 @@
+name: Build Windows x64 Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_installer_mb:
+        description: "Installer size limit in MB"
+        required: false
+        default: "50"
+  push:
+    branches:
+      - "feat/**"
+
+permissions:
+  contents: read
+
+jobs:
+  package-win-x64:
+    name: Package MiaoPic-Setup-win-x64.exe
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    env:
+      QT_VERSION: "6.8.3"
+      QT_ROOT: 'C:\Qt\6.8.3\msvc2022_64'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure LLVM, Ninja, and NASM on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $extraPaths = @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files\NASM"
+          )
+          foreach ($p in $extraPaths) {
+            if (Test-Path -LiteralPath $p) {
+              $env:PATH = "$p;$env:PATH"
+              Add-Content -Path $env:GITHUB_PATH -Value $p
+            }
+          }
+          if (-not (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
+            choco install llvm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin"
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path -LiteralPath "C:\Program Files\NASM") {
+              $env:PATH = "C:\Program Files\NASM;$env:PATH"
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM"
+            }
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          rustc --version
+          cargo --version
+          cmake --version
+          ninja --version
+          nasm -v
+          clang-cl --version
+          node --version
+
+      - name: Cache Qt 6.8.3 (win64_msvc2022_64)
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: C:\Qt\6.8.3\msvc2022_64
+          key: qt-${{ env.QT_VERSION }}-win64-msvc2022-64-shadertools
+
+      - name: Install Qt 6.8.3 via aqtinstall
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install --upgrade pip aqtinstall
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m aqt install-qt windows desktop ${{ env.QT_VERSION }} win64_msvc2022_64 -O C:\Qt -m qtshadertools
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath "$env:QT_ROOT\bin\windeployqt.exe")) {
+            throw "windeployqt.exe not found under $env:QT_ROOT"
+          }
+
+      - name: Vendor Cargo dependencies for offline GPL-3.0 audit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmd /c "cargo vendor --locked ..\.cargo-vendor >nul"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and package Windows x64 installer
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $maxMb = "${{ inputs.max_installer_mb }}"
+          if ([string]::IsNullOrWhiteSpace($maxMb)) { $maxMb = "50" }
+          & .\scripts\package-win.ps1 -QtRoot "$env:QT_ROOT" -MaxInstallerMb ([int]$maxMb)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows x64 installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiaoPic-Setup-win-x64
+          path: |
+            dist/MiaoPic-Setup-win-x64.exe
+            dist/MiaoPic-Setup-win-x64.exe.sha256
+          if-no-files-found: error
+          retention-days: 14

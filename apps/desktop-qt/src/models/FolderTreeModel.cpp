@@ -96,6 +96,17 @@ void FolderTreeModel::setExpanded(const QString& folderId, bool expanded) {
     rebuildVisibleRows();
 }
 
+void FolderTreeModel::expandPathToFolder(const QString& folderId) {
+    const QString target = folderId.trimmed();
+    if (target.isEmpty()) return;
+    const qsizetype beforeCount = m_expandedIds.size();
+    expandPathTo(m_roots, target);
+    m_expandedIds.insert(target);
+    if (m_expandedIds.size() != beforeCount) {
+        rebuildVisibleRows();
+    }
+}
+
 void FolderTreeModel::beginInlineCreate(const QString& parentId) {
     m_inlineCreateActive = true;
     m_inlineCreateParentId = parentId.trimmed();
@@ -139,6 +150,56 @@ const FolderTreeNode* FolderTreeModel::findNode(const QVector<FolderTreeNode>& n
     return nullptr;
 }
 
+bool FolderTreeModel::findParentId(const QVector<FolderTreeNode>& nodes,
+                                   const QString& currentParentId, const QString& targetId,
+                                   QString* outParentId) {
+    for (const FolderTreeNode& n : nodes) {
+        if (n.id == targetId) {
+            if (outParentId != nullptr) *outParentId = currentParentId;
+            return true;
+        }
+        if (findParentId(n.children, n.id, targetId, outParentId)) return true;
+    }
+    return false;
+}
+
+bool FolderTreeModel::reorderInList(QVector<FolderTreeNode>& nodes, const QString& folderId,
+                                    const QString& beforeFolderId) {
+    qsizetype srcIdx = -1;
+    for (qsizetype i = 0; i < nodes.size(); ++i) {
+        if (nodes.at(i).id == folderId) {
+            srcIdx = i;
+            break;
+        }
+    }
+    if (srcIdx >= 0) {
+        if (beforeFolderId.isEmpty()) {
+            if (srcIdx == nodes.size() - 1) return false;
+            FolderTreeNode moved = std::move(nodes[srcIdx]);
+            nodes.removeAt(srcIdx);
+            nodes.append(std::move(moved));
+            return true;
+        }
+        qsizetype dstIdx = -1;
+        for (qsizetype i = 0; i < nodes.size(); ++i) {
+            if (nodes.at(i).id == beforeFolderId) {
+                dstIdx = i;
+                break;
+            }
+        }
+        if (dstIdx < 0 || dstIdx == srcIdx || dstIdx == srcIdx + 1) return false;
+        FolderTreeNode moved = std::move(nodes[srcIdx]);
+        nodes.removeAt(srcIdx);
+        const qsizetype insertIdx = (srcIdx < dstIdx) ? (dstIdx - 1) : dstIdx;
+        nodes.insert(insertIdx, std::move(moved));
+        return true;
+    }
+    for (FolderTreeNode& n : nodes) {
+        if (reorderInList(n.children, folderId, beforeFolderId)) return true;
+    }
+    return false;
+}
+
 QSet<QString> FolderTreeModel::subtreeIds(const QString& rootFolderId) const {
     QSet<QString> ids;
     if (rootFolderId.isEmpty()) return ids;
@@ -147,6 +208,44 @@ QSet<QString> FolderTreeModel::subtreeIds(const QString& rootFolderId) const {
         collectSubtree(*root, ids);
     }
     return ids;
+}
+
+QString FolderTreeModel::parentFolderIdOf(const QString& folderId) const {
+    if (folderId.isEmpty()) return {};
+    QString parentId;
+    if (findParentId(m_roots, QString(), folderId, &parentId)) return parentId;
+    return {};
+}
+
+QVariantList FolderTreeModel::siblingRowBlocks(const QString& parentFolderId) const {
+    QVariantList out;
+    const qsizetype n = m_rows.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        const VisibleFolderRow& r = m_rows.at(i);
+        if (r.isInlineDraft || r.parentId != parentFolderId) continue;
+        qsizetype end = i;
+        while (end + 1 < n && m_rows.at(end + 1).depth > r.depth) {
+            ++end;
+        }
+        out.append(QVariantMap{
+            {QStringLiteral("folderId"), r.id},
+            {QStringLiteral("startRow"), static_cast<int>(i)},
+            {QStringLiteral("endRow"), static_cast<int>(end)},
+        });
+    }
+    return out;
+}
+
+bool FolderTreeModel::reorderSibling(const QString& folderId, const QString& beforeFolderId) {
+    const QString fid = folderId.trimmed();
+    const QString bid = beforeFolderId.trimmed();
+    if (fid.isEmpty() || fid == bid) return false;
+    if (!reorderInList(m_roots, fid, bid)) return false;
+    m_flatFoldersDirty = true;
+    m_cachedFlatFolders.clear();
+    rebuildVisibleRows();
+    emit treeChanged();
+    return true;
 }
 
 QString FolderTreeModel::folderIdAtVisibleRow(int row) const {
@@ -164,6 +263,7 @@ QVariantMap FolderTreeModel::folderInfoAtVisibleRow(int row) const {
         {QStringLiteral("parentFolderId"), r.parentId},
         {QStringLiteral("name"), r.name},
         {QStringLiteral("color"), r.color},
+        {QStringLiteral("depth"), r.depth},
         {QStringLiteral("hasChildren"), r.hasChildren},
         {QStringLiteral("expanded"), r.expanded},
     };

@@ -168,6 +168,9 @@ public:
     Q_INVOKABLE void openSubfolder(const QString& folderId);
     Q_INVOKABLE void recordRecentFolder(const QString& folderId);
     Q_INVOKABLE QVariantList searchFolders(const QString& keyword, int limit = 30) const;
+    Q_INVOKABLE QVariantList moveTargetFolders(const QString& sourceFolderId,
+                                               const QString& keyword = QString(),
+                                               int limit = 10) const;
     Q_INVOKABLE void selectSmartFolder(const QString& smartFolderId);
     Q_INVOKABLE QString smartFolderQuery(const QString& smartFolderId) const;
     Q_INVOKABLE void setSearchQuery(const QString& queryText);
@@ -179,6 +182,12 @@ public:
     Q_INVOKABLE void toggleFolderExpanded(const QString& folderId) { m_folderModel.toggleExpanded(folderId); }
     void setFolderExpanded(const QString& folderId, bool expanded) {
         if (!folderId.isEmpty()) m_folderModel.setExpanded(folderId, expanded);
+    }
+    void expandFolderPath(const QString& folderId) {
+        if (!folderId.isEmpty()) m_folderModel.expandPathToFolder(folderId);
+    }
+    bool optimisticReorderFolder(const QString& folderId, const QString& beforeFolderId) {
+        return m_folderModel.reorderSibling(folderId, beforeFolderId);
     }
     Q_INVOKABLE void beginInlineCreateFolder(const QString& parentId = QString());
     Q_INVOKABLE void cancelInlineCreateFolder() { m_folderModel.cancelInlineCreate(); }
@@ -208,6 +217,9 @@ public:
     Q_INVOKABLE QStringList assetIdsForIndices(const QVariantList& indices) const;
     Q_INVOKABLE QString folderIdAtVisibleRow(int row) const { return m_folderModel.folderIdAtVisibleRow(row); }
     Q_INVOKABLE QVariantMap folderInfoAtVisibleRow(int row) const { return m_folderModel.folderInfoAtVisibleRow(row); }
+    Q_INVOKABLE QVariantList siblingRowBlocks(const QString& parentFolderId) const {
+        return m_folderModel.siblingRowBlocks(parentFolderId);
+    }
     Q_INVOKABLE int inlineDraftRowIndex() const { return m_folderModel.inlineDraftRowIndex(); }
     Q_INVOKABLE void refreshSnapshot() { requestSnapshot(true); }
     Q_INVOKABLE void loadMoreAssets();

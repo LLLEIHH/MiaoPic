@@ -574,7 +574,7 @@ void LibraryController::recordRecentFolder(const QString& folderId) {
     if (!list.isEmpty() && list.first() == fid) return;
     list.removeAll(fid);
     list.prepend(fid);
-    while (list.size() > 20) list.removeLast();
+    while (list.size() > 30) list.removeLast();
     saveLibraryState();
     emit recentFoldersChanged();
 }
@@ -616,6 +616,80 @@ QVariantList LibraryController::searchFolders(const QString& keyword, int limit)
             prefixHits.append(m);
         } else if (name.contains(q, Qt::CaseInsensitive)) {
             substrHits.append(m);
+        }
+    }
+    QVariantList out;
+    out.reserve(std::min<qsizetype>(cap, prefixHits.size() + substrHits.size()));
+    for (const QVariantList* src : {&prefixHits, &substrHits}) {
+        for (const QVariant& v : *src) {
+            if (out.size() >= cap) return out;
+            out.append(v);
+        }
+    }
+    return out;
+}
+
+QVariantList LibraryController::moveTargetFolders(const QString& sourceFolderId,
+                                                  const QString& keyword, int limit) const {
+    const QVariantList all = m_folderModel.allFoldersFlat();
+    if (all.isEmpty()) return {};
+
+    const QString srcId = sourceFolderId.trimmed();
+    QSet<QString> excluded;
+    if (!srcId.isEmpty()) {
+        excluded = m_folderModel.subtreeIds(srcId);
+        const QString curParent = m_folderModel.parentFolderIdOf(srcId);
+        if (!curParent.isEmpty()) excluded.insert(curParent);
+    }
+
+    QHash<QString, QString> nameById;
+    QHash<QString, QVariantMap> byId;
+    nameById.reserve(all.size());
+    byId.reserve(all.size());
+    for (const QVariant& v : all) {
+        const QVariantMap m = v.toMap();
+        const QString id = m.value(QStringLiteral("id")).toString();
+        if (!id.isEmpty()) {
+            nameById.insert(id, m.value(QStringLiteral("name")).toString());
+            byId.insert(id, m);
+        }
+    }
+
+    auto enrich = [&nameById](QVariantMap m) {
+        const QString pid = m.value(QStringLiteral("parentId")).toString();
+        if (!pid.isEmpty()) m.insert(QStringLiteral("parentName"), nameById.value(pid));
+        return m;
+    };
+
+    const QString q = keyword.trimmed();
+    const int cap = std::clamp(limit, 1, 100);
+    if (q.isEmpty()) {
+        if (m_currentDbPath.isEmpty()) return {};
+        const QStringList ids =
+            m_recentFolderIdsByDb.value(AppPaths::canonicalPathKey(m_currentDbPath));
+        QVariantList out;
+        out.reserve(std::min<qsizetype>(cap, ids.size()));
+        for (const QString& fid : ids) {
+            if (excluded.contains(fid)) continue;
+            if (const auto it = byId.constFind(fid); it != byId.constEnd()) {
+                out.append(enrich(it.value()));
+                if (out.size() >= cap) break;
+            }
+        }
+        return out;
+    }
+
+    QVariantList prefixHits;
+    QVariantList substrHits;
+    for (const QVariant& v : all) {
+        const QVariantMap m = v.toMap();
+        const QString id = m.value(QStringLiteral("id")).toString();
+        if (id.isEmpty() || excluded.contains(id)) continue;
+        const QString name = m.value(QStringLiteral("name")).toString();
+        if (name.startsWith(q, Qt::CaseInsensitive)) {
+            prefixHits.append(enrich(m));
+        } else if (name.contains(q, Qt::CaseInsensitive)) {
+            substrHits.append(enrich(m));
         }
     }
     QVariantList out;

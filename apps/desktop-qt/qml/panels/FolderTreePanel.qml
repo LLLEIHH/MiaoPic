@@ -21,6 +21,24 @@ ColumnLayout {
     readonly property int baseLeftMargin: 6
     readonly property int arrowSlotWidth: 16
     readonly property int arrowIconSize: 12
+    readonly property int rowHeight: 30
+
+    // 文件夹树手动拖拽排序状态（限定同父级兄弟重排，免受 ListView 虚拟滚动回收影响）
+    property bool folderDragActive: false
+    property string dragFolderId: ""
+    property string dragParentFolderId: ""
+    property string dragFolderName: ""
+    property string dragFolderColor: ""
+    property int dragFolderDepth: 0
+    property int dragStartRow: -1
+    property int dragEndRow: -1
+    property int dragSelfBlockIdx: -1
+    property var dragSiblingBlocks: []
+    property string dragTargetBeforeId: ""
+    property bool dragHasValidTarget: false
+    property real dragIndicatorContentY: -1
+    property real dragPointerY: 0
+    property int dragAutoScrollStep: 0
 
     // 共享单内联编辑器模板（按需由正在编辑的唯一目录行加载，零闲置 TextInput / Timer）
     Component {
@@ -170,6 +188,11 @@ ColumnLayout {
     function openContextMenuAt(sourceItem: Item, posX: real, posY: real,
                                folderId: string, parentFolderId: string, folderName: string,
                                folderColor: string, hasChildren: bool, expanded: bool): void {
+        if (treeRoot.folderDragActive) {
+            folderDragOverlay.pressArmed = false
+            treeRoot.cancelFolderDrag()
+            return
+        }
         folderContextMenu.targetFolderId = folderId
         folderContextMenu.targetParentFolderId = parentFolderId
         folderContextMenu.targetFolderName = folderName
@@ -195,19 +218,150 @@ ColumnLayout {
         treeRoot.openContextMenuAt(folderListContainer, posX, posY, "", "", "", "", false, false)
     }
 
+    function cancelFolderDrag(): void {
+        treeRoot.folderDragActive = false
+        treeRoot.dragFolderId = ""
+        treeRoot.dragParentFolderId = ""
+        treeRoot.dragFolderName = ""
+        treeRoot.dragFolderColor = ""
+        treeRoot.dragFolderDepth = 0
+        treeRoot.dragStartRow = -1
+        treeRoot.dragEndRow = -1
+        treeRoot.dragSelfBlockIdx = -1
+        treeRoot.dragSiblingBlocks = []
+        treeRoot.dragTargetBeforeId = ""
+        treeRoot.dragHasValidTarget = false
+        treeRoot.dragIndicatorContentY = -1
+        treeRoot.dragAutoScrollStep = 0
+    }
+
+    function recomputeFolderDropTarget(): void {
+        const blocks = treeRoot.dragSiblingBlocks
+        if (!treeRoot.folderDragActive || !blocks || blocks.length <= 1) {
+            treeRoot.dragHasValidTarget = false
+            treeRoot.dragTargetBeforeId = ""
+            treeRoot.dragIndicatorContentY = -1
+            return
+        }
+        const rh = treeRoot.rowHeight
+        const cy = treeRoot.dragPointerY + folderList.contentY
+        let slot = blocks.length
+        for (let i = 0; i < blocks.length; ++i) {
+            const b = blocks[i]
+            const topY = Number(b.startRow) * rh
+            const bottomY = (Number(b.endRow) + 1) * rh
+            if (cy < (topY + bottomY) * 0.5) {
+                slot = i
+                break
+            }
+        }
+        if (slot === treeRoot.dragSelfBlockIdx || slot === treeRoot.dragSelfBlockIdx + 1) {
+            treeRoot.dragHasValidTarget = false
+            treeRoot.dragTargetBeforeId = ""
+            treeRoot.dragIndicatorContentY = -1
+            return
+        }
+        treeRoot.dragHasValidTarget = true
+        if (slot < blocks.length) {
+            treeRoot.dragTargetBeforeId = String(blocks[slot].folderId)
+            treeRoot.dragIndicatorContentY = Number(blocks[slot].startRow) * rh
+        } else {
+            treeRoot.dragTargetBeforeId = ""
+            treeRoot.dragIndicatorContentY = (Number(blocks[blocks.length - 1].endRow) + 1) * rh
+        }
+    }
+
+    function updateFolderDragAutoScroll(localY: real): void {
+        const maxY = Math.max(0, folderList.contentHeight - folderList.height)
+        if (maxY <= 0) { treeRoot.dragAutoScrollStep = 0; return }
+        const edge = 28
+        if (localY < edge && folderList.contentY > 0) {
+            treeRoot.dragAutoScrollStep = -Math.max(2, Math.round((edge - Math.max(0, localY)) * 0.35))
+        } else if (localY > folderList.height - edge && folderList.contentY < maxY) {
+            treeRoot.dragAutoScrollStep = Math.max(2, Math.round((Math.min(folderList.height, localY) - (folderList.height - edge)) * 0.35))
+        } else {
+            treeRoot.dragAutoScrollStep = 0
+        }
+    }
+
+    function commitFolderDrag(): void {
+        const active = treeRoot.folderDragActive
+        const valid = treeRoot.dragHasValidTarget
+        const fid = treeRoot.dragFolderId
+        const beforeId = treeRoot.dragTargetBeforeId
+        treeRoot.cancelFolderDrag()
+        if (active && valid && fid.length > 0 && fid !== beforeId) {
+            OrganizeController.reorderFolder(fid, beforeId)
+        }
+    }
+
     Connections {
         target: OrganizeController
-        function onCardDragChanged(): void { treeRoot.syncDragHover() }
+        function onCardDragChanged(): void {
+            if (OrganizeController.cardDragActive && treeRoot.folderDragActive) treeRoot.cancelFolderDrag()
+            treeRoot.syncDragHover()
+        }
     }
 
     Connections {
         target: LibraryController
         function onInlineFolderCreateChanged(): void {
             if (!LibraryController.inlineFolderCreateActive) return
+            if (treeRoot.folderDragActive) treeRoot.cancelFolderDrag()
             Qt.callLater(() => {
                 const idx = LibraryController.inlineDraftRowIndex()
                 if (idx >= 0) folderList.positionViewAtIndex(idx, ListView.Contain)
             })
+        }
+        function onLibraryStateChanged(): void {
+            if ((!LibraryController.libraryOpen || LibraryController.readOnly) && treeRoot.folderDragActive) {
+                folderDragOverlay.pressArmed = false
+                treeRoot.cancelFolderDrag()
+            }
+        }
+        function onSnapshotChanged(): void {
+            if (treeRoot.folderDragActive) {
+                folderDragOverlay.pressArmed = false
+                treeRoot.cancelFolderDrag()
+            }
+        }
+    }
+
+    Connections {
+        target: treeRoot.Window.window
+        enabled: treeRoot.folderDragActive && treeRoot.Window.window !== null
+        function onActiveChanged(): void {
+            if (treeRoot.Window.window && !treeRoot.Window.window.active) {
+                folderDragOverlay.pressArmed = false
+                treeRoot.cancelFolderDrag()
+            }
+        }
+    }
+
+    Shortcut {
+        enabled: treeRoot.folderDragActive
+        sequence: "Escape"
+        context: Qt.WindowShortcut
+        onActivated: {
+            folderDragOverlay.pressArmed = false
+            treeRoot.cancelFolderDrag()
+        }
+    }
+
+    Timer {
+        id: folderDragScrollTimer
+        interval: 16
+        repeat: true
+        running: treeRoot.folderDragActive && treeRoot.dragAutoScrollStep !== 0
+        onTriggered: {
+            const maxY = Math.max(0, folderList.contentHeight - folderList.height)
+            const nextY = Math.max(0, Math.min(maxY, folderList.contentY + treeRoot.dragAutoScrollStep))
+            if (Math.abs(nextY - folderList.contentY) < 0.5) {
+                treeRoot.dragAutoScrollStep = 0
+                return
+            }
+            folderList.contentY = nextY
+            treeRoot.recomputeFolderDropTarget()
         }
     }
 
@@ -376,6 +530,12 @@ ColumnLayout {
             text: "重命名"
             onTriggered: treeRoot.scheduleMenuAction("renameFolder", folderContextMenu.targetFolderId, folderContextMenu.targetFolderName)
         }
+        FolderMoveSubMenu {
+            visibleObjectName: "ctxMoveFolderSubMenu"
+            menuVisible: folderContextMenu.isOnFolder
+            enabled: folderContextMenu.canWrite
+            sourceFolderId: folderContextMenu.targetFolderId
+        }
         MContextMenuItem {
             objectName: "ctxMoveFolderToRootItem"
             visible: folderContextMenu.isOnFolder && folderContextMenu.targetParentFolderId.length > 0
@@ -454,6 +614,7 @@ ColumnLayout {
             id: folderList
             objectName: "folderListView"
             anchors.fill: parent; z: 1; clip: true; spacing: 0
+            interactive: !treeRoot.folderDragActive
             boundsBehavior: Flickable.StopAtBounds
             model: LibraryController.folderModel
             ScrollBar.vertical: MScrollBar { id: folderVBar; z: 10 }
@@ -489,17 +650,21 @@ ColumnLayout {
                 readonly property bool active: !fRow.isInlineDraft && AppShellController.activePage === "gallery"
                     && LibraryController.activeSection === "folder" && LibraryController.activeFolderId === fRow.folderId
                 readonly property bool dropHovered: !fRow.isInlineDraft && OrganizeController.cardDragActive && OrganizeController.hoveredDropFolderId === fRow.folderId
+                readonly property bool isBeingDragged: treeRoot.folderDragActive && treeRoot.dragStartRow >= 0
+                    && fRow.index >= treeRoot.dragStartRow && fRow.index <= treeRoot.dragEndRow
 
                 function openRowMenu(anchor: Item, mx: real, my: real): void {
                     treeRoot.openContextMenuAt(anchor, mx, my, fRow.folderId, fRow.parentFolderId, fRow.name, fRow.folderColor, fRow.hasChildren, fRow.expanded)
                 }
 
                 width: folderList.width - (folderVBar.visible ? 8 : 0)
-                height: 30; radius: Theme.radiusSm
+                height: treeRoot.rowHeight; radius: Theme.radiusSm
+                opacity: fRow.isBeingDragged ? 0.36 : 1.0
                 color: fRow.dropHovered ? Theme.selectionFill
-                    : (fRow.active ? Theme.bgActive : ((rowHover.hovered && !fRow.isEditingRow) ? Theme.bgHover : "transparent"))
+                    : (fRow.active ? Theme.bgActive : ((rowHover.hovered && !fRow.isEditingRow && !treeRoot.folderDragActive) ? Theme.bgHover : "transparent"))
                 border.width: fRow.dropHovered ? 1 : 0; border.color: Theme.accent
                 Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
 
                 HoverHandler { id: rowHover }
 
@@ -551,16 +716,12 @@ ColumnLayout {
                     id: fMouse
                     visible: !fRow.isEditingRow
                     anchors { fill: parent; leftMargin: fRow.arrowLeftX + treeRoot.arrowSlotWidth }
-                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    acceptedButtons: Qt.RightButton
                     cursorShape: Qt.PointingHandCursor
                     onClicked: (m) => {
                         if (treeRoot.editingFolderId.length > 0 && treeRoot.editingFolderId !== fRow.folderId) treeRoot.editingFolderId = ""
-                        if (m.button === Qt.RightButton) { fRow.openRowMenu(fMouse, m.x, m.y); return }
-                        AppShellController.activePage = "gallery"
-                        LibraryController.selectSection("folder", fRow.folderId)
-                        treeRoot.folderSelected(fRow.folderId)
+                        fRow.openRowMenu(fMouse, m.x, m.y)
                     }
-                    onDoubleClicked: (m) => { if (m.button === Qt.LeftButton && fRow.hasChildren) LibraryController.toggleFolderExpanded(fRow.folderId) }
                 }
 
                 RowLayout {
@@ -621,6 +782,214 @@ ColumnLayout {
             }
 
             MText { anchors.centerIn: parent; z: 2; visible: folderList.count === 0; text: "暂无文件夹"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+        }
+
+        // 统一托管目录行的左键单击、双击展开与同级手动拖拽排序（挂在容器上，避免长列表自动滚动回收 delegate 导致拖拽中断）
+        MouseArea {
+            id: folderDragOverlay
+            objectName: "folderTreeDragArea"
+            anchors { fill: parent; rightMargin: folderVBar.visible ? 8 : 0 }
+            z: 5
+            acceptedButtons: Qt.LeftButton
+            hoverEnabled: false
+            preventStealing: pressArmed || treeRoot.folderDragActive
+
+            property bool pressArmed: false
+            property real pressX: 0
+            property real pressY: 0
+            property string pressedFolderId: ""
+            property string pressedParentId: ""
+            property string pressedFolderName: ""
+            property string pressedFolderColor: ""
+            property int pressedDepth: 0
+            property bool pressedHasChildren: false
+
+            onPressed: (m) => {
+                pressArmed = false
+                if (OrganizeController.cardDragActive || TransferController.externalDragActive) {
+                    m.accepted = false
+                    return
+                }
+                const idx = folderList.indexAt(m.x, m.y + folderList.contentY)
+                if (idx < 0) { m.accepted = false; return }
+                const info = LibraryController.folderInfoAtVisibleRow(idx)
+                if (!info || !info.valid) { m.accepted = false; return }
+                const fid = String(info.folderId || "")
+                if (fid.length === 0) { m.accepted = false; return }
+                if (treeRoot.editingFolderId.length > 0 && treeRoot.editingFolderId === fid) {
+                    m.accepted = false
+                    return
+                }
+                const depth = Number(info.depth || 0)
+                const hasKids = Boolean(info.hasChildren)
+                const visDepth = Math.min(depth, 6)
+                const arrowRightX = treeRoot.baseLeftMargin + visDepth * treeRoot.indentStep + treeRoot.arrowSlotWidth
+                if (hasKids && m.x < arrowRightX) {
+                    m.accepted = false
+                    return
+                }
+                pressArmed = true
+                pressX = m.x
+                pressY = m.y
+                pressedFolderId = fid
+                pressedParentId = String(info.parentFolderId || "")
+                pressedFolderName = String(info.name || "")
+                pressedFolderColor = String(info.color || "")
+                pressedDepth = depth
+                pressedHasChildren = hasKids
+            }
+
+            onPositionChanged: (m) => {
+                if (!pressArmed) return
+                if (!treeRoot.folderDragActive) {
+                    if (!LibraryController.libraryOpen || LibraryController.readOnly) return
+                    const dx = m.x - pressX
+                    const dy = m.y - pressY
+                    if (Math.sqrt(dx * dx + dy * dy) < 6) return
+                    const blocks = LibraryController.siblingRowBlocks(pressedParentId)
+                    if (!blocks || blocks.length <= 1) return
+                    let selfIdx = -1
+                    for (let i = 0; i < blocks.length; ++i) {
+                        if (String(blocks[i].folderId) === pressedFolderId) { selfIdx = i; break }
+                    }
+                    if (selfIdx < 0) return
+                    if (treeRoot.editingFolderId.length > 0) treeRoot.editingFolderId = ""
+                    if (LibraryController.inlineFolderCreateActive) LibraryController.cancelInlineCreateFolder()
+                    treeRoot.dragFolderId = pressedFolderId
+                    treeRoot.dragParentFolderId = pressedParentId
+                    treeRoot.dragFolderName = pressedFolderName
+                    treeRoot.dragFolderColor = pressedFolderColor
+                    treeRoot.dragFolderDepth = pressedDepth
+                    treeRoot.dragSiblingBlocks = blocks
+                    treeRoot.dragSelfBlockIdx = selfIdx
+                    treeRoot.dragStartRow = Number(blocks[selfIdx].startRow)
+                    treeRoot.dragEndRow = Number(blocks[selfIdx].endRow)
+                    treeRoot.folderDragActive = true
+                }
+                treeRoot.dragPointerY = m.y
+                treeRoot.updateFolderDragAutoScroll(m.y)
+                treeRoot.recomputeFolderDropTarget()
+            }
+
+            onReleased: (m) => {
+                if (!pressArmed) return
+                const wasDragging = treeRoot.folderDragActive
+                const fid = pressedFolderId
+                pressArmed = false
+                if (wasDragging) {
+                    treeRoot.dragPointerY = m.y
+                    treeRoot.recomputeFolderDropTarget()
+                    treeRoot.commitFolderDrag()
+                    return
+                }
+                if (treeRoot.editingFolderId.length > 0 && treeRoot.editingFolderId !== fid) {
+                    treeRoot.editingFolderId = ""
+                }
+                if (fid.length > 0) {
+                    AppShellController.activePage = "gallery"
+                    LibraryController.selectSection("folder", fid)
+                    treeRoot.folderSelected(fid)
+                }
+            }
+
+            onDoubleClicked: {
+                if (treeRoot.folderDragActive) { treeRoot.cancelFolderDrag(); return }
+                pressArmed = false
+                if (pressedHasChildren && pressedFolderId.length > 0) {
+                    LibraryController.toggleFolderExpanded(pressedFolderId)
+                }
+            }
+
+            onCanceled: {
+                pressArmed = false
+                if (treeRoot.folderDragActive) treeRoot.cancelFolderDrag()
+            }
+        }
+
+        // 同级插入目标指示线（按层级缩进对齐，左端带定位圆点）
+        Item {
+            id: folderDropIndicator
+            objectName: "folderDropIndicator"
+            readonly property real indicatorY: treeRoot.dragIndicatorContentY - folderList.contentY
+            readonly property real lineLeftX: treeRoot.baseLeftMargin
+                + Math.min(treeRoot.dragFolderDepth, 6) * treeRoot.indentStep
+                + treeRoot.arrowSlotWidth - 2
+            readonly property real lineRightMargin: folderVBar.visible ? 12 : 6
+
+            z: 14
+            visible: treeRoot.folderDragActive && treeRoot.dragHasValidTarget
+                && indicatorY >= -2 && indicatorY <= folderListContainer.height + 2
+            x: lineLeftX
+            y: Math.max(2, Math.min(folderListContainer.height - 4, Math.round(indicatorY) - 1))
+            width: Math.max(24, folderListContainer.width - lineLeftX - lineRightMargin)
+            height: 2
+
+            Rectangle {
+                anchors.fill: parent
+                radius: 1
+                color: Theme.accent
+            }
+            Rectangle {
+                x: -3
+                y: -2
+                width: 6
+                height: 6
+                radius: 3
+                color: Theme.accent
+            }
+        }
+
+        // 拖拽中的悬浮文件夹预览胶囊
+        Rectangle {
+            id: folderDragGhost
+            z: 15
+            visible: treeRoot.folderDragActive
+            readonly property real baseX: Math.max(6, treeRoot.baseLeftMargin
+                + Math.min(treeRoot.dragFolderDepth, 6) * treeRoot.indentStep
+                + treeRoot.arrowSlotWidth)
+            x: baseX
+            y: Math.max(2, Math.min(folderListContainer.height - height - 2, Math.round(treeRoot.dragPointerY - height * 0.5)))
+            width: Math.min(Math.max(72, folderListContainer.width - baseX - (folderVBar.visible ? 12 : 6)),
+                            Math.max(88, dragGhostRow.implicitWidth + 18))
+            height: 28
+            radius: Theme.radiusSm
+            color: Theme.bgElevated
+            border.width: 1
+            border.color: Theme.accent
+            opacity: 0.94
+
+            RowLayout {
+                id: dragGhostRow
+                anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
+                spacing: 6
+
+                MIcon {
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredWidth: 14; Layout.preferredHeight: 14
+                    name: "folder"; size: 14
+                    solidTint: treeRoot.dragFolderColor
+                    color: treeRoot.dragFolderColor.length > 0 ? treeRoot.dragFolderColor : Theme.accentText
+                }
+
+                MText {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Layout.alignment: Qt.AlignVCenter
+                    text: treeRoot.dragFolderName
+                    color: Theme.textPrimary
+                    fontSize: Theme.fontSizeSm
+                    fontWeight: Theme.weightEmphasis
+                    elideRight: true
+                }
+            }
+        }
+
+        // 拖拽期间显示抓手光标（平时不覆盖行内指针与内联编辑 IBeam）
+        Item {
+            anchors.fill: parent
+            z: 16
+            visible: treeRoot.folderDragActive
+            HoverHandler { cursorShape: Qt.ClosedHandCursor }
         }
     }
 }

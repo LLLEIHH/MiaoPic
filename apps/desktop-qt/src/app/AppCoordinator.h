@@ -30,6 +30,13 @@ class QQuickWindow;
 
 namespace miaopic {
 
+struct AppCoordinatorOptions {
+    bool disableBackgroundPregen = false;
+    bool disableSystemTray = false;
+    bool disableAutoUpdateCheck = false;
+    QString customConfigDir;
+};
+
 /// 应用级控制器生命周期与跨控制器协调中心。
 ///
 /// 统一托管全部 15 个核心控制器/监视器的确定性构造与逆序析构、QML 单例注册与 RAII 复位、
@@ -38,12 +45,7 @@ class AppCoordinator : public QObject {
     Q_OBJECT
 
 public:
-    struct Options {
-        bool disableBackgroundPregen = false;
-        bool disableSystemTray = false;
-        bool disableAutoUpdateCheck = false;
-        QString customConfigDir;
-    };
+    using Options = AppCoordinatorOptions;
 
     explicit AppCoordinator(QObject* parent = nullptr);
     ~AppCoordinator() override;

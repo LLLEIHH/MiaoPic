@@ -59,6 +59,7 @@ private slots:
     void trashRestoreAndPermanentRemoveConsistency();
     void folderTreeIncrementalSignalsBatchFiltersAndInPlacePatching();
     void libraryFolderExportAndMiaoPackRoundtrip();
+    void folderReorderAndMoveTargetCandidatesPersistence();
 };
 
 void OrganizeTest::foldersTagsMetaMultiGroupAndRestartPersistence() {
@@ -576,6 +577,174 @@ void OrganizeTest::libraryFolderExportAndMiaoPackRoundtrip() {
     QCOMPARE(packImpSpy.at(1).at(4).toInt(), 2);  // 与库内已有素材自动去重关联
 
     lib.shutdown();
+    engine.shutdown();
+}
+
+void OrganizeTest::folderReorderAndMoveTargetCandidatesPersistence() {
+    // 1) FolderTreeModel 本地兄弟区块范围 + 乐观重排 + 展开路径校验
+    miaopic::FolderTreeModel tree;
+    tree.setTreeFromJson(QJsonArray{
+        QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("r1")},
+            {QStringLiteral("name"), QStringLiteral("根一")},
+            {QStringLiteral("children"),
+             QJsonArray{
+                 QJsonObject{{QStringLiteral("id"), QStringLiteral("c1")},
+                             {QStringLiteral("name"), QStringLiteral("子一")}},
+                 QJsonObject{{QStringLiteral("id"), QStringLiteral("c2")},
+                             {QStringLiteral("name"), QStringLiteral("子二")}},
+             }},
+        },
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("r2")},
+                    {QStringLiteral("name"), QStringLiteral("根二")}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("r3")},
+                    {QStringLiteral("name"), QStringLiteral("根三")}},
+    });
+
+    tree.toggleExpanded(QStringLiteral("r1"));
+    const QVariantList rootBlocks = tree.siblingRowBlocks(QString());
+    QCOMPARE(rootBlocks.size(), 3);
+    QCOMPARE(rootBlocks.at(0).toMap().value(QStringLiteral("folderId")).toString(),
+             QStringLiteral("r1"));
+    QCOMPARE(rootBlocks.at(0).toMap().value(QStringLiteral("startRow")).toInt(), 0);
+    QCOMPARE(rootBlocks.at(0).toMap().value(QStringLiteral("endRow")).toInt(), 2);
+    QCOMPARE(rootBlocks.at(1).toMap().value(QStringLiteral("startRow")).toInt(), 3);
+    QCOMPARE(rootBlocks.at(1).toMap().value(QStringLiteral("endRow")).toInt(), 3);
+
+    const QVariantList childBlocks = tree.siblingRowBlocks(QStringLiteral("r1"));
+    QCOMPARE(childBlocks.size(), 2);
+    QCOMPARE(childBlocks.at(0).toMap().value(QStringLiteral("folderId")).toString(),
+             QStringLiteral("c1"));
+    QCOMPARE(childBlocks.at(1).toMap().value(QStringLiteral("folderId")).toString(),
+             QStringLiteral("c2"));
+
+    QVERIFY(tree.reorderSibling(QStringLiteral("r3"), QStringLiteral("r1")));
+    QCOMPARE(tree.folderIdAtVisibleRow(0), QStringLiteral("r3"));
+    QCOMPARE(tree.folderIdAtVisibleRow(1), QStringLiteral("r1"));
+    QCOMPARE(tree.folderIdAtVisibleRow(2), QStringLiteral("c1"));
+    QCOMPARE(tree.folderIdAtVisibleRow(3), QStringLiteral("c2"));
+    QCOMPARE(tree.folderIdAtVisibleRow(4), QStringLiteral("r2"));
+    QVERIFY(!tree.reorderSibling(QStringLiteral("r3"), QStringLiteral("r1")));
+    QVERIFY(tree.reorderSibling(QStringLiteral("c2"), QStringLiteral("c1")));
+    QCOMPARE(tree.folderIdAtVisibleRow(2), QStringLiteral("c2"));
+    QCOMPARE(tree.folderIdAtVisibleRow(3), QStringLiteral("c1"));
+    QCOMPARE(tree.parentFolderIdOf(QStringLiteral("c2")), QStringLiteral("r1"));
+
+    // 2) 真实 DB 端到端校验：手动拖动排序持久化 + 「移动到文件夹」最近 10 个与搜索候选过滤
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("reorder-move/library.db"));
+    const QString cfgDir = tmp.filePath(QStringLiteral("cfg"));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(cfgDir);
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, cfgDir, false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+
+    // 创建 12 个根文件夹 + 1 个子文件夹 + 1 个孙文件夹（共 14 个）
+    QStringList rootNames;
+    for (int i = 1; i <= 12; ++i) {
+        const QString nm = QStringLiteral("目录_%1").arg(i, 2, 10, QLatin1Char('0'));
+        rootNames.append(nm);
+        org.createFolder(QString(), nm);
+    }
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 12, 5000);
+
+    QStringList rootIds;
+    for (const QString& nm : rootNames) {
+        const QString fid = findFolderId(lib.flatFolders(), nm);
+        QVERIFY(!fid.isEmpty());
+        rootIds.append(fid);
+    }
+
+    org.createFolder(rootIds.at(0), QStringLiteral("子层A"));
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 13, 5000);
+    const QString subA = findFolderId(lib.flatFolders(), QStringLiteral("子层A"));
+    QVERIFY(!subA.isEmpty());
+
+    org.createFolder(subA, QStringLiteral("孙层B"));
+    QTRY_COMPARE_WITH_TIMEOUT(lib.totalFolderCount(), 14, 5000);
+    const QString grandB = findFolderId(lib.flatFolders(), QStringLiteral("孙层B"));
+    QVERIFY(!grandB.isEmpty());
+
+    // 依次访问全部 14 个文件夹，使最近使用队列装满（最新在前）
+    for (const QString& fid : rootIds) lib.recordRecentFolder(fid);
+    lib.recordRecentFolder(subA);
+    lib.recordRecentFolder(grandB);
+    lib.recordRecentFolder(rootIds.at(0));
+
+    // 对 rootIds[0] 查询最近使用的 10 个可移动目标：必须排除自身、子孙(subA/grandB)并补足 10 个
+    const QVariantList recentTargets = lib.moveTargetFolders(rootIds.at(0), QString(), 10);
+    QCOMPARE(recentTargets.size(), 10);
+    for (const QVariant& v : recentTargets) {
+        const QString tid = v.toMap().value(QStringLiteral("id")).toString();
+        QVERIFY(tid != rootIds.at(0));
+        QVERIFY(tid != subA);
+        QVERIFY(tid != grandB);
+    }
+    // 对 subA 查询目标：必须排除自身、孙层B 以及当前父级 rootIds[0]
+    const QVariantList subTargets = lib.moveTargetFolders(subA, QStringLiteral("目录_01"), 30);
+    QVERIFY(subTargets.isEmpty());
+    // 搜索应命中其他有效目录并带出 parentName
+    const QVariantList searchSub = lib.moveTargetFolders(rootIds.at(1), QStringLiteral("子层"), 30);
+    QCOMPARE(searchSub.size(), 1);
+    QCOMPARE(searchSub.first().toMap().value(QStringLiteral("id")).toString(), subA);
+    QCOMPARE(searchSub.first().toMap().value(QStringLiteral("parentName")).toString(),
+             QStringLiteral("目录_01"));
+
+    // 执行同级重排：把 目录_12 拖到 目录_01 之前，再把 目录_02 拖到末尾
+    QSignalSpy mutSpy(&org, &miaopic::OrganizeController::mutationCompleted);
+    org.reorderFolder(rootIds.at(11), rootIds.at(0));
+    // 乐观更新立即生效
+    QCOMPARE(lib.folderIdAtVisibleRow(0), rootIds.at(11));
+    QCOMPARE(lib.folderIdAtVisibleRow(1), rootIds.at(0));
+    QTRY_VERIFY_WITH_TIMEOUT(mutSpy.count() >= 1, 5000);
+
+    org.reorderFolder(rootIds.at(1), QString());
+    QTRY_VERIFY_WITH_TIMEOUT(mutSpy.count() >= 2, 5000);
+
+    // 通过「移动到文件夹」将 目录_03 移入 目录_01 成为其子文件夹，并记录最近使用
+    const QString movingId = rootIds.at(2);
+    org.moveFolder(movingId, rootIds.at(0));
+    QTRY_VERIFY_WITH_TIMEOUT(mutSpy.count() >= 3, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        lib.recentFolders().first().toMap().value(QStringLiteral("id")).toString() == rootIds.at(0),
+        5000);
+
+    // 重启库验证重排顺序与子文件夹归属完整持久化
+    lib.shutdown();
+
+    miaopic::LibraryController lib2(nullptr);
+    lib2.initialize(&engine, &registry, &shell, cfgDir, false);
+    lib2.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib2.libraryOpen() && lib2.totalFolderCount() == 14, 5000);
+
+    QCOMPARE(lib2.folderIdAtVisibleRow(0), rootIds.at(11));
+    QCOMPARE(lib2.folderIdAtVisibleRow(1), rootIds.at(0));
+    QCOMPARE(lib2.folderIdAtVisibleRow(10), rootIds.at(1));  // 11 个根目录的最后一个是 目录_02
+
+    bool foundMovedUnderParent = false;
+    for (const QVariant& v : lib2.flatFolders()) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("id")).toString() == movingId) {
+            QCOMPARE(m.value(QStringLiteral("parentId")).toString(), rootIds.at(0));
+            foundMovedUnderParent = true;
+            break;
+        }
+    }
+    QVERIFY(foundMovedUnderParent);
+
+    lib2.shutdown();
     engine.shutdown();
 }
 

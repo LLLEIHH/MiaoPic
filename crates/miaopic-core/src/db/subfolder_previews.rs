@@ -83,7 +83,7 @@ pub fn list_subfolder_cards(
 ) -> MiaoResult<Vec<SubfolderCard>> {
     let children: Vec<(String, String, Option<String>)> = conn
         .prepare_cached(
-            "SELECT id, name, color FROM folders WHERE parent_id = ?1 ORDER BY sort_order ASC",
+            "SELECT id, name, color FROM folders WHERE parent_id = ?1 ORDER BY sort_order ASC, id ASC",
         )?
         .query_map([parent_folder_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;

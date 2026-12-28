@@ -528,3 +528,84 @@
         assert_eq!(plan.exclusive_assets.len(), 1);
         assert_eq!(plan.exclusive_assets[0].id, live_a);
     }
+
+    #[test]
+    fn reorder_siblings_supports_front_middle_end_and_nested_levels() {
+        let (_tmp, mut db) = setup();
+        let a = create(db.conn(), None, "A").unwrap();
+        let b = create(db.conn(), None, "B").unwrap();
+        let c = create(db.conn(), None, "C").unwrap();
+        let d = create(db.conn(), None, "D").unwrap();
+
+        let names = |conn: &Connection, pid: Option<&str>| -> Vec<String> {
+            list_children(conn, pid).unwrap().into_iter().map(|f| f.name).collect()
+        };
+
+        // 末尾移至开头：D -> A 之前 => [D, A, B, C]
+        reorder(db.conn_mut(), &d.id, Some(&a.id)).unwrap();
+        assert_eq!(names(db.conn(), None), vec!["D", "A", "B", "C"]);
+
+        // 中间互换：A -> C 之前 => [D, B, A, C]
+        reorder(db.conn_mut(), &a.id, Some(&c.id)).unwrap();
+        assert_eq!(names(db.conn(), None), vec!["D", "B", "A", "C"]);
+
+        // 移至末尾：D -> None => [B, A, C, D]
+        reorder(db.conn_mut(), &d.id, None).unwrap();
+        assert_eq!(names(db.conn(), None), vec!["B", "A", "C", "D"]);
+
+        // 幂等无操作：B 已经在 A 之前
+        let b_before = get(db.conn(), &b.id).unwrap().unwrap().sort_order;
+        let b_after = reorder(db.conn_mut(), &b.id, Some(&a.id)).unwrap();
+        assert_eq!(b_before, b_after);
+        assert_eq!(names(db.conn(), None), vec!["B", "A", "C", "D"]);
+
+        // 子目录层级同样支持独立排序
+        let c1 = create(db.conn(), Some(&a.id), "A1").unwrap();
+        let c2 = create(db.conn(), Some(&a.id), "A2").unwrap();
+        let c3 = create(db.conn(), Some(&a.id), "A3").unwrap();
+        reorder(db.conn_mut(), &c3.id, Some(&c1.id)).unwrap();
+        reorder(db.conn_mut(), &c1.id, None).unwrap();
+        assert_eq!(names(db.conn(), Some(&a.id)), vec!["A3", "A2", "A1"]);
+        // 跨父级参考目标必须被拒绝
+        let err = reorder(db.conn_mut(), &c2.id, Some(&b.id)).unwrap_err();
+        assert_eq!(err.code(), crate::error::ERR_INVALID_ARGS);
+        // 不存在的目标应返回 AssetNotFound
+        let missing = reorder(db.conn_mut(), &c2.id, Some("missing_id")).unwrap_err();
+        assert_eq!(missing.code(), crate::error::ERR_ASSET_NOT_FOUND);
+    }
+
+    #[test]
+    fn reorder_auto_renumbers_duplicate_or_exhausted_keys_and_move_appends_cleanly() {
+        let (_tmp, mut db) = setup();
+        let f1 = create(db.conn(), None, "F1").unwrap();
+        let f2 = create(db.conn(), None, "F2").unwrap();
+        let f3 = create(db.conn(), None, "F3").unwrap();
+
+        // 人为制造重复 sort_order（模拟历史遗留或并发冲突）
+        db.conn()
+            .execute("UPDATE folders SET sort_order = 'VVVV'", [])
+            .unwrap();
+
+        // 将第 3 个插入第 1 与第 2 个之间（prev == next == "VVVV"）应自动触发 renumber 恢复严格升序
+        let siblings_before = list_children(db.conn(), None).unwrap();
+        let second_id = siblings_before[1].id.clone();
+        let third_id = siblings_before[2].id.clone();
+        reorder(db.conn_mut(), &third_id, Some(&second_id)).unwrap();
+
+        let siblings_after = list_children(db.conn(), None).unwrap();
+        assert_eq!(siblings_after[1].id, third_id);
+        assert_eq!(siblings_after[2].id, second_id);
+        let keys: Vec<String> = siblings_after.iter().map(|f| f.sort_order.clone()).collect();
+        assert!(fractional::is_strictly_sorted(&keys), "renumber 后键必须严格升序: {keys:?}");
+
+        // move_to 将文件夹移动到已有子目录的父级时，应追加到末尾且不与既有子目录冲突
+        let sub1 = create(db.conn(), Some(&f1.id), "Sub1").unwrap();
+        move_to(db.conn_mut(), &f2.id, Some(&f1.id)).unwrap();
+        let kids = list_children(db.conn(), Some(&f1.id)).unwrap();
+        assert_eq!(kids.len(), 2);
+        assert_eq!(kids[0].id, sub1.id);
+        assert_eq!(kids[1].id, f2.id);
+        let child_keys: Vec<String> = kids.iter().map(|f| f.sort_order.clone()).collect();
+        assert!(fractional::is_strictly_sorted(&child_keys));
+        let _ = f3;
+    }

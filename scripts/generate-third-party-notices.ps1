@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     自动解析 v3/Cargo.lock 与 .cargo-vendor，生成满足 GPL-3.0 第 7 条义务的 v3/THIRD_PARTY_NOTICES.md。
 #>
@@ -12,8 +12,13 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $V3Root = (Resolve-Path (Join-Path $ScriptDir "..")).Path
-$RepoRoot = (Resolve-Path (Join-Path $V3Root "..")).Path
-$VendorDir = Join-Path $RepoRoot ".cargo-vendor"
+$ParentRoot = (Resolve-Path (Join-Path $V3Root "..")).Path
+$RepoRoot = if (Test-Path -LiteralPath (Join-Path $V3Root "LICENSE")) { $V3Root } else { $ParentRoot }
+$VendorDir = if (Test-Path -LiteralPath (Join-Path $RepoRoot ".cargo-vendor")) {
+    Join-Path $RepoRoot ".cargo-vendor"
+} else {
+    Join-Path $ParentRoot ".cargo-vendor"
+}
 $LockFile = Join-Path $V3Root "Cargo.lock"
 if ([string]::IsNullOrWhiteSpace($OutPath)) {
     $OutPath = Join-Path $V3Root "THIRD_PARTY_NOTICES.md"

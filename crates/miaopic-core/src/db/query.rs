@@ -65,7 +65,7 @@ fn query_count_map(conn: &Connection, sql: &str) -> MiaoResult<HashMap<String, i
 /// 列出全部文件夹并组装成树（含直接计数与去重递归计数）。
 pub fn folder_tree(conn: &Connection) -> MiaoResult<Vec<FolderNode>> {
     let rows: Vec<FolderRow> = conn
-        .prepare("SELECT id, parent_id, name, color, icon FROM folders ORDER BY sort_order ASC")?
+        .prepare("SELECT id, parent_id, name, color, icon FROM folders ORDER BY sort_order ASC, id ASC")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 

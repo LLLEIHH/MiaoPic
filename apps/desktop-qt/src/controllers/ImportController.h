@@ -111,6 +111,7 @@ private:
         double worldX = 0.0;
         double worldY = 0.0;
     };
+    static PendingBoardDrop defaultBoardDrop() { return {}; }
     void beginImportProgress(const QString& initialLabel);
     void failImportTask(const QString& toastPrefix, const FfiCallResult& res);
     template <typename SubmitFn, typename OkFn>
@@ -120,7 +121,7 @@ private:
                           const QString& effectiveFolder, bool preserveFolderStructure,
                           const QString& expandFolderAfter,
                           const QString& duplicatePolicyOverride = QString(),
-                          const PendingBoardDrop& boardDrop = PendingBoardDrop{});
+                          const PendingBoardDrop& boardDrop = defaultBoardDrop());
     static void onProgressEventStatic(const char* eventType, const char* payloadJson,
                                       void* userData) noexcept;
     void handleProgressOnGui(const QByteArray& payloadJsonUtf8);

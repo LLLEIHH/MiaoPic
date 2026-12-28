@@ -133,6 +133,21 @@ pub(crate) fn folder_move_sync(
     })
 }
 
+pub(crate) fn folder_reorder_sync(
+    db_path: &Path,
+    folder_id: &str,
+    before_folder_id: Option<&str>,
+) -> MiaoFfiResult {
+    rw_json_op(db_path, |db| {
+        let sort_order = folders::reorder(db.conn_mut(), folder_id, before_folder_id)?;
+        Ok(json!({
+            "id": folder_id,
+            "beforeFolderId": before_folder_id,
+            "sortOrder": sort_order,
+        }))
+    })
+}
+
 pub(crate) fn folder_set_color_sync(db_path: &Path, folder_id: &str, color: Option<&str>) -> MiaoFfiResult {
     rw_json_op(db_path, |db| {
         let norm = folders::set_color(db.conn(), folder_id, color)?;

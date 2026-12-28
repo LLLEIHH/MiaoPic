@@ -230,6 +230,7 @@ set(_qml_panels
     qml/panels/FolderColorPickerModal.qml
     qml/panels/IndexedFolderActionModal.qml
     qml/panels/AssetFolderSubMenu.qml
+    qml/panels/FolderMoveSubMenu.qml
     qml/panels/AssetOpenWithSubMenu.qml
     qml/panels/AssetContextMenu.qml
     qml/panels/ConvertFormatModal.qml
