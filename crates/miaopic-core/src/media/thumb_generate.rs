@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::error::{MiaoError, MiaoResult};
 
+use super::asset_enrich::{build_enrichment_from_decoded, AssetEnrichPayload};
 use super::cache::{content_hash, content_hash_file, read_webp_header_dims_and_len, CacheStore};
 use super::decode::{self, DecodedImage};
 use super::format::{self, ImageFormat};
@@ -28,6 +29,7 @@ pub(crate) struct GeneratedThumb {
     pub webp_bytes: Option<Vec<u8>>,
     pub disk_width: u32,
     pub disk_height: u32,
+    pub enrichment: Option<AssetEnrichPayload>,
 }
 
 /// 统一磁盘桶生成结果（`need_pixels == false` 时跳过内存像素解码与预乘，供后台预生成零内存污染复用）。
@@ -40,6 +42,7 @@ pub(crate) struct DiskThumbOutcome {
     pub is_cropped: bool,
     pub source_hash: String,
     pub reused_existing: bool,
+    pub enrichment: Option<AssetEnrichPayload>,
 }
 
 #[inline]
@@ -51,11 +54,12 @@ pub(crate) fn check_cancelled(cancel: &AtomicBool) -> MiaoResult<()> {
     }
 }
 
-/// 前景/懒升级缩略图生成入口（同时返回预乘 Alpha 内存像素与已落盘 WebP 元信息）。
+/// 前景/懒升级缩略图生成入口（同时返回预乘 Alpha 内存像素、已落盘 WebP 元信息与可选单遍元数据富化载荷）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn generate_thumb_pixels(
     source: &Path,
     known_file_hash: Option<&str>,
+    enrich_asset_id: Option<&str>,
     cache: &CacheStore,
     index: Option<&ThumbCacheIndex>,
     bucket: u32,
@@ -70,6 +74,7 @@ pub(crate) fn generate_thumb_pixels(
     let out = generate_bucket_thumb_core(
         source,
         known_file_hash,
+        enrich_asset_id,
         cache,
         index,
         bucket,
@@ -91,6 +96,7 @@ pub(crate) fn generate_thumb_pixels(
         webp_bytes: out.webp_bytes,
         disk_width: out.disk_width,
         disk_height: out.disk_height,
+        enrichment: out.enrichment,
     })
 }
 
@@ -133,6 +139,7 @@ fn try_reuse_existing_bucket_thumb(
             is_cropped: false,
             source_hash: source_hash.to_string(),
             reused_existing: true,
+            enrichment: None,
         }));
     }
     let existing_webp = match index {
@@ -166,6 +173,7 @@ fn try_reuse_existing_bucket_thumb(
         is_cropped: false,
         source_hash: source_hash.to_string(),
         reused_existing: true,
+        enrichment: None,
     }))
 }
 
@@ -174,6 +182,7 @@ fn try_reuse_existing_bucket_thumb(
 pub(crate) fn generate_bucket_thumb_core(
     source: &Path,
     known_file_hash: Option<&str>,
+    enrich_asset_id: Option<&str>,
     cache: &CacheStore,
     index: Option<&ThumbCacheIndex>,
     bucket: u32,
@@ -189,8 +198,8 @@ pub(crate) fn generate_bucket_thumb_core(
     check_cancelled(cancel)?;
     let known_hash = sanitize_known_hash(known_file_hash);
 
-    // 1) 若已知可靠哈希且不要求覆写，先查本机同桶缓存（零原图读取）
-    if !overwrite_existing {
+    // 1) 若已知可靠哈希、不要求覆写且无需顺手富化元数据，先查本机同桶缓存（零原图读取）
+    if !overwrite_existing && enrich_asset_id.is_none() {
         if let Some(kh) = known_hash {
             if let Some(hit) = try_reuse_existing_bucket_thumb(
                 cache,
@@ -230,7 +239,7 @@ pub(crate) fn generate_bucket_thumb_core(
             }
         };
         check_cancelled(cancel)?;
-        if !overwrite_existing && known_hash.is_none() {
+        if !overwrite_existing && known_hash.is_none() && enrich_asset_id.is_none() {
             if let Some(hit) = try_reuse_existing_bucket_thumb(
                 cache,
                 index,
@@ -250,11 +259,16 @@ pub(crate) fn generate_bucket_thumb_core(
             let psd_out = super::psd::decode_file_for_thumb(source, bucket)?;
             return persist_decoded_to_bucket(
                 fmt,
+                source,
+                None,
+                enrich_asset_id,
                 psd_out.image,
                 psd_out.info.width,
                 psd_out.info.height,
                 psd_out.info.bit_depth as u8,
                 psd_out.info.color_mode.to_string(),
+                None,
+                "none".to_string(),
                 None,
                 cache,
                 source_hash,
@@ -271,7 +285,8 @@ pub(crate) fn generate_bucket_thumb_core(
         check_cancelled(cancel)?;
         let (img, nat_w, nat_h) = super::container::decode_design_container_file(source)?;
         return persist_decoded_to_bucket(
-            fmt, img, nat_w, nat_h, 8, "RGB".to_string(), None, cache, source_hash, bucket, tier,
+            fmt, source, None, enrich_asset_id, img, nat_w, nat_h, 8, "RGB".to_string(), None,
+            "none".to_string(), None, cache, source_hash, bucket, tier,
             requested_edge, file_mtime_ns, overwrite_existing, need_pixels, clear_fence, cancel,
         );
     }
@@ -299,7 +314,10 @@ pub(crate) fn generate_bucket_thumb_core(
                             "缩略图解码任务已取消",
                         )?
                     {
-                        if !overwrite_existing && known_hash != Some(source_hash.as_str()) {
+                        if !overwrite_existing
+                            && known_hash != Some(source_hash.as_str())
+                            && enrich_asset_id.is_none()
+                        {
                             if let Some(hit) = try_reuse_existing_bucket_thumb(
                                 cache,
                                 index,
@@ -316,11 +334,16 @@ pub(crate) fn generate_bucket_thumb_core(
                         }
                         return persist_decoded_to_bucket(
                             ImageFormat::Png,
+                            source,
+                            None,
+                            enrich_asset_id,
                             decoded,
                             nat_w,
                             nat_h,
                             8,
                             "RGB".to_string(),
+                            None,
+                            "none".to_string(),
                             deferred_icc,
                             cache,
                             source_hash,
@@ -394,7 +417,10 @@ pub(crate) fn generate_bucket_thumb_core(
     };
     check_cancelled(cancel)?;
 
-    if !overwrite_existing && known_hash != Some(source_hash.as_str()) {
+    if !overwrite_existing
+        && known_hash != Some(source_hash.as_str())
+        && enrich_asset_id.is_none()
+    {
         if let Some(hit) = try_reuse_existing_bucket_thumb(
             cache,
             index,
@@ -425,7 +451,8 @@ pub(crate) fn generate_bucket_thumb_core(
                     )
                 {
                     return persist_decoded_to_bucket(
-                        ImageFormat::Png, decoded, nat_w, nat_h, 8, "RGB".to_string(), icc, cache,
+                        ImageFormat::Png, source, Some(&bytes), enrich_asset_id, decoded, nat_w, nat_h,
+                        8, "RGB".to_string(), None, "none".to_string(), icc, cache,
                         source_hash, bucket, tier, requested_edge, file_mtime_ns, overwrite_existing,
                         need_pixels, clear_fence, cancel,
                     );
@@ -445,6 +472,27 @@ pub(crate) fn generate_bucket_thumb_core(
                 && should_skip_disk_thumb(fmt, pw, ph, file_size, false, display_tier)
             {
                 if !need_pixels {
+                    let enrichment = if let Some(aid) = enrich_asset_id {
+                        check_cancelled(cancel)?;
+                        let (img, nat_w, nat_h) = decode::decode_for_tier(fmt, &bytes, tier, None)?;
+                        let (cm, bd, hdr_t, icc_prof) = color_meta(fmt, &bytes, hdr_meta.as_ref());
+                        Some(build_enrichment_from_decoded(
+                            aid,
+                            source,
+                            Some(&bytes),
+                            fmt,
+                            &img,
+                            nat_w,
+                            nat_h,
+                            &source_hash,
+                            cm,
+                            bd,
+                            icc_prof,
+                            hdr_t,
+                        ))
+                    } else {
+                        None
+                    };
                     return Ok(DiskThumbOutcome {
                         pixels: None,
                         persisted_bytes: None,
@@ -454,11 +502,29 @@ pub(crate) fn generate_bucket_thumb_core(
                         is_cropped: false,
                         source_hash,
                         reused_existing: false,
+                        enrichment,
                     });
                 }
                 check_cancelled(cancel)?;
                 let (img, nat_w, nat_h) = decode::decode_for_tier(fmt, &bytes, tier, None)?;
                 check_cancelled(cancel)?;
+                let enrichment = enrich_asset_id.map(|aid| {
+                    let (cm, bd, hdr_t, icc_prof) = color_meta(fmt, &bytes, hdr_meta.as_ref());
+                    build_enrichment_from_decoded(
+                        aid,
+                        source,
+                        Some(&bytes),
+                        fmt,
+                        &img,
+                        nat_w,
+                        nat_h,
+                        &source_hash,
+                        cm,
+                        bd,
+                        icc_prof,
+                        hdr_t,
+                    )
+                });
                 let img = downscale_if_requested(img, requested_edge, tier)?;
                 let pixels = pack_premultiplied(
                     img, nat_w, nat_h, 8, "RGB".into(), source_hash.clone(), source.to_path_buf(),
@@ -473,6 +539,7 @@ pub(crate) fn generate_bucket_thumb_core(
                     is_cropped: false,
                     source_hash,
                     reused_existing: false,
+                    enrichment,
                 });
             }
         }
@@ -501,7 +568,8 @@ pub(crate) fn generate_bucket_thumb_core(
             };
         drop(shared_pdf);
         return persist_decoded_to_bucket(
-            fmt, decoded, nat_w, nat_h, 8, "RGB".to_string(), deferred_icc, cache, source_hash, bucket,
+            fmt, source, None, enrich_asset_id, decoded, nat_w, nat_h, 8, "RGB".to_string(), None,
+            "none".to_string(), deferred_icc, cache, source_hash, bucket,
             tier, requested_edge, file_mtime_ns, overwrite_existing, need_pixels, clear_fence, cancel,
         );
     }
@@ -509,12 +577,19 @@ pub(crate) fn generate_bucket_thumb_core(
     let edge_hint = Some(bucket);
     let (decoded, nat_w, nat_h, deferred_icc) = decode::decode_raw_with_icc(fmt, &bytes, tier, edge_hint)?;
 
-    let (color_mode, bit_depth, _, _) = color_meta(fmt, &bytes, hdr_meta.as_ref());
-    drop(bytes);
+    let (color_mode, bit_depth, hdr_type, icc_profile) = color_meta(fmt, &bytes, hdr_meta.as_ref());
+    // 非富化路径立即释放原图原始字节，保持与既有峰值内存一致；富化路径复用同一份字节解析 EXIF/AI 免二次读盘
+    let enrich_bytes = if enrich_asset_id.is_some() {
+        Some(bytes)
+    } else {
+        drop(bytes);
+        None
+    };
     drop(precheck_permit);
 
     persist_decoded_to_bucket(
-        fmt, decoded, nat_w, nat_h, bit_depth, color_mode, deferred_icc, cache, source_hash, bucket,
+        fmt, source, enrich_bytes.as_deref(), enrich_asset_id, decoded, nat_w, nat_h, bit_depth,
+        color_mode, icc_profile, hdr_type, deferred_icc, cache, source_hash, bucket,
         tier, requested_edge, file_mtime_ns, overwrite_existing, need_pixels, clear_fence, cancel,
     )
 }
@@ -522,11 +597,16 @@ pub(crate) fn generate_bucket_thumb_core(
 #[allow(clippy::too_many_arguments)]
 fn persist_decoded_to_bucket(
     fmt: ImageFormat,
+    source: &Path,
+    raw_bytes: Option<&[u8]>,
+    enrich_asset_id: Option<&str>,
     decoded: DecodedImage,
     nat_w: u32,
     nat_h: u32,
     bit_depth: u8,
     color_mode: String,
+    icc_profile: Option<String>,
+    hdr_type: String,
     deferred_icc: Option<Vec<u8>>,
     cache: &CacheStore,
     source_hash: String,
@@ -552,6 +632,24 @@ fn persist_decoded_to_bucket(
             decode::apply_rgb_icc_to_srgb_rgba8(&mut resized.rgba, &icc_bytes);
         }
     }
+
+    // 与缩略图编码共享同一份已转 sRGB 的 RGBA8 缓冲：零二次解码提取 8 色主色调 + 64-bit dHash + EXIF/AI
+    let enrichment = enrich_asset_id.map(|aid| {
+        build_enrichment_from_decoded(
+            aid,
+            source,
+            raw_bytes,
+            fmt,
+            &resized,
+            nat_w,
+            nat_h,
+            &source_hash,
+            color_mode.clone(),
+            bit_depth,
+            icc_profile,
+            hdr_type,
+        )
+    });
 
     let (disk_w, disk_h) = (resized.width, resized.height);
     let webp_bytes = resize::encode_webp_for_thumb(fmt, &resized, tier.webp_config());
@@ -589,6 +687,7 @@ fn persist_decoded_to_bucket(
         is_cropped: plan.is_cropped,
         source_hash,
         reused_existing: false,
+        enrichment,
     })
 }
 

@@ -1528,6 +1528,12 @@ struct MiaoFfiResult miaopic_thumb_trim_memory(const char *cache_root, uintptr_t
 
 struct MiaoFfiResult miaopic_thumb_invalidate_color_pipeline(const char *cache_root);
 
+struct MiaoFfiResult miaopic_thumb_set_library_context(const char *cache_root,
+                                                       const char *db_path,
+                                                       const char *priority_folder_id);
+
+struct MiaoFfiResult miaopic_thumb_refresh_unenriched(const char *cache_root);
+
 struct MiaoFfiResult miaopic_thumb_shutdown_all(void);
 
 /**

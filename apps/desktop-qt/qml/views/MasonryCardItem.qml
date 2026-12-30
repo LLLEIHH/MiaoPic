@@ -239,6 +239,32 @@ Item {
                 }
             }
 
+            // 极速占位态：骨架/首批入库或后台缩略图解码期间显示轻量格式胶囊，出图后自动卸载零常驻节点
+            Loader {
+                anchors.centerIn: parent
+                active: !card.cardOffline && card.cardImageUrl.length > 0 && !thumbItem.ready && !thumbItem.failed
+                sourceComponent: Component {
+                    Rectangle {
+                        implicitWidth: placeholderLabel.implicitWidth + 16
+                        implicitHeight: 22
+                        radius: 6
+                        color: Theme.bgCard
+                        opacity: 0.72
+                        border.width: 1
+                        border.color: Theme.borderSubtle
+                        MText {
+                            id: placeholderLabel
+                            anchors.centerIn: parent
+                            text: card.cardExt.length > 0 ? card.cardExt.toUpperCase() : "···"
+                            color: Theme.textMuted
+                            fontSize: Theme.fontSizeXs
+                            fontFamily: Theme.fontMono
+                            fontWeight: Theme.weightEmphasis
+                        }
+                    }
+                }
+            }
+
             // 左上角：叠放角标与 AI 标识（按需实例化）
             Loader {
                 anchors { top: parent.top; left: parent.left; margins: 7 }

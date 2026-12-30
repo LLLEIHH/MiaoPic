@@ -19,6 +19,7 @@ LibraryController::LibraryController(QObject* parent)
       m_folderModel(this),
       m_idleCheckpointTimer(this),
       m_watchRefreshDebounce(this),
+      m_enrichRelayoutTimer(this),
       m_watchEpoch(std::make_shared<std::atomic<uint64_t>>(0)) {
     connect(&m_folderModel, &FolderTreeModel::inlineCreateChanged, this,
             &LibraryController::inlineFolderCreateChanged);
@@ -35,6 +36,15 @@ LibraryController::LibraryController(QObject* parent)
         if (m_libraryOpen) {
             refreshSnapshot();
             refreshOffline();
+        }
+    });
+
+    // 骨架素材视口/后台单遍富化回填自然宽高后 150ms 合批局部重排（避免逐卡跳动与全库重载）
+    m_enrichRelayoutTimer.setSingleShot(true);
+    m_enrichRelayoutTimer.setInterval(150);
+    connect(&m_enrichRelayoutTimer, &QTimer::timeout, this, [this]() {
+        if (m_libraryOpen && !m_assets.empty()) {
+            rebuildLayoutFromAssets();
         }
     });
 }
@@ -55,6 +65,8 @@ void LibraryController::initialize(EngineController* engineCtrl, MediaRegistry* 
     if (m_mediaRegistry != nullptr) {
         connect(m_mediaRegistry, &MediaRegistry::thumbUpgraded, this,
                 &LibraryController::handleThumbUpgraded, Qt::UniqueConnection);
+        connect(m_mediaRegistry, &MediaRegistry::assetMetaEnriched, this,
+                &LibraryController::handleAssetMetaEnriched, Qt::UniqueConnection);
     }
     if (m_shellCtrl != nullptr) {
         connect(m_shellCtrl, &AppShellController::showSubfolderContentsChanged, this,
@@ -78,6 +90,7 @@ void LibraryController::shutdown(bool silent) {
     m_pendingLocateAssetId.clear();
     m_idleCheckpointTimer.stop();
     m_watchRefreshDebounce.stop();
+    m_enrichRelayoutTimer.stop();
     m_watchEventHandle.invalidate();
     m_watchBoundEpoch = 0;
     if (m_watchEpoch) m_watchEpoch->store(0, std::memory_order_release);

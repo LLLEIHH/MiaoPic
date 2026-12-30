@@ -72,10 +72,10 @@ void SyncController::applyStatusObject(const QJsonObject& obj) {
     }
     updateAutoSyncTimerState();
     emit syncStateChanged();
-    // NAS 共享库打开后首次自动执行一次带磁盘扫描的对账，后续周期同步仅跑高频 MetadataOnly
+    // NAS 共享库打开后先跑极速 MetadataOnly（秒级拉取目录与元数据），完成后再自动接力后台静默骨架扫盘对账
     if (m_isNasShared && canAutoSyncNow() && !m_syncing && m_nasOpenScanDoneGen != m_libraryGen) {
         m_nasOpenScanDoneGen = m_libraryGen;
-        syncNowInternal(true, true);
+        startNasTwoPhaseSync(true, true);
     }
 }
 
@@ -143,6 +143,8 @@ void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nam
         miaopic_library_init_nas_shared_async,
         [this, dbPath](const QJsonObject& obj) {
             const QString libName = obj.value(QStringLiteral("libraryName")).toString();
+            // 先标记本代际已由接入流程接管首次同步，避免 applyStatusObject 重复抢跑
+            m_nasOpenScanDoneGen = m_libraryGen;
             if (obj.contains(QStringLiteral("status"))) {
                 applyStatusObject(obj.value(QStringLiteral("status")).toObject());
             }
@@ -153,13 +155,20 @@ void SyncController::initNasSharedRoot(const QString& nasDir, const QString& nam
                 m_library->refreshSnapshot();
                 m_library->refreshOffline();
             }
-            showToast(QStringLiteral("已连接 NAS 共享库「%1」，正在扫描并同步…").arg(libName),
+            showToast(QStringLiteral("已连接 NAS 共享库「%1」，正在拉取目录与元数据…").arg(libName),
                       QStringLiteral("ok"));
-            m_nasOpenScanDoneGen = m_libraryGen;
-            syncNowInternal(false, true);
+            // 两阶段连接：阶段 1 秒级拉取 checkpoint/OpLog 并展示目录与占位图；阶段 2 后台骨架对账 SMB 目录
+            startNasTwoPhaseSync(false, false);
         },
         [this](const FfiCallResult& res) { failSync(res); }, cleanNas.toUtf8().constData(),
         FfiAsync::cStrOrNull(nameHint.trimmed().toUtf8()));
+}
+
+void SyncController::startNasTwoPhaseSync(bool silentPhase1, bool silentPhase2) {
+    if (m_engine == nullptr || !m_engine->ready() || m_syncing) return;
+    m_pendingDiskScan = true;
+    m_pendingDiskScanSilent = silentPhase2;
+    syncNowInternal(silentPhase1, /*scanDisk=*/false);
 }
 
 void SyncController::saveSyncConfigInternal(const QString& backendType, const QString& remotePath,
@@ -283,8 +292,19 @@ void SyncController::syncNowInternal(bool silent, bool scanDisk) {
                                   diskRelocated > 0 || iv("diskRestored") > 0 ||
                                   iv("diskOffline") > 0 || diskFolders > 0 ||
                                   iv("diskFoldersRemoved") > 0;
+            const bool chainingDiskScan = !diskScanned && m_isNasShared && m_pendingDiskScan;
             if (!silent) {
-                showToast(m_lastSyncSummary, QStringLiteral("success"));
+                if (chainingDiskScan) {
+                    if (applied > 0) {
+                        showToast(QStringLiteral("已快速加载 %1 条共享库目录与元数据，后台正在校验 NAS 文件…")
+                                      .arg(applied),
+                                  QStringLiteral("ok"));
+                        m_pendingDiskScanSilent = true;
+                    }
+                    // 若首次建库阶段 1 拉取为 0，留待紧随其后的阶段 2 扫盘完成时再弹最终汇总提示
+                } else {
+                    showToast(m_lastSyncSummary, QStringLiteral("success"));
+                }
             } else if (hasDelta) {
                 const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
                 if (nowMs - m_lastSilentToastMs >= 8'000) {

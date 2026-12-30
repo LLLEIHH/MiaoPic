@@ -1,7 +1,10 @@
 #include "controllers/ImportController.h"
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonObject>
+
+#include <algorithm>
 
 #include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
@@ -85,6 +88,11 @@ void ImportController::beginImportProgress(const QString& initialLabel) {
     m_duplicateCount = 0;
     m_currentFile = initialLabel;
     m_lastSummary.clear();
+    m_foldersRefreshed = false;
+    m_firstBatchRefreshed = false;
+    m_lastProgressiveRefreshMs = 0;
+    m_progressiveRefreshCount = 0;
+    m_lastRefreshedCreated = 0;
     emit progressChanged();
 }
 
@@ -642,7 +650,34 @@ void ImportController::handleProgressOnGui(const QByteArray& payloadJsonUtf8) {
     m_duplicateCount = obj.value(QStringLiteral("duplicates")).toInt();
     m_currentFile = obj.value(QStringLiteral("currentFile")).toString();
     m_importStatus = obj.value(QStringLiteral("status")).toString(m_importStatus);
+    const int created = obj.value(QStringLiteral("created")).toInt(0);
+    const bool foldersReady = obj.value(QStringLiteral("foldersReady")).toBool(false);
     emit progressChanged();
+
+    // 三阶段节流渐进式刷新：目录就绪立刻出树 -> 首批提交立刻出占位卡 -> 后续按 1s/2s/4s 退避平滑增量刷新
+    if (!m_importing || m_libraryCtrl == nullptr || !m_libraryCtrl->libraryOpen()) return;
+    bool shouldRefresh = false;
+    if (foldersReady && !m_foldersRefreshed) {
+        m_foldersRefreshed = true;
+        shouldRefresh = true;
+    }
+    if (created > 0 && !m_firstBatchRefreshed) {
+        m_firstBatchRefreshed = true;
+        shouldRefresh = true;
+    } else if (!shouldRefresh && created > m_lastRefreshedCreated) {
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const qint64 intervalMs =
+            (m_progressiveRefreshCount < 2) ? 1000 : ((m_progressiveRefreshCount < 4) ? 2000 : 4000);
+        if (m_lastProgressiveRefreshMs == 0 || (nowMs - m_lastProgressiveRefreshMs) >= intervalMs) {
+            shouldRefresh = true;
+        }
+    }
+    if (shouldRefresh) {
+        m_lastProgressiveRefreshMs = QDateTime::currentMSecsSinceEpoch();
+        ++m_progressiveRefreshCount;
+        m_lastRefreshedCreated = std::max(m_lastRefreshedCreated, created);
+        m_libraryCtrl->refreshSnapshot();
+    }
 }
 
 bool ImportController::ensureWritableLibrary() {

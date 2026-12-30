@@ -443,6 +443,34 @@ void LibraryController::handleThumbUpgraded(const QString& assetKey, int /*bucke
     emit singleCardRevisionChanged(it.value(), m_assets[it.value()].thumbRevision);
 }
 
+void LibraryController::handleAssetMetaEnriched(const QString& assetKey, int naturalWidth,
+                                                int naturalHeight, const QString& fileHash,
+                                                bool dimsUpdated) {
+    static const QString kPrefix = QStringLiteral("asset/");
+    const QString id = assetKey.startsWith(kPrefix) ? assetKey.mid(kPrefix.size()) : assetKey;
+    if (m_mediaRegistry != nullptr && !fileHash.isEmpty()) {
+        m_mediaRegistry->updateSourceFileHash(
+            assetKey.startsWith(kPrefix) ? assetKey : (kPrefix + id), fileHash);
+    }
+    const auto it = m_assetIndexById.constFind(id);
+    if (it == m_assetIndexById.constEnd() || it.value() >= m_assets.size()) return;
+    AssetCardRecord& rec = m_assets[it.value()];
+    if (!fileHash.isEmpty() && rec.fileHash.isEmpty()) {
+        rec.fileHash = fileHash;
+    }
+    if (dimsUpdated && naturalWidth > 0 && naturalHeight > 0 &&
+        (rec.naturalWidth != naturalWidth || rec.naturalHeight != naturalHeight)) {
+        rec.naturalWidth = naturalWidth;
+        rec.naturalHeight = naturalHeight;
+        rec.aspectRatio = static_cast<double>(naturalWidth) / static_cast<double>(naturalHeight);
+        ++m_dataEpoch;
+        emit singleCardDataChanged(it.value());
+        if (!m_enrichRelayoutTimer.isActive()) {
+            m_enrichRelayoutTimer.start();
+        }
+    }
+}
+
 QVariantMap LibraryController::assetAt(int index) const {
     if (index < 0 || static_cast<size_t>(index) >= m_assets.size()) return {};
     const AssetCardRecord& r = m_assets[static_cast<size_t>(index)];

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use miaopic_core::db::pool;
 use miaopic_core::import::types::{DuplicatePolicy, ImportProgress, ProgressSink};
 use miaopic_core::import::{
-    ensure_images_dir, plan_import, run_import_pooled, ImportMode, ImportOptions, TaskRegistry,
+    ensure_images_dir, plan_import, run_import_fast_pooled, run_import_pooled, ImportMode,
+    ImportOptions, TaskRegistry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,8 +63,10 @@ struct ImportProgressDto<'a> {
     task_id: &'a str,
     total: usize,
     done: usize,
+    created: usize,
     failed: usize,
     duplicates: usize,
+    folders_ready: bool,
     current_file: &'a str,
     status: &'a str,
     errors: &'a [String],
@@ -81,8 +84,10 @@ impl ProgressSink for FfiProgressSink {
             task_id: &p.task_id,
             total: p.total,
             done: p.done,
+            created: p.created,
             failed: p.failed,
             duplicates: p.duplicates,
+            folders_ready: p.folders_ready,
             current_file: &p.current_file,
             status: p.status.as_str(),
             errors: &p.errors,
@@ -254,25 +259,33 @@ fn run_batch_import_job(
     cancel_token: Arc<AtomicBool>,
     sink: &dyn ProgressSink,
 ) -> MiaoFfiResult {
-    let plan = match plan_import(paths) {
-        Ok(p) => p,
-        Err(err) => return MiaoFfiResult::from_core_error(&err),
-    };
+    let (plan, precomputed_hashes) =
+        match miaopic_core::db::indexed_fs::take_cached_import_precheck(db_path, paths) {
+            Some((p, hashes)) => (p, Some(hashes)),
+            None => match plan_import(paths) {
+                Ok(p) => (p, None),
+                Err(err) => return MiaoFfiResult::from_core_error(&err),
+            },
+        };
     let skipped_in_plan = plan.skipped_total();
 
-    let (root_id, root_path, copy_to_target_folder) = match pool::with_rw(db_path, |db| {
+    let (root_id, root_path, copy_to_target_folder, is_nas_shared) = match pool::with_rw(db_path, |db| {
+        let is_nas = matches!(
+            miaopic_core::db::indexed_fs::detect_library_kind(db.conn())?,
+            miaopic_core::db::indexed_fs::LibraryKind::NasShared
+        );
         if mode == ImportMode::Indexed && requested_root_id.is_none() {
             if let Some(idx_root) =
                 miaopic_core::db::indexed_fs::primary_indexed_root(db.conn(), db_path)?
             {
-                return Ok((idx_root.id, PathBuf::from(idx_root.root_path), true));
+                return Ok((idx_root.id, PathBuf::from(idx_root.root_path), true, is_nas));
             }
             let (rid, rp) = resolve_or_create_root(db, db_path, mode, None, paths)?;
-            Ok((rid, rp, false))
+            Ok((rid, rp, false, is_nas))
         } else {
             let (rid, rp) =
                 resolve_or_create_root(db, db_path, mode, requested_root_id.as_deref(), paths)?;
-            Ok((rid, rp, false))
+            Ok((rid, rp, false, is_nas))
         }
     }) {
         Ok(v) => v,
@@ -295,7 +308,28 @@ fn run_batch_import_job(
         copy_to_target_folder,
     };
 
-    let res = run_import_pooled(db_path, &plan, &opts, Some(cancel_token), sink, task_id);
+    // 极小批次本地拖入（≤16 张且总计 ≤16 MiB，非 NAS）保留同步色板/dHash/EXIF 提取，让即时搜色与检查器零等待；
+    // 大批量或 NAS 导入统一走快速入库通道（单遍流式拷贝 + 64KB 头探 + 跳过同步解码），由缩略图流水线后台单遍补全。
+    const INLINE_ENRICH_MAX_FILES: usize = 16;
+    const INLINE_ENRICH_MAX_BYTES: u64 = 16 * 1024 * 1024;
+    let total_bytes: u64 = plan.files.iter().map(|f| f.size).sum();
+    let use_inline_enrich = !is_nas_shared
+        && plan.files.len() <= INLINE_ENRICH_MAX_FILES
+        && total_bytes <= INLINE_ENRICH_MAX_BYTES;
+
+    let res = if use_inline_enrich {
+        run_import_pooled(db_path, &plan, &opts, Some(cancel_token), sink, task_id)
+    } else {
+        run_import_fast_pooled(
+            db_path,
+            &plan,
+            &opts,
+            precomputed_hashes.as_ref(),
+            Some(cancel_token),
+            sink,
+            task_id,
+        )
+    };
 
     match res {
         Ok(o) => {

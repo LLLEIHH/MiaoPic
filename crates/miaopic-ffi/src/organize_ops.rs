@@ -4,7 +4,7 @@ use std::path::Path;
 
 use miaopic_core::db::asset_detail::{self, AssetMetaPatch};
 use miaopic_core::db::asset_ops::{self, AssetRemoveMode, AssignMode};
-use miaopic_core::db::{folder_export, folders, indexed_fs, tags};
+use miaopic_core::db::{folder_export, folders, indexed_fs, pool, tags};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -48,7 +48,27 @@ fn default_add() -> String { "add".to_string() }
 fn default_trash() -> String { "trash".to_string() }
 
 pub(crate) fn asset_detail_sync(db_path: &Path, asset_id: &str) -> MiaoFfiResult {
-    ro_json_op(db_path, |db| asset_detail::asset_detail(db.conn(), asset_id))
+    let initial = match pool::with_ro(db_path, |db| asset_detail::asset_detail(db.conn(), asset_id)) {
+        Ok(d) => d,
+        Err(err) => return MiaoFfiResult::from_core_error(&err),
+    };
+    if let Some(ref d) = initial {
+        let needs_enrich =
+            !d.is_offline && (d.palettes.is_empty() || d.natural_width == 0 || d.file_hash.is_empty());
+        if needs_enrich
+            && crate::clipboard_import::guard_writable_for(db_path).is_none()
+            && miaopic_core::media::asset_enrich::enrich_single_asset_on_demand(
+                db_path,
+                &d.id,
+                Path::new(&d.abs_path),
+                &d.file_hash,
+            )
+            .unwrap_or(false)
+        {
+            return ro_json_op(db_path, |db| asset_detail::asset_detail(db.conn(), asset_id));
+        }
+    }
+    crate::ffi_util::json_ok(&initial)
 }
 
 pub(crate) fn update_meta_sync(db_path: &Path, request_json: &str) -> MiaoFfiResult {

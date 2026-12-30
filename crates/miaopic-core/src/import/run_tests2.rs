@@ -722,4 +722,206 @@ fn managed_import_handles_extensionless_underscore_ext_and_mismatched_magic_byte
     assert!(rows.iter().any(|(fname, ..)| fname == "raw_blob_without_ext.png"));
 }
 
+fn assert_no_part_files(dir: &std::path::Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                assert_no_part_files(&p);
+            } else {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.ends_with(".part"), "不得残留暂存文件: {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_import_managed_single_pass_dedup_and_progress() {
+    let f = Fixture::new("fast-managed");
+    let db_path = f.lib_root.join("library.db");
+    let root_id = {
+        let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+        crate::db::migrate::migrate(db.conn_mut()).unwrap();
+        let rid = f.add_root(&db, "managed");
+        let _ = db.close();
+        rid
+    };
+
+    let a_path = f.write_png("sub/a.png", 64, 32, [220, 40, 40, 255]);
+    let _b_path = f.write_png("sub/b.png", 48, 96, [40, 180, 220, 255]);
+    // 批内完全同内容的重复文件：Skip 策略下必须精准识别为 duplicate 且不残留 .stage.*.part 临时文件
+    std::fs::copy(&a_path, f.src_root.join("sub/a_dup.png")).unwrap();
+
+    let plan = f.scan(vec![f.src_root.join("sub").to_string_lossy().to_string()]);
+    assert_eq!(plan.files.len(), 3);
+
+    struct CollectSink(Mutex<Vec<ImportProgress>>);
+    impl ProgressSink for CollectSink {
+        fn emit(&self, p: &ImportProgress) {
+            self.0.lock().unwrap().push(p.clone());
+        }
+    }
+    let sink = CollectSink(Mutex::new(Vec::new()));
+    let opts = ImportOptions {
+        root_path: f.lib_root.clone(),
+        root_id,
+        mode: ImportMode::Managed,
+        duplicate_policy: DuplicatePolicy::Skip,
+        target_folder_id: None,
+        preserve_folder_structure: true,
+        copy_to_target_folder: false,
+    };
+
+    let out = run_import_fast_pooled(&db_path, &plan, &opts, None, None, &sink, "t-fast-m").unwrap();
+    assert_eq!(out.created, 2);
+    assert_eq!(out.duplicates, 1);
+    assert_eq!(out.failed, 0);
+
+    let events = sink.0.lock().unwrap();
+    assert!(
+        events.iter().any(|e| e.folders_ready),
+        "开启目录结构保留时必须发送 folders_ready 进度事件"
+    );
+    assert!(
+        events.iter().any(|e| e.created > 0),
+        "进度事件必须携带已提交新增数 created"
+    );
+
+    // 验证快路径已写入准确自然宽高与 64 位哈希，同时跳过同步像素解码（phash/主色调留待后台单遍富化）
+    crate::db::pool::with_ro(&db_path, |db| {
+        let mut stmt = db.conn().prepare(
+            "SELECT file_name, length(file_hash), natural_width, natural_height, phash
+             FROM assets ORDER BY file_name ASC",
+        )?;
+        let rows: Vec<(String, i64, i64, i64, Option<i64>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 2);
+        for (name, hlen, w, h, phash) in &rows {
+            assert_eq!(*hlen, 64, "{name} 托管模式单遍复制应立即可得 64 字符 BLAKE3");
+            assert!(*w > 0 && *h > 0, "{name} 应通过 64KB 头部探测获得真实宽高");
+            assert!(phash.is_none(), "{name} 极速入库阶段应跳过同步 dHash 像素解码");
+        }
+        let color_cnt: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM asset_colors", [], |r| r.get(0))?;
+        assert_eq!(color_cnt, 0, "极速入库阶段应跳过同步主色调像素解码");
+        Ok(())
+    })
+    .unwrap();
+
+    assert_no_part_files(&f.lib_root.join("images"));
+    crate::db::pool::evict(&db_path);
+}
+
+#[test]
+fn fast_import_indexed_header_only_and_precheck_cache_reuse() {
+    let f = Fixture::new("fast-indexed");
+    let db_path = f.lib_root.join("library.db");
+    let (root_id, target_folder_id) = {
+        let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+        crate::db::migrate::migrate(db.conn_mut()).unwrap();
+        let rid = f.add_root(&db, "indexed");
+        crate::db::indexed_fs::persist_library_kind(
+            db.conn(),
+            crate::db::indexed_fs::LibraryKind::LocalIndexed,
+            Some(&rid),
+        )
+        .unwrap();
+        let folder = crate::db::folders::create(db.conn(), None, "收集箱").unwrap();
+        let _ = db.close();
+        (rid, folder.id)
+    };
+    std::fs::create_dir_all(f.src_root.join("收集箱")).unwrap();
+
+    // 1) 库内就地极速索引（copy_to_target_folder = false）：仅 64KB 头部探测宽高，免全文件哈希
+    let inside = f.write_png("收集箱/in_place.png", 120, 80, [80, 120, 200, 255]);
+    let plan_in = f.scan(vec![inside.to_string_lossy().to_string()]);
+    let opts_in = ImportOptions {
+        root_path: f.src_root.clone(),
+        root_id: root_id.clone(),
+        mode: ImportMode::Indexed,
+        duplicate_policy: DuplicatePolicy::Skip,
+        target_folder_id: Some(target_folder_id.clone()),
+        preserve_folder_structure: false,
+        copy_to_target_folder: false,
+    };
+    let out_in =
+        run_import_fast_pooled(&db_path, &plan_in, &opts_in, None, None, &NoopSink, "t-idx-in")
+            .unwrap();
+    assert_eq!(out_in.created, 1);
+    crate::db::pool::with_ro(&db_path, |db| {
+        let (h, w, h_px): (String, i64, i64) = db.conn().query_row(
+            "SELECT file_hash, natural_width, natural_height FROM assets WHERE file_name = 'in_place.png'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert!(h.is_empty(), "本地索引极速入库无体积冲突时应免全文件哈希");
+        assert_eq!((w, h_px), (120, 80));
+        Ok(())
+    })
+    .unwrap();
+
+    // 2) 外部拖入预检缓存命中 + 单遍流式复制入目标目录
+    let ext_tmp = tempfile::TempDir::new().unwrap();
+    let ext_img = ext_tmp.path().join("external_drop.png");
+    image::RgbaImage::from_pixel(90, 45, image::Rgba([240, 180, 60, 255]))
+        .save(&ext_img)
+        .unwrap();
+    let ext_paths = vec![ext_img.to_string_lossy().to_string()];
+
+    let dup_plan = crate::db::indexed_fs::check_indexed_import_dups_pooled(
+        &db_path,
+        &ext_paths,
+        Some(&target_folder_id),
+    )
+    .unwrap();
+    assert!(!dup_plan.needs_confirm);
+
+    let (cached_plan, cached_hashes) =
+        crate::db::indexed_fs::take_cached_import_precheck(&db_path, &ext_paths)
+            .expect("check_indexed_import_dups_pooled 后应能直接命中短 TTL 预检缓存");
+    assert_eq!(cached_plan.files.len(), 1);
+    assert!(
+        crate::db::indexed_fs::take_cached_import_precheck(&db_path, &ext_paths).is_none(),
+        "预检缓存为一次性消费，取出后不应重复命中"
+    );
+
+    let opts_ext = ImportOptions {
+        root_path: f.src_root.clone(),
+        root_id,
+        mode: ImportMode::Indexed,
+        duplicate_policy: DuplicatePolicy::Skip,
+        target_folder_id: Some(target_folder_id),
+        preserve_folder_structure: false,
+        copy_to_target_folder: true,
+    };
+    let out_ext = run_import_fast_pooled(
+        &db_path,
+        &cached_plan,
+        &opts_ext,
+        Some(&cached_hashes),
+        None,
+        &NoopSink,
+        "t-idx-ext",
+    )
+    .unwrap();
+    assert_eq!(out_ext.created, 1);
+    assert!(f.src_root.join("收集箱/external_drop.png").is_file());
+    crate::db::pool::with_ro(&db_path, |db| {
+        let (hlen, w, h_px): (i64, i64, i64) = db.conn().query_row(
+            "SELECT length(file_hash), natural_width, natural_height FROM assets WHERE file_name = 'external_drop.png'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(hlen, 64, "外部拖入单遍流式复制应同时产出 64 字符哈希");
+        assert_eq!((w, h_px), (90, 45));
+        Ok(())
+    })
+    .unwrap();
+
+    crate::db::pool::evict(&db_path);
+}
+
 

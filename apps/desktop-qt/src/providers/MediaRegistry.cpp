@@ -162,6 +162,15 @@ void MediaRegistryState::registerSource(const QString& key, const QString& sourc
     }
 }
 
+void MediaRegistryState::updateSourceFileHash(const QString& key, const QString& fileHash) {
+    if (key.isEmpty() || fileHash.isEmpty()) return;
+    QWriteLocker locker(&m_sourceLock);
+    const auto it = m_sources.find(key);
+    if (it != m_sources.end() && it.value().fileHash.isEmpty()) {
+        it.value().fileHash = fileHash;
+    }
+}
+
 void MediaRegistryState::upsertSources(const QVector<QPair<QString, MediaSourceEntry>>& entries) {
     if (entries.isEmpty()) return;
 

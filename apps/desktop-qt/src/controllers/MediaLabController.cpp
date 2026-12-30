@@ -98,6 +98,22 @@ void MediaLabController::cancelBackgroundThumbPregen() {
     refreshThumbCacheStats();
 }
 
+void MediaLabController::setThumbLibraryContext(const QString& dbPath,
+                                                const QString& priorityFolderId) {
+    if (m_shuttingDown.load(std::memory_order_acquire) || m_cacheDir.isEmpty()) return;
+    const QByteArray dbUtf8 = dbPath.trimmed().toUtf8();
+    const QByteArray folderUtf8 = priorityFolderId.trimmed().toUtf8();
+    (void)FfiCallResult::takeRaw(miaopic_thumb_set_library_context(
+        m_cacheDir.toUtf8().constData(), FfiAsync::cStrOrNull(dbUtf8),
+        FfiAsync::cStrOrNull(folderUtf8)));
+}
+
+void MediaLabController::refreshThumbUnenrichedHints() {
+    if (m_shuttingDown.load(std::memory_order_acquire) || m_cacheDir.isEmpty()) return;
+    (void)FfiCallResult::takeRaw(
+        miaopic_thumb_refresh_unenriched(m_cacheDir.toUtf8().constData()));
+}
+
 void MediaLabController::setFastScrolling(bool fast) {
     if (!m_shuttingDown.load(std::memory_order_acquire) && !m_cacheDir.isEmpty()) {
         (void)FfiCallResult::takeRaw(
@@ -275,9 +291,22 @@ void MediaLabController::onRustThumbEventStatic(const char* eventType, const cha
         if (assetKey.isEmpty()) return;
         const int bucket = obj.value(QStringLiteral("bucket")).toInt();
         const QString tier = obj.value(QStringLiteral("tier")).toString();
+        const int naturalWidth = obj.value(QStringLiteral("naturalWidth")).toInt(0);
+        const int naturalHeight = obj.value(QStringLiteral("naturalHeight")).toInt(0);
+        const QString fileHash = obj.value(QStringLiteral("fileHash")).toString();
+        const bool dimsUpdated = obj.value(QStringLiteral("dimsUpdated")).toBool(false);
+        const bool visualUpgrade = obj.value(QStringLiteral("visualUpgrade")).toBool(true);
         SafeEventHandle::postToGui<MediaLabController>(
-            userData, [assetKey, bucket, tier](MediaLabController* self) {
-                emit self->m_registry.thumbUpgraded(assetKey, bucket, tier);
+            userData,
+            [assetKey, bucket, tier, naturalWidth, naturalHeight, fileHash, dimsUpdated,
+             visualUpgrade](MediaLabController* self) {
+                if (visualUpgrade) {
+                    emit self->m_registry.thumbUpgraded(assetKey, bucket, tier);
+                }
+                if (dimsUpdated || !fileHash.isEmpty()) {
+                    emit self->m_registry.assetMetaEnriched(assetKey, naturalWidth, naturalHeight,
+                                                            fileHash, dimsUpdated);
+                }
             });
     } catch (...) {
         // 严禁 C++ 异常跨越 extern "C" 回调边界

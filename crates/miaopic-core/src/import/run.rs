@@ -20,7 +20,8 @@ use super::bundle::{
 };
 use super::copy::{
     copy_file_into_library_tracked, copy_file_into_library_unique_tracked,
-    copy_into_library_tracked, copy_into_library_unique_tracked, managed_path, IMAGES_DIR,
+    copy_into_library_tracked, copy_into_library_unique_tracked, finalize_staged_in_library,
+    managed_path, stage_file_in_library_single_pass, IMAGES_DIR,
 };
 use super::plan::{ImportMode, ImportPlan, PlannedFile};
 use super::types::{
@@ -99,6 +100,8 @@ struct PreparedAsset {
     parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
     effective_folder_id: Option<String>,
     pending_copy_target_dir: Option<PathBuf>,
+    /// 托管模式体积碰撞预检未复制时置位，确认非重复后再流式落盘（避免重复文件无效写盘）。
+    pending_managed_copy: bool,
     /// 本次导入新创建在目标库磁盘上的文件路径（若后续被去重跳过或 Stage-2 落库失败则安全 unlink，绝不留孤儿文件）。
     created_disk_path: Option<PathBuf>,
 }
@@ -114,7 +117,7 @@ enum CommitAction {
     Insert(Box<PreparedAsset>),
 }
 
-/// 执行导入（直接传入已打开的可写连接）。
+/// 执行导入（直接传入已打开的可写连接，同步全量分析模式）。
 pub fn run_import(
     conn: &mut Connection,
     plan: &ImportPlan,
@@ -123,7 +126,29 @@ pub fn run_import(
     sink: &dyn ProgressSink,
     task_id: &str,
 ) -> MiaoResult<ImportOutcome> {
-    run_import_inner(&mut DirectConn(conn), plan, opts, cancel, sink, task_id)
+    run_import_inner(&mut DirectConn(conn), plan, opts, false, None, cancel, sink, task_id)
+}
+
+/// 执行快速导入（直接连接版本：跳过像素解码与重元数据解析，由后台单遍缩略图管线异步富化）。
+pub fn run_import_fast(
+    conn: &mut Connection,
+    plan: &ImportPlan,
+    opts: &ImportOptions,
+    precomputed_hashes: Option<&HashMap<String, String>>,
+    cancel: Option<CancelToken>,
+    sink: &dyn ProgressSink,
+    task_id: &str,
+) -> MiaoResult<ImportOutcome> {
+    run_import_inner(
+        &mut DirectConn(conn),
+        plan,
+        opts,
+        true,
+        precomputed_hashes,
+        cancel,
+        sink,
+        task_id,
+    )
 }
 
 /// 执行导入（连接池模式：Stage 1 完全零 RW 锁，Stage 2 短事务快速落库）。
@@ -135,7 +160,29 @@ pub fn run_import_pooled(
     sink: &dyn ProgressSink,
     task_id: &str,
 ) -> MiaoResult<ImportOutcome> {
-    run_import_inner(&mut PooledDb(db_path), plan, opts, cancel, sink, task_id)
+    run_import_inner(&mut PooledDb(db_path), plan, opts, false, None, cancel, sink, task_id)
+}
+
+/// 执行快速导入（连接池生产入口：单遍流式拷贝 + 64 KB 头探宽高 + 跳过同步解码，复用预检哈希，先出目录与首屏占位图）。
+pub fn run_import_fast_pooled(
+    db_path: &Path,
+    plan: &ImportPlan,
+    opts: &ImportOptions,
+    precomputed_hashes: Option<&HashMap<String, String>>,
+    cancel: Option<CancelToken>,
+    sink: &dyn ProgressSink,
+    task_id: &str,
+) -> MiaoResult<ImportOutcome> {
+    run_import_inner(
+        &mut PooledDb(db_path),
+        plan,
+        opts,
+        true,
+        precomputed_hashes,
+        cancel,
+        sink,
+        task_id,
+    )
 }
 
 fn push_failure(outcome: &mut ImportOutcome, file_name: String, reason: String) {
@@ -170,20 +217,57 @@ fn with_immediate_tx<T>(
     }
 }
 
+fn load_collision_sizes(
+    db: &mut impl DbAccess,
+    root_id: &str,
+    plan: &ImportPlan,
+    need_dedup: bool,
+) -> MiaoResult<HashSet<u64>> {
+    if !need_dedup {
+        return Ok(HashSet::new());
+    }
+    let mut collision_sizes = db.with_ro(|conn| {
+        let mut set = HashSet::new();
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT file_size FROM assets
+             WHERE root_id = ?1 AND is_trashed = 0 AND file_size > 0",
+        )?;
+        for sz in stmt.query_map([root_id], |r| r.get::<_, i64>(0))?.flatten() {
+            if sz > 0 {
+                set.insert(sz as u64);
+            }
+        }
+        Ok(set)
+    })?;
+    // 同时标记同批次内出现 >= 2 次的文件体积，保证批内重复文件在 Skip 策略下同样精准去重
+    let mut seen_in_plan: HashSet<u64> = HashSet::with_capacity(plan.files.len());
+    for f in &plan.files {
+        if f.size > 0 && !seen_in_plan.insert(f.size) {
+            collision_sizes.insert(f.size);
+        }
+    }
+    Ok(collision_sizes)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_import_inner(
     db: &mut impl DbAccess,
     plan: &ImportPlan,
     opts: &ImportOptions,
+    fast_ingest: bool,
+    precomputed_hashes: Option<&HashMap<String, String>>,
     cancel: Option<CancelToken>,
     sink: &dyn ProgressSink,
     task_id: &str,
 ) -> MiaoResult<ImportOutcome> {
     let started = Instant::now();
     let mut outcome = ImportOutcome::empty(plan.files.len());
-    sink.emit(&snapshot(task_id, &outcome, "", ImportStatus::Running));
+    let mut folders_ready = false;
+    sink.emit(&snapshot(task_id, &outcome, "", ImportStatus::Running, folders_ready));
 
     let now = crate::db::migrate::now_ms();
     let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
+    let mut first_batch_emitted = false;
     let mut folder_cache: HashMap<(Option<String>, String), String> = HashMap::new();
     let mut target_dir_cache: HashMap<Option<String>, PathBuf> = HashMap::new();
 
@@ -196,7 +280,16 @@ fn run_import_inner(
                 Ok(())
             })
         })?;
+        folders_ready = true;
+        sink.emit(&snapshot(task_id, &outcome, "", ImportStatus::Running, folders_ready));
+        last_emit = Instant::now();
     }
+
+    let collision_sizes = if fast_ingest {
+        load_collision_sizes(db, &opts.root_id, plan, opts.duplicate_policy == DuplicatePolicy::Skip)?
+    } else {
+        HashSet::new()
+    };
 
     for chunk in plan.files.chunks(PIPELINE_CHUNK_SIZE) {
         if is_cancelled(cancel.as_ref()) {
@@ -207,7 +300,7 @@ fn run_import_inner(
         let chunk_folders = resolve_chunk_folders(db, chunk, opts, &mut folder_cache)?;
         let chunk_target_dirs = resolve_chunk_target_dirs(db, &chunk_folders, opts, &mut target_dir_cache)?;
 
-        // Stage 1：锁外受限 Rayon 并行读盘 + 单遍 BLAKE3 + 解码 + dHash + 主色调 + FTS 预分词
+        // Stage 1：锁外受限 Rayon 并行预处理（fast_ingest 仅单遍流式拷贝 + 64 KB 头部探测，零像素解码）
         let cancel_ref = cancel.as_ref();
         let claimed_managed = parking_lot::Mutex::new(HashSet::<PathBuf>::new());
         let stage1_items: Vec<Stage1Item> = import_thread_pool().install(|| {
@@ -219,7 +312,20 @@ fn run_import_inner(
                         return Stage1Item::Cancelled;
                     }
                     let target_dir = chunk_target_dirs.as_ref().map(|v| v[i].as_path());
-                    match prepare_one_file(file, opts, chunk_folders[i].clone(), target_dir, &claimed_managed) {
+                    let res = if fast_ingest {
+                        prepare_one_file_fast(
+                            file,
+                            opts,
+                            chunk_folders[i].clone(),
+                            target_dir,
+                            &claimed_managed,
+                            &collision_sizes,
+                            precomputed_hashes,
+                        )
+                    } else {
+                        prepare_one_file(file, opts, chunk_folders[i].clone(), target_dir, &claimed_managed)
+                    };
+                    match res {
                         Ok(prep) => Stage1Item::Ready(Box::new(prep)),
                         Err(e) => {
                             eprintln!("[import] 跳过 {}: {e}", file.path.display());
@@ -258,7 +364,7 @@ fn run_import_inner(
             let mut commit_queue = Vec::with_capacity(ready_items.len());
             let mut orphan_cleanup_paths: Vec<PathBuf> = Vec::new();
             for mut prep in ready_items {
-                if opts.duplicate_policy == DuplicatePolicy::Skip {
+                if opts.duplicate_policy == DuplicatePolicy::Skip && !prep.hash.is_empty() {
                     if let Some(existing_id) = existing_hashes.get(&prep.hash).cloned() {
                         if let Some(p) = prep.created_disk_path.take() {
                             orphan_cleanup_paths.push(p);
@@ -272,8 +378,39 @@ fn run_import_inner(
                     existing_hashes.insert(prep.hash.clone(), prep.asset_id.clone());
                 }
 
-                // Managed 路径碰撞：锁外按唯一后缀流式独立落盘，杜绝 UNIQUE(root_id, rel_path) 冲突与二次整文件读入
-                if opts.mode == ImportMode::Managed && occupied_rels.contains(&prep.rel_path) {
+                // 托管模式体积碰撞预检通过（确认为非重复文件）：此时再流式落盘
+                if opts.mode == ImportMode::Managed && prep.pending_managed_copy {
+                    prep.pending_managed_copy = false;
+                    let copy_res = if occupied_rels.contains(&prep.rel_path) {
+                        let suffix = &prep.asset_id[prep.asset_id.len().saturating_sub(8)..];
+                        copy_file_into_library_unique_tracked(
+                            &opts.root_path,
+                            &prep.hash,
+                            &prep.source_ext,
+                            suffix,
+                            &prep.source_path,
+                        )
+                    } else {
+                        copy_file_into_library_tracked(
+                            &opts.root_path,
+                            &prep.hash,
+                            &prep.source_ext,
+                            &prep.source_path,
+                        )
+                    };
+                    match copy_res {
+                        Ok((target, newly_created)) => {
+                            prep.rel_path = rel_path_of(&opts.root_path, &target);
+                            prep.created_disk_path = newly_created.then_some(target);
+                        }
+                        Err(e) => {
+                            eprintln!("[import] 跳过 {}: {e}", prep.source_path.display());
+                            push_failure(&mut outcome, truncate_chars(&prep.file_name, 80), e.to_string());
+                            continue;
+                        }
+                    }
+                } else if opts.mode == ImportMode::Managed && occupied_rels.contains(&prep.rel_path) {
+                    // Managed 路径碰撞：锁外按唯一后缀流式独立落盘，杜绝 UNIQUE(root_id, rel_path) 冲突与二次整文件读入
                     if let Some(old_created) = prep.created_disk_path.take() {
                         orphan_cleanup_paths.push(old_created);
                     }
@@ -311,15 +448,39 @@ fn run_import_inner(
                         if let Some(parent_dir) = prep.source_path.parent() {
                             prep.pending_copy_target_dir = Some(parent_dir.to_path_buf());
                         }
-                    } else if let Some(existing_id) = existing_hashes.get(&prep.hash).cloned() {
-                        if let Some(p) = prep.created_disk_path.take() {
-                            orphan_cleanup_paths.push(p);
+                    } else if !prep.hash.is_empty() {
+                        if let Some(existing_id) = existing_hashes.get(&prep.hash).cloned() {
+                            if let Some(p) = prep.created_disk_path.take() {
+                                orphan_cleanup_paths.push(p);
+                            }
+                            commit_queue.push(CommitAction::Duplicate {
+                                existing_asset_id: existing_id,
+                                folder_id: prep.effective_folder_id.clone(),
+                            });
+                            continue;
                         }
-                        commit_queue.push(CommitAction::Duplicate {
-                            existing_asset_id: existing_id,
-                            folder_id: prep.effective_folder_id.clone(),
-                        });
-                        continue;
+                        // 同路径行且非同哈希：查该行作为重复关联目标
+                        let found_by_rel: Option<String> = db
+                            .with_ro(|conn| {
+                                Ok(conn
+                                    .query_row(
+                                        "SELECT id FROM assets WHERE root_id = ?1 AND rel_path = ?2 LIMIT 1",
+                                        params![opts.root_id, prep.rel_path],
+                                        |r| r.get::<_, String>(0),
+                                    )
+                                    .ok())
+                            })
+                            .unwrap_or(None);
+                        if let Some(existing_id) = found_by_rel {
+                            if let Some(p) = prep.created_disk_path.take() {
+                                orphan_cleanup_paths.push(p);
+                            }
+                            commit_queue.push(CommitAction::Duplicate {
+                                existing_asset_id: existing_id,
+                                folder_id: prep.effective_folder_id.clone(),
+                            });
+                            continue;
+                        }
                     } else {
                         // 已存在相同 (root_id, rel_path) 行且策略为 Skip：查出该行作为重复关联目标
                         let found_by_rel: Option<String> = db
@@ -346,7 +507,7 @@ fn run_import_inner(
                     }
                 }
 
-                // Indexed + copy_to_target_folder：锁外顺序复制，防同批同名竞争
+                // Indexed + copy_to_target_folder：对延迟复制项（如体积碰撞确认非重复）锁外复制，防同批同名竞争
                 if let Some(target_dir) = prep.pending_copy_target_dir.take() {
                     match crate::db::indexed_fs::copy_file_to_dir(&prep.source_path, &target_dir, &prep.file_name) {
                         Ok(copied) => {
@@ -402,9 +563,13 @@ fn run_import_inner(
             cleanup_orphan_paths(&orphan_cleanup_paths, &committed_disk_keys);
         }
 
-        if last_emit.elapsed() >= PROGRESS_INTERVAL {
+        let should_emit_first = !first_batch_emitted && outcome.created > 0;
+        if should_emit_first || last_emit.elapsed() >= PROGRESS_INTERVAL {
+            if should_emit_first {
+                first_batch_emitted = true;
+            }
             let last_name = chunk.last().map(short_file_name).unwrap_or_default();
-            sink.emit(&snapshot(task_id, &outcome, &last_name, ImportStatus::Running));
+            sink.emit(&snapshot(task_id, &outcome, &last_name, ImportStatus::Running, folders_ready));
             last_emit = Instant::now();
         }
         if chunk_had_cancel || is_cancelled(cancel.as_ref()) {
@@ -414,7 +579,7 @@ fn run_import_inner(
     }
 
     outcome.elapsed_ms = started.elapsed().as_millis();
-    sink.emit(&snapshot(task_id, &outcome, "", outcome.status()));
+    sink.emit(&snapshot(task_id, &outcome, "", outcome.status(), folders_ready));
     Ok(outcome)
 }
 
@@ -662,6 +827,299 @@ fn prepare_one_file(
         parsed_meta,
         effective_folder_id,
         pending_copy_target_dir,
+        pending_managed_copy: false,
+        created_disk_path,
+    })
+}
+
+/// Stage 1 快速预处理（零像素解码、零主色调/dHash、零重型 EXIF/AI 解析）：
+/// - 托管库：单遍流式拷贝 + 边拷边算 BLAKE3 + 嗅探 64 KB 文件头（体积碰撞时先流式哈希防无效写盘）；
+/// - 索引库跨目录复制：单遍流式拷贝 + 哈希 + 64 KB 头部（体积碰撞时先哈希防无效复制）；
+/// - 索引库原位建索引：仅读前 64 KB 文件头拿真实宽高/色彩/HDR（零整文件读盘、零哈希），后台单遍缩略图管线补全其余元数据。
+fn prepare_one_file_fast(
+    file: &PlannedFile,
+    opts: &ImportOptions,
+    effective_folder_id: Option<String>,
+    target_dir: Option<&Path>,
+    claimed_managed_targets: &parking_lot::Mutex<HashSet<PathBuf>>,
+    collision_sizes: &HashSet<u64>,
+    precomputed_hashes: Option<&HashMap<String, String>>,
+) -> MiaoResult<PreparedAsset> {
+    use crate::media::mem_budget::HEADER_PRECHECK_BYTES;
+    use crate::sync::disk_scan::{
+        probe_header_from_slice, probe_header_meta_fast, probe_header_meta_only,
+        stream_hash_and_probe_header,
+    };
+
+    let indexed_direct_rel = if opts.mode == ImportMode::Indexed && !opts.copy_to_target_folder {
+        Some(strict_rel_path_within_root(&opts.root_path, &file.path)?)
+    } else {
+        None
+    };
+
+    let fs_len = std::fs::metadata(&file.path)
+        .map_err(|e| MiaoError::IoPermission(format!("读取 {} 失败: {e}", file.path.display())))?
+        .len();
+    if fs_len == 0 {
+        return Err(MiaoError::DecodeFailed("文件为空".into()));
+    }
+
+    let orig_file_name = file
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("unnamed.{}", file.ext));
+    let asset_id = crate::db::ids::new_id();
+    let pre_hash = precomputed_hashes.and_then(|m| {
+        m.get(&crate::db::indexed_fs::normalize_path_key(&file.path))
+            .map(String::as_str)
+    });
+    let size_may_collide =
+        opts.duplicate_policy == DuplicatePolicy::Skip && collision_sizes.contains(&fs_len);
+
+    let (
+        meta,
+        hash,
+        ext,
+        final_file_name_override,
+        rel_path,
+        actual_size,
+        pending_copy_target_dir,
+        pending_managed_copy,
+        created_disk_path,
+    ) = match opts.mode {
+        ImportMode::Managed => {
+            if size_may_collide {
+                // 体积命中已知集合：先算流式哈希 + 64 KB 头探，Stage 2 确认非重复后再流式落盘（避免重复文件无谓写盘）
+                let (actual_size, hash, meta) = if let Some(h) = pre_hash {
+                    let m = probe_header_meta_only(&file.path, h).ok_or_else(|| {
+                        MiaoError::DecodeFailed(format!("无法识别图片格式或文件为空: {}", file.path.display()))
+                    })?;
+                    (fs_len as i64, h.to_string(), m)
+                } else {
+                    stream_hash_and_probe_header(&file.path).ok_or_else(|| {
+                        MiaoError::DecodeFailed(format!("无法识别图片格式或文件为空: {}", file.path.display()))
+                    })?
+                };
+                let ext = stored_ext(meta.format, &file.ext);
+                let default_target = managed_path(&opts.root_path, &hash, &ext)?;
+                let rel_path = rel_path_of(&opts.root_path, &default_target);
+                (meta, hash, ext, None, rel_path, actual_size, None, true, None)
+            } else {
+                // 99% 常规路径：单遍流式拷贝到同卷 .part，同时算 BLAKE3 并截取前 64 KB 头部，再原子重命名入分片目录
+                let (stage_part, len, hash, header) =
+                    stage_file_in_library_single_pass(&opts.root_path, &file.path, HEADER_PRECHECK_BYTES)?;
+                let Some(meta) = probe_header_from_slice(&file.path, &header, &hash) else {
+                    let _ = std::fs::remove_file(&stage_part);
+                    return Err(MiaoError::DecodeFailed(format!(
+                        "无法识别图片格式或文件头损坏: {}",
+                        file.path.display()
+                    )));
+                };
+                let ext = stored_ext(meta.format, &file.ext);
+                let default_target = match managed_path(&opts.root_path, &hash, &ext) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&stage_part);
+                        return Err(e);
+                    }
+                };
+                let (target, newly_created) =
+                    if claimed_managed_targets.lock().insert(default_target.clone()) {
+                        finalize_staged_in_library(&opts.root_path, &stage_part, &hash, &ext, None, len)?
+                    } else if opts.duplicate_policy == DuplicatePolicy::Keep {
+                        let suffix = &asset_id[asset_id.len().saturating_sub(8)..];
+                        finalize_staged_in_library(
+                            &opts.root_path,
+                            &stage_part,
+                            &hash,
+                            &ext,
+                            Some(suffix),
+                            len,
+                        )?
+                    } else {
+                        let _ = std::fs::remove_file(&stage_part);
+                        (default_target, false)
+                    };
+                let rel_path = rel_path_of(&opts.root_path, &target);
+                (
+                    meta,
+                    hash,
+                    ext,
+                    None,
+                    rel_path,
+                    len as i64,
+                    None,
+                    false,
+                    newly_created.then_some(target),
+                )
+            }
+        }
+        ImportMode::Indexed if opts.copy_to_target_folder => {
+            let tdir = target_dir.ok_or_else(|| MiaoError::Unknown("缺少索引库目标目录".into()))?;
+            let in_root_rel = strict_rel_path_within_root(&opts.root_path, &file.path).ok();
+            let in_target = file.path.parent().is_some_and(|p| {
+                crate::db::indexed_fs::normalize_path_key(p)
+                    == crate::db::indexed_fs::normalize_path_key(tdir)
+            });
+            let in_place_rel = if in_target {
+                Some(crate::db::indexed_fs::rel_path_from_root(&opts.root_path, &file.path))
+            } else {
+                in_root_rel.filter(|_| opts.duplicate_policy != DuplicatePolicy::Keep)
+            };
+
+            if let Some(rel) = in_place_rel {
+                // 源文件已位于索引库根目录内：原位索引，仅读 64 KB 头部（除非命中体积碰撞需要精确查重）
+                let (actual_size, hash, meta) = if let Some(h) = pre_hash {
+                    let m = probe_header_meta_only(&file.path, h).ok_or_else(|| {
+                        MiaoError::DecodeFailed(format!("无法识别图片格式: {}", file.path.display()))
+                    })?;
+                    (fs_len as i64, h.to_string(), m)
+                } else if size_may_collide {
+                    stream_hash_and_probe_header(&file.path).ok_or_else(|| {
+                        MiaoError::DecodeFailed(format!("无法识别图片格式: {}", file.path.display()))
+                    })?
+                } else {
+                    let m = probe_header_meta_fast(&file.path).ok_or_else(|| {
+                        MiaoError::DecodeFailed(format!("无法识别图片格式: {}", file.path.display()))
+                    })?;
+                    (fs_len as i64, String::new(), m)
+                };
+                let ext = stored_ext(meta.format, &file.ext);
+                (meta, hash, ext, None, rel, actual_size, None, false, None)
+            } else if size_may_collide {
+                // 外部文件且体积碰撞：先用预检哈希或流式哈希查重，确认非重复再由 Stage 2 拷贝
+                let (actual_size, hash, meta) = if let Some(h) = pre_hash {
+                    let m = probe_header_meta_only(&file.path, h).ok_or_else(|| {
+                        MiaoError::DecodeFailed(format!("无法识别图片格式: {}", file.path.display()))
+                    })?;
+                    (fs_len as i64, h.to_string(), m)
+                } else {
+                    stream_hash_and_probe_header(&file.path).ok_or_else(|| {
+                        MiaoError::DecodeFailed(format!("无法识别图片格式: {}", file.path.display()))
+                    })?
+                };
+                let ext = stored_ext(meta.format, &file.ext);
+                (
+                    meta,
+                    hash,
+                    ext,
+                    None,
+                    String::new(),
+                    actual_size,
+                    Some(tdir.to_path_buf()),
+                    false,
+                    None,
+                )
+            } else {
+                // 外部文件且无体积碰撞：Stage 1 并发单遍流式拷贝 + 哈希 + 64 KB 头部（消除整文件二次读取）
+                let (copied, len, hash, header) = crate::db::indexed_fs::copy_file_to_dir_single_pass(
+                    &file.path,
+                    tdir,
+                    &orig_file_name,
+                    HEADER_PRECHECK_BYTES,
+                )?;
+                let Some(meta) = probe_header_from_slice(&file.path, &header, &hash) else {
+                    crate::watcher::suppress_path(&copied);
+                    let _ = std::fs::remove_file(&copied);
+                    return Err(MiaoError::DecodeFailed(format!(
+                        "无法识别图片格式或文件头损坏: {}",
+                        file.path.display()
+                    )));
+                };
+                let ext = stored_ext(meta.format, &file.ext);
+                let rel_path = crate::db::indexed_fs::rel_path_from_root(&opts.root_path, &copied);
+                let final_name = copied
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|n| n != &orig_file_name);
+                (
+                    meta,
+                    hash,
+                    ext,
+                    final_name,
+                    rel_path,
+                    len as i64,
+                    None,
+                    false,
+                    Some(copied),
+                )
+            }
+        }
+        ImportMode::Indexed => {
+            // 索引库原位直引：仅读前 64 KB 头部（命中体积碰撞或已有预检哈希时才携带哈希）
+            let (actual_size, hash, meta) = if let Some(h) = pre_hash {
+                let m = probe_header_meta_only(&file.path, h).ok_or_else(|| {
+                    MiaoError::DecodeFailed(format!("无法识别图片格式: {}", file.path.display()))
+                })?;
+                (fs_len as i64, h.to_string(), m)
+            } else if size_may_collide {
+                stream_hash_and_probe_header(&file.path).ok_or_else(|| {
+                    MiaoError::DecodeFailed(format!("无法识别图片格式: {}", file.path.display()))
+                })?
+            } else {
+                let m = probe_header_meta_fast(&file.path).ok_or_else(|| {
+                    MiaoError::DecodeFailed(format!("无法识别图片格式: {}", file.path.display()))
+                })?;
+                (fs_len as i64, String::new(), m)
+            };
+            let ext = stored_ext(meta.format, &file.ext);
+            (
+                meta,
+                hash,
+                ext,
+                None,
+                indexed_direct_rel.expect("validated above"),
+                actual_size,
+                None,
+                false,
+                None,
+            )
+        }
+    };
+
+    let final_file_name = if let Some(over) = final_file_name_override {
+        over
+    } else if opts.mode == ImportMode::Managed && file.ext.is_empty() && !ext.is_empty() {
+        let trimmed = orig_file_name.trim_end_matches('.');
+        if trimmed.is_empty() {
+            format!("unnamed.{ext}")
+        } else {
+            format!("{trimmed}.{ext}")
+        }
+    } else {
+        orig_file_name
+    };
+
+    let aspect_ratio = meta.aspect_ratio();
+    let fts_file_name_tok = crate::search::fts::tokenize_for_index(&final_file_name).unwrap_or_default();
+
+    Ok(PreparedAsset {
+        source_path: file.path.clone(),
+        source_ext: ext.clone(),
+        asset_id,
+        file_name: final_file_name,
+        rel_path,
+        stored_ext: ext,
+        actual_size,
+        hash,
+        width: i64::from(meta.width),
+        height: i64::from(meta.height),
+        aspect_ratio,
+        color_mode: meta.color_mode,
+        bit_depth: i64::from(meta.bit_depth),
+        icc_profile: meta.icc_profile,
+        hdr_type: meta.hdr_type,
+        phash: None,
+        mtime_ms: file.mtime_ms,
+        palette: Vec::new(),
+        fts_file_name_tok,
+        fts_ocr_tok: String::new(),
+        fts_prompt_tok: String::new(),
+        parsed_meta: None,
+        effective_folder_id,
+        pending_copy_target_dir,
+        pending_managed_copy,
         created_disk_path,
     })
 }
@@ -800,7 +1258,13 @@ fn query_chunk_conflicts(
     db.with_ro(|conn| {
         let mut existing_hashes = HashMap::new();
         if need_hashes {
-            let unique: Vec<&str> = items.iter().map(|p| p.hash.as_str()).collect::<HashSet<_>>().into_iter().collect();
+            let unique: Vec<&str> = items
+                .iter()
+                .map(|p| p.hash.as_str())
+                .filter(|s| !s.is_empty())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
             for chunk in unique.chunks(SQL_IN_CHUNK) {
                 let ph = in_placeholders(2, chunk.len());
                 let mut binds: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 1);
@@ -964,13 +1428,21 @@ fn commit_prepared_batch(
     Ok((committed_disk_keys, failed_disk_paths))
 }
 
-fn snapshot(task_id: &str, outcome: &ImportOutcome, current: &str, status: ImportStatus) -> ImportProgress {
+fn snapshot(
+    task_id: &str,
+    outcome: &ImportOutcome,
+    current: &str,
+    status: ImportStatus,
+    folders_ready: bool,
+) -> ImportProgress {
     ImportProgress {
         task_id: task_id.to_string(),
         total: outcome.total,
         done: outcome.done(),
+        created: outcome.created,
         failed: outcome.failed,
         duplicates: outcome.duplicates,
+        folders_ready,
         current_file: current.to_string(),
         status,
         errors: outcome.errors.iter().map(|e| format!("{}: {}", e.file_name, e.reason)).collect(),

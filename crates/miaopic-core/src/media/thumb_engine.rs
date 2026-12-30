@@ -12,6 +12,9 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use crate::db::migrate::now_ms;
 use crate::error::{MiaoError, MiaoResult};
 
+use super::asset_enrich::{
+    load_unenriched_asset_ids, persist_asset_enrichment, strip_asset_key_prefix, AssetEnrichPayload,
+};
 use super::cache::CacheStore;
 use super::thumb_db::{
     EvictReport, ThumbCacheIndex, ThumbCacheRecord, ThumbDiskStats, COLOR_PIPE_VERSION,
@@ -66,7 +69,7 @@ pub struct ThumbResolveOutput {
     pub upgrade_pending: bool,
 }
 
-/// 后台懒升级完成通知事件（用于精准递增单张卡片 `v={revision}` 触发无感热替换）。
+/// 后台懒升级或单遍富化回写完成通知事件（用于精准递增单张卡片 `v={revision}` 并在宽高比更新时增量重排）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbUpgradeEvent {
     pub asset_id: String,
@@ -75,6 +78,11 @@ pub struct ThumbUpgradeEvent {
     pub thumb_width: u32,
     pub thumb_height: u32,
     pub is_cropped: bool,
+    pub natural_width: u32,
+    pub natural_height: u32,
+    pub file_hash: String,
+    pub dims_updated: bool,
+    pub visual_upgrade: bool,
 }
 
 /// 引擎运行时配置（可热更新，不重建引擎、不清空缓存）。
@@ -302,6 +310,150 @@ impl SharedUploadWorker {
     }
 }
 
+struct EnrichWriteJob {
+    db_path: PathBuf,
+    asset_key: String,
+    bucket: u32,
+    tier: ThumbTier,
+    thumb_width: u32,
+    thumb_height: u32,
+    is_cropped: bool,
+    observed_mtime_ms: i64,
+    payload: AssetEnrichPayload,
+}
+
+struct EnrichQueueInner {
+    jobs: VecDeque<EnrichWriteJob>,
+    inflight: HashSet<(PathBuf, String)>,
+    busy: bool,
+    shutdown: bool,
+}
+
+/// 独立单线程富化回写器（懒启动）：将视口单遍解码产出的哈希/宽高/主色调/dHash/EXIF 异步落盘 `library.db`，零阻塞首屏出图。
+struct EnrichWriter {
+    shared: Arc<(Mutex<EnrichQueueInner>, Condvar)>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl EnrichWriter {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(EnrichQueueInner {
+                    jobs: VecDeque::with_capacity(64),
+                    inflight: HashSet::with_capacity(64),
+                    busy: false,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            handle: Mutex::new(None),
+        }
+    }
+
+    fn enqueue(
+        &self,
+        job: EnrichWriteJob,
+        unenriched_ids: &Arc<RwLock<HashSet<String>>>,
+        upgrade_listener: &Arc<RwLock<Option<UpgradeListener>>>,
+    ) {
+        let bare_id = strip_asset_key_prefix(&job.asset_key).to_string();
+        let dedup_key = (job.db_path.clone(), bare_id);
+        {
+            let mut inner = self.shared.0.lock();
+            if inner.shutdown || inner.inflight.len() >= 512 || !inner.inflight.insert(dedup_key) {
+                return;
+            }
+            inner.jobs.push_back(job);
+            self.shared.1.notify_one();
+        }
+        let mut h = self.handle.lock();
+        if h.is_none() {
+            let shared = Arc::clone(&self.shared);
+            let unenriched = Arc::clone(unenriched_ids);
+            let listener = Arc::clone(upgrade_listener);
+            if let Ok(jh) = std::thread::Builder::new()
+                .name("miaopic-asset-enrich".into())
+                .spawn(move || loop {
+                    let job = {
+                        let mut inner = shared.0.lock();
+                        loop {
+                            if inner.shutdown {
+                                inner.busy = false;
+                                shared.1.notify_all();
+                                return;
+                            }
+                            if let Some(j) = inner.jobs.pop_front() {
+                                inner.busy = true;
+                                break j;
+                            }
+                            inner.busy = false;
+                            shared.1.notify_all();
+                            shared.1.wait(&mut inner);
+                        }
+                    };
+                    let bare_id = strip_asset_key_prefix(&job.asset_key).to_string();
+                    let key = (job.db_path.clone(), bare_id.clone());
+                    if let Ok(outcome) = persist_asset_enrichment(
+                        &job.db_path,
+                        &job.asset_key,
+                        job.observed_mtime_ms,
+                        &job.payload,
+                    ) {
+                        unenriched.write().remove(&bare_id);
+                        if outcome.dims_changed || outcome.hash_filled {
+                            if let Some(cb) = listener.read().clone() {
+                                cb(ThumbUpgradeEvent {
+                                    asset_id: job.asset_key,
+                                    bucket: job.bucket,
+                                    tier: job.tier,
+                                    thumb_width: job.thumb_width,
+                                    thumb_height: job.thumb_height,
+                                    is_cropped: job.is_cropped,
+                                    natural_width: outcome.natural_width,
+                                    natural_height: outcome.natural_height,
+                                    file_hash: outcome.file_hash,
+                                    dims_updated: outcome.dims_changed,
+                                    visual_upgrade: false,
+                                });
+                            }
+                        }
+                    }
+                    let mut inner = shared.0.lock();
+                    inner.inflight.remove(&key);
+                    inner.busy = false;
+                    shared.1.notify_all();
+                })
+            {
+                *h = Some(jh);
+            }
+        }
+    }
+
+    /// 切换或关闭素材库时丢弃队列中尚未执行的旧库写回任务，并等待当前在途单条短事务结束（通常 <2ms）。
+    fn clear_pending_and_wait_idle(&self) {
+        let mut inner = self.shared.0.lock();
+        inner.jobs.clear();
+        inner.inflight.clear();
+        while inner.busy && !inner.shutdown {
+            self.shared.1.wait_for(&mut inner, Duration::from_millis(20));
+        }
+    }
+
+    fn shutdown(&self) {
+        {
+            let mut inner = self.shared.0.lock();
+            inner.shutdown = true;
+            inner.jobs.clear();
+            inner.inflight.clear();
+            self.shared.1.notify_all();
+        }
+        if let Some(jh) = self.handle.lock().take() {
+            let _ = jh.join();
+        }
+    }
+}
+
 /// 清空缓存世代屏障：防止 `clear_all()` 期间在途的解码、懒升级、后台预生成与 NAS 预热
 /// 将旧世代的 WebP / SQLite 记录 / LRU 条目回填到已清空的缓存中。
 /// 锁序约定：`ClearFence::lock` 始终为最外层锁（严禁在持有 `lru` / `index` 时获取）。
@@ -501,6 +653,10 @@ pub struct ThumbEngine {
     inflight_resolves: Mutex<HashMap<ThumbMemKey, Arc<InflightResolve>>>,
     inflight_upgrades: Mutex<HashSet<(String, u32, ThumbTier)>>,
     upload_worker: SharedUploadWorker,
+    enrich_writer: EnrichWriter,
+    active_db_path: RwLock<Option<PathBuf>>,
+    priority_folder_id: RwLock<Option<String>>,
+    unenriched_ids: Arc<RwLock<HashSet<String>>>,
     shared_counters: Arc<SharedCacheCounters>,
     bg_pregen_counters: Arc<BgPregenCounters>,
     fast_scrolling: AtomicBool,
@@ -509,7 +665,7 @@ pub struct ThumbEngine {
     bg_pregen_slot: Mutex<Option<PrewarmHandleSlot>>,
     retired_prewarms: Mutex<Vec<std::thread::JoinHandle<()>>>,
     evict_scheduled: AtomicBool,
-    upgrade_listener: RwLock<Option<UpgradeListener>>,
+    upgrade_listener: Arc<RwLock<Option<UpgradeListener>>>,
     clear_fence: Arc<ClearFence>,
 }
 
@@ -549,6 +705,10 @@ impl ThumbEngine {
             inflight_resolves: Mutex::new(HashMap::with_capacity(64)),
             inflight_upgrades: Mutex::new(HashSet::new()),
             upload_worker: SharedUploadWorker::new(),
+            enrich_writer: EnrichWriter::new(),
+            active_db_path: RwLock::new(None),
+            priority_folder_id: RwLock::new(None),
+            unenriched_ids: Arc::new(RwLock::new(HashSet::new())),
             shared_counters: Arc::new(SharedCacheCounters::default()),
             bg_pregen_counters: Arc::new(BgPregenCounters::default()),
             fast_scrolling: AtomicBool::new(false),
@@ -557,13 +717,75 @@ impl ThumbEngine {
             bg_pregen_slot: Mutex::new(None),
             retired_prewarms: Mutex::new(Vec::new()),
             evict_scheduled: AtomicBool::new(false),
-            upgrade_listener: RwLock::new(None),
+            upgrade_listener: Arc::new(RwLock::new(None)),
             clear_fence: Arc::new(ClearFence::new()),
         }))
     }
 
     pub fn cache_root(&self) -> &Path {
         self.cache.root()
+    }
+
+    /// 绑定当前打开的素材库数据库与活跃目录上下文，用于前景视口单遍解码回写元数据及后台预生成按当前目录优先排序。
+    pub fn set_library_context(
+        &self,
+        db_path: Option<PathBuf>,
+        priority_folder_id: Option<String>,
+    ) {
+        let norm_folder = priority_folder_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.priority_folder_id.write() = norm_folder;
+
+        let db_changed = {
+            let cur = self.active_db_path.read();
+            *cur != db_path
+        };
+        if db_changed {
+            self.enrich_writer.clear_pending_and_wait_idle();
+            *self.active_db_path.write() = db_path.clone();
+            let next_ids = db_path
+                .as_deref()
+                .map(load_unenriched_asset_ids)
+                .unwrap_or_default();
+            *self.unenriched_ids.write() = next_ids;
+        }
+    }
+
+    /// 刷新当前素材库的待富化资产提示集合（在导入、重扫或同步完成后调用）。
+    pub fn refresh_unenriched_hints(&self) {
+        let db_path = self.active_db_path.read().clone();
+        let next_ids = db_path
+            .as_deref()
+            .map(load_unenriched_asset_ids)
+            .unwrap_or_default();
+        *self.unenriched_ids.write() = next_ids;
+    }
+
+    pub(crate) fn priority_folder_id(&self) -> Option<String> {
+        self.priority_folder_id.read().clone()
+    }
+
+    pub(crate) fn mark_asset_enriched(&self, asset_id_or_key: &str) {
+        let bare = strip_asset_key_prefix(asset_id_or_key);
+        if !bare.is_empty() {
+            self.unenriched_ids.write().remove(bare);
+        }
+    }
+
+    pub(crate) fn emit_upgrade_event(&self, ev: ThumbUpgradeEvent) {
+        if let Some(cb) = self.upgrade_listener.read().clone() {
+            cb(ev);
+        }
+    }
+
+    fn wants_enrichment_for(&self, asset_id: &str, known_hash: Option<&str>) -> Option<PathBuf> {
+        let db_path = self.active_db_path.read().clone()?;
+        if known_hash.is_none() {
+            return Some(db_path);
+        }
+        let bare = strip_asset_key_prefix(asset_id);
+        self.unenriched_ids.read().contains(bare).then_some(db_path)
     }
 
     /// 通知引擎画廊是否处于高速滚动/拖拽滑块状态（后台预生成与低优懒升级将立即让行暂停）。
@@ -1162,10 +1384,11 @@ impl ThumbEngine {
             }
         }
 
-        // 路径 C：缓存未命中或原文件已变更 -> 受原图解码闸门限流，解码原图生成缩略图
+        // 路径 C：缓存未命中或原文件已变更 -> 受原图解码闸门限流，解码原图生成缩略图（若缺元数据则单遍顺手提取并异步回写）
         let file_mtime_ns = lazy_mtime.require_or_classify()?;
         let fresh_known_hash =
             (!stale_local_record).then(|| valid_known_hash(req.known_file_hash.as_deref())).flatten();
+        let enrich_db = self.wants_enrichment_for(&req.asset_id, fresh_known_hash);
         let mut gen = {
             let _permit = if matches!(req.priority, ThumbPriority::Low) {
                 self.decode_gate.acquire_background(cancel)?
@@ -1175,6 +1398,7 @@ impl ThumbEngine {
             generate_thumb_pixels(
                 &req.source_path,
                 fresh_known_hash,
+                enrich_db.as_ref().map(|_| req.asset_id.as_str()),
                 &self.cache,
                 Some(&self.index),
                 bucket,
@@ -1187,6 +1411,7 @@ impl ThumbEngine {
                 cancel,
             )?
         };
+        let enrichment = gen.enrichment.take();
         self.persist_generated_thumb(
             &req.asset_id,
             bucket,
@@ -1202,6 +1427,23 @@ impl ThumbEngine {
         let _ = self.clear_fence.run_if_current(start_gen, || {
             self.lru.insert(mem_key.clone(), Arc::clone(&gen.pixels));
         });
+        if let (Some(db_path), Some(payload)) = (enrich_db, enrichment) {
+            self.enrich_writer.enqueue(
+                EnrichWriteJob {
+                    db_path,
+                    asset_key: req.asset_id.clone(),
+                    bucket,
+                    tier: req.tier,
+                    thumb_width: gen.disk_width,
+                    thumb_height: gen.disk_height,
+                    is_cropped: gen.pixels.is_cropped,
+                    observed_mtime_ms: file_mtime_ns / 1_000_000,
+                    payload,
+                },
+                &self.unenriched_ids,
+                &self.upgrade_listener,
+            );
+        }
         Ok(ThumbResolveOutput { pixels: gen.pixels, from_cache: false, upgrade_pending: false })
     }
 
@@ -1618,6 +1860,7 @@ impl ThumbEngine {
                 return;
             }
             let sync_dir = engine.config.read().sync_thumbs_dir.clone();
+            let enrich_db = engine.wants_enrichment_for(&asset_id, None);
             let result = match engine.decode_gate.acquire_background(cancel) {
                 Ok(_permit) => {
                     if engine.fast_scrolling.load(Ordering::Relaxed)
@@ -1628,6 +1871,7 @@ impl ThumbEngine {
                     generate_thumb_pixels(
                         &source_path,
                         None,
+                        enrich_db.as_ref().map(|_| asset_id.as_str()),
                         &engine.cache,
                         Some(&engine.index),
                         target_bucket,
@@ -1646,6 +1890,7 @@ impl ThumbEngine {
                 return;
             }
             if let Ok(mut gen) = result {
+                let enrichment = gen.enrichment.take();
                 engine.persist_generated_thumb(
                     &asset_id,
                     target_bucket,
@@ -1673,17 +1918,37 @@ impl ThumbEngine {
                         );
                     })
                     .is_some();
-                if inserted {
-                    if let Some(cb) = engine.upgrade_listener.read().clone() {
-                        cb(ThumbUpgradeEvent {
-                            asset_id,
+                if let (Some(db_path), Some(payload)) = (enrich_db, enrichment) {
+                    engine.enrich_writer.enqueue(
+                        EnrichWriteJob {
+                            db_path,
+                            asset_key: asset_id.clone(),
                             bucket: target_bucket,
                             tier,
                             thumb_width: gen.disk_width,
                             thumb_height: gen.disk_height,
                             is_cropped: gen.pixels.is_cropped,
-                        });
-                    }
+                            observed_mtime_ms: file_mtime_ns / 1_000_000,
+                            payload,
+                        },
+                        &engine.unenriched_ids,
+                        &engine.upgrade_listener,
+                    );
+                }
+                if inserted {
+                    engine.emit_upgrade_event(ThumbUpgradeEvent {
+                        asset_id,
+                        bucket: target_bucket,
+                        tier,
+                        thumb_width: gen.disk_width,
+                        thumb_height: gen.disk_height,
+                        is_cropped: gen.pixels.is_cropped,
+                        natural_width: gen.pixels.natural_width,
+                        natural_height: gen.pixels.natural_height,
+                        file_hash: gen.pixels.source_hash.clone(),
+                        dims_updated: false,
+                        visual_upgrade: true,
+                    });
                 }
             }
         });
@@ -1804,6 +2069,7 @@ impl ThumbEngine {
             let _ = h.join();
         }
         self.upload_worker.shutdown();
+        self.enrich_writer.shutdown();
         self.scheduler.shutdown();
         self.heavy_scheduler.shutdown();
         self.handoff_cancels.lock().clear();

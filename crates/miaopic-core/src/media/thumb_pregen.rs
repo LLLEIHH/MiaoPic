@@ -10,9 +10,10 @@ use rusqlite::params;
 use crate::db::migrate::now_ms;
 use crate::db::{Db, OpenMode};
 
+use super::asset_enrich::{enrich_palette_and_phash_from_webp, persist_asset_enrichment};
 use super::cache::read_webp_header_dims_and_len;
 use super::thumb_db::{ThumbCacheRecord, COLOR_PIPE_VERSION};
-use super::thumb_engine::{mtime_matches, read_mtime_ns, ThumbEngine};
+use super::thumb_engine::{mtime_matches, read_mtime_ns, ThumbEngine, ThumbUpgradeEvent};
 use super::thumb_generate::generate_bucket_thumb_core;
 use super::thumb_policy::{quantize_disk_bucket, DisplayTier, ThumbTier};
 use super::thumb_shared::{
@@ -62,6 +63,9 @@ struct PregenCandidate {
     source_path: PathBuf,
     file_hash: String,
     mtime_ms: i64,
+    natural_width: i64,
+    natural_height: i64,
+    needs_enrich: bool,
 }
 
 struct ActiveGuard<'a> {
@@ -124,7 +128,10 @@ fn run_bg_pregen(
     if cancel.load(Ordering::Relaxed) || !db_path.is_file() {
         return;
     }
-    let candidates = load_pregen_candidates(db_path);
+    let priority_folder = engine_weak
+        .upgrade()
+        .and_then(|eng| eng.priority_folder_id());
+    let candidates = load_pregen_candidates(db_path, priority_folder.as_deref());
     if candidates.is_empty() || cancel.load(Ordering::Relaxed) {
         return;
     }
@@ -147,8 +154,10 @@ fn run_bg_pregen(
         let asset_key = format!("asset/{}", cand.asset_id);
         let db_mtime_ns = cand.mtime_ms.saturating_mul(1_000_000);
         let start_gen = engine.clear_fence().current();
+        let has_hash_and_dims =
+            !cand.file_hash.is_empty() && cand.natural_width > 0 && cand.natural_height > 0;
 
-        // 1) 快速跳过已就绪缩略图
+        // 1) 快速检查已就绪缩略图：若仅缺主色调/dHash 且已有宽高与哈希，直接从本地 WebP 补齐（免读原图）
         if let Some(rec) = engine.index().get(&asset_key) {
             let mtime_ok = db_mtime_ns == 0 || mtime_matches(rec.file_mtime_ns, db_mtime_ns);
             if mtime_ok
@@ -158,8 +167,27 @@ fn run_bg_pregen(
                 && !rec.source_hash.is_empty()
                 && engine.cache().contains_bucket_thumb(rec.bucket_size, &rec.source_hash)
             {
-                counters.done.fetch_add(1, Ordering::Relaxed);
-                continue;
+                if !cand.needs_enrich {
+                    counters.done.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if has_hash_and_dims {
+                    if let Some(webp_bytes) =
+                        engine.cache().read_bucket_thumb(rec.bucket_size, &rec.source_hash)
+                    {
+                        let _ = enrich_palette_and_phash_from_webp(
+                            db_path,
+                            &cand.asset_id,
+                            &cand.file_hash,
+                            cand.mtime_ms,
+                            &webp_bytes,
+                        );
+                        engine.mark_asset_enriched(&cand.asset_id);
+                        counters.done.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                // 缺少 file_hash 或自然宽高：落入步骤 5 从原图补齐基础字段与富化信息
             }
         }
 
@@ -179,32 +207,52 @@ fn run_bg_pregen(
             break;
         }
 
-        // 4) 前景在途或本机/NAS 已有同哈希 WebP 直接复用
-        if engine.is_asset_inflight(&asset_key)
-            || try_index_existing_by_hash(
-                &engine,
-                &asset_key,
-                &cand.file_hash,
-                db_mtime_ns,
-                bucket,
-                tier,
-                display_tier,
-                sync_dir.as_deref(),
-                start_gen,
-            )
-        {
+        // 4) 前景在途或本机/NAS 已有同哈希 WebP 直接复用（仅当基础宽高已齐备时可直接从 WebP 补齐主色调/dHash）
+        if engine.is_asset_inflight(&asset_key) {
             counters.done.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        if let Some(local_webp_path) = try_index_existing_by_hash(
+            &engine,
+            &asset_key,
+            &cand.file_hash,
+            db_mtime_ns,
+            bucket,
+            tier,
+            display_tier,
+            sync_dir.as_deref(),
+            start_gen,
+        ) {
+            if !cand.needs_enrich {
+                counters.done.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if has_hash_and_dims {
+                if let Ok(webp_bytes) = std::fs::read(&local_webp_path) {
+                    let _ = enrich_palette_and_phash_from_webp(
+                        db_path,
+                        &cand.asset_id,
+                        &cand.file_hash,
+                        cand.mtime_ms,
+                        &webp_bytes,
+                    );
+                    engine.mark_asset_enriched(&cand.asset_id);
+                    counters.done.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
 
-        // 5) 受全局 DecodeGate 限流，从原图静默生成磁盘 WebP（绝不写入内存 LRU）
+        // 5) 受全局 DecodeGate 限流，从原图单遍生成磁盘 WebP 并同步回写缺失元数据（绝不写入内存 LRU）
         let t0 = Instant::now();
         let did_heavy = generate_one_to_disk(
             &engine,
+            db_path,
             &asset_key,
             &cand.source_path,
             &cand.file_hash,
             db_mtime_ns,
+            cand.needs_enrich,
             bucket,
             tier,
             display_tier,
@@ -232,10 +280,10 @@ fn try_index_existing_by_hash(
     display_tier: DisplayTier,
     sync_dir: Option<&Path>,
     start_gen: u64,
-) -> bool {
+) -> Option<PathBuf> {
     let hash = file_hash.trim();
     if hash.len() < 8 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return false;
+        return None;
     }
     if let Some((found_bucket, path)) = engine.cache().find_any_thumb_path(hash) {
         let b = quantize_disk_bucket(found_bucket);
@@ -255,7 +303,7 @@ fn try_index_existing_by_hash(
                         byte_size,
                     );
                 });
-                return true;
+                return Some(path);
             }
         }
     }
@@ -286,20 +334,22 @@ fn try_index_existing_by_hash(
                 {
                     engine.shared_counters().nas_hydrated.fetch_add(1, Ordering::Relaxed);
                 }
-                return true;
+                return Some(h.local_path);
             }
         }
     }
-    false
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
 fn generate_one_to_disk(
     engine: &Arc<ThumbEngine>,
+    db_path: &Path,
     asset_key: &str,
     source_path: &Path,
     db_file_hash: &str,
     db_mtime_ns: i64,
+    needs_enrich: bool,
     bucket: u32,
     tier: ThumbTier,
     display_tier: DisplayTier,
@@ -317,6 +367,7 @@ fn generate_one_to_disk(
     let Ok(out) = generate_bucket_thumb_core(
         source_path,
         fresh_known_hash,
+        needs_enrich.then_some(asset_key),
         engine.cache(),
         Some(engine.index().as_ref()),
         bucket,
@@ -331,7 +382,39 @@ fn generate_one_to_disk(
     ) else {
         return false;
     };
-    let Some(byte_size) = out.persisted_bytes else { return false };
+
+    // 即使本地极小图片直通跳过磁盘 WebP（persisted_bytes == None），也要回写单遍解码产出的富化元数据
+    let mut enriched_updated = false;
+    if let Some(payload) = out.enrichment.as_ref() {
+        if let Ok(outcome) = persist_asset_enrichment(
+            db_path,
+            asset_key,
+            file_mtime_ns / 1_000_000,
+            payload,
+        ) {
+            engine.mark_asset_enriched(asset_key);
+            enriched_updated = outcome.updated;
+            if outcome.dims_changed || outcome.hash_filled {
+                engine.emit_upgrade_event(ThumbUpgradeEvent {
+                    asset_id: asset_key.to_string(),
+                    bucket,
+                    tier,
+                    thumb_width: out.disk_width,
+                    thumb_height: out.disk_height,
+                    is_cropped: out.is_cropped,
+                    natural_width: outcome.natural_width,
+                    natural_height: outcome.natural_height,
+                    file_hash: outcome.file_hash,
+                    dims_updated: outcome.dims_changed,
+                    visual_upgrade: false,
+                });
+            }
+        }
+    }
+
+    let Some(byte_size) = out.persisted_bytes else {
+        return enriched_updated;
+    };
 
     let rec = ThumbCacheRecord {
         asset_id: asset_key.to_string(),
@@ -366,22 +449,45 @@ fn generate_one_to_disk(
         }
         return true;
     }
-    false
+    enriched_updated
 }
 
-fn load_pregen_candidates(db_path: &Path) -> Vec<PregenCandidate> {
+fn load_pregen_candidates(db_path: &Path, priority_folder_id: Option<&str>) -> Vec<PregenCandidate> {
     let Ok(db) = Db::open_with_cache_kb(db_path, OpenMode::ReadOnly, 4_000) else {
         return Vec::new();
     };
+    let folder_id = priority_folder_id.map(str::trim).filter(|s| !s.is_empty());
+    let folder_path: String = folder_id
+        .and_then(|fid| {
+            db.conn()
+                .query_row("SELECT path FROM folders WHERE id = ?1", [fid], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok()
+        })
+        .unwrap_or_default();
+    let folder_id_param = folder_id.unwrap_or("");
     let Ok(mut stmt) = db.conn().prepare(
-        "SELECT a.id, r.root_path, a.rel_path, a.file_hash, a.mtime_ms
+        "SELECT a.id, r.root_path, a.rel_path, a.file_hash, a.mtime_ms,
+                a.natural_width, a.natural_height,
+                CASE WHEN a.file_hash = '' OR a.natural_width = 0 OR a.natural_height = 0
+                          OR a.phash IS NULL
+                          OR NOT EXISTS (SELECT 1 FROM asset_colors c WHERE c.asset_id = a.id)
+                     THEN 1 ELSE 0 END AS needs_enrich,
+                CASE WHEN ?1 != '' AND EXISTS (
+                         SELECT 1 FROM asset_folders af
+                         JOIN folders f ON f.id = af.folder_id
+                         WHERE af.asset_id = a.id
+                           AND (af.folder_id = ?1 OR (?2 != '' AND substr(f.path, 1, length(?2)) = ?2))
+                     )
+                     THEN 1 ELSE 0 END AS in_priority
          FROM assets a JOIN library_roots r ON r.id = a.root_id
          WHERE a.is_trashed = 0 AND a.is_offline = 0 AND r.is_offline = 0
-         ORDER BY a.imported_at DESC",
+         ORDER BY in_priority DESC, needs_enrich DESC, a.imported_at DESC",
     ) else {
         return Vec::new();
     };
-    let Ok(rows) = stmt.query_map(params![], |r| {
+    let Ok(rows) = stmt.query_map(params![folder_id_param, folder_path], |r| {
         let root_path: String = r.get(1)?;
         let rel_path: String = r.get(2)?;
         let abs = if rel_path.is_empty() {
@@ -394,6 +500,9 @@ fn load_pregen_candidates(db_path: &Path) -> Vec<PregenCandidate> {
             source_path: abs,
             file_hash: r.get(3)?,
             mtime_ms: r.get(4)?,
+            natural_width: r.get(5)?,
+            natural_height: r.get(6)?,
+            needs_enrich: r.get::<_, i64>(7)? != 0,
         })
     }) else {
         return Vec::new();

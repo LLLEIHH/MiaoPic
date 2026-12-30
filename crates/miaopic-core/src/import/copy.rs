@@ -238,6 +238,95 @@ fn write_atomic_file_target(target: &Path, src_path: &Path) -> MiaoResult<(PathB
     finalize_atomic_part(&part, target, copied_len)
 }
 
+/// 单遍流式复制源字节到 `dst_part`：同时计算全文件 BLAKE3 哈希并截取前 `header_cap` 字节头部缓冲（零整文件堆占用、零二次读盘）。
+pub(crate) fn stream_copy_hash_and_sniff_header(
+    src_path: &Path,
+    dst_part: &Path,
+    header_cap: usize,
+) -> MiaoResult<(u64, String, Vec<u8>)> {
+    use std::io::{BufReader, BufWriter, Read, Write};
+    const STREAM_BUF: usize = 256 * 1024;
+    let copy_res = (|| -> std::io::Result<(u64, String, Vec<u8>)> {
+        let src = std::fs::File::open(src_path)?;
+        let dst = std::fs::File::create(dst_part)?;
+        let mut reader = BufReader::with_capacity(STREAM_BUF, src);
+        let mut writer = BufWriter::with_capacity(STREAM_BUF, dst);
+        let mut hasher = blake3::Hasher::new();
+        let mut header = Vec::with_capacity(header_cap.min(8192));
+        let mut buf = vec![0u8; STREAM_BUF];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let slice = &buf[..n];
+            hasher.update(slice);
+            if header.len() < header_cap {
+                let take = (header_cap - header.len()).min(n);
+                header.extend_from_slice(&slice[..take]);
+            }
+            writer.write_all(slice)?;
+            total += n as u64;
+        }
+        writer.flush()?;
+        Ok((total, hasher.finalize().to_hex().to_string(), header))
+    })();
+
+    match copy_res {
+        Ok((n, hash, header)) if n > 0 => Ok((n, hash, header)),
+        Ok(_) => {
+            let _ = std::fs::remove_file(dst_part);
+            Err(MiaoError::InvalidArgs("拒绝复制空文件".into()))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(dst_part);
+            Err(MiaoError::IoPermission(format!(
+                "单遍流式复制 {} 失败: {e}",
+                src_path.display()
+            )))
+        }
+    }
+}
+
+/// 在托管库 `images/` 同卷暂存单遍流式副本，同时返回 `(暂存 .part 路径, 字节数, BLAKE3, 头部字节)`。
+pub(crate) fn stage_file_in_library_single_pass(
+    root: &Path,
+    src_path: &Path,
+    header_cap: usize,
+) -> MiaoResult<(PathBuf, u64, String, Vec<u8>)> {
+    let images_dir = root.join(IMAGES_DIR);
+    ensure_dir_all_concurrent(&images_dir)?;
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_part = images_dir.join(format!(".stage.{}.{}.part", std::process::id(), seq));
+    let (len, hash, header) = stream_copy_hash_and_sniff_header(src_path, &stage_part, header_cap)?;
+    Ok((stage_part, len, hash, header))
+}
+
+/// 将单遍暂存的 `.part` 原子重命名至托管库目标分片路径（若已存在同长目标则清理暂存并返回 `created = false`）。
+pub(crate) fn finalize_staged_in_library(
+    root: &Path,
+    stage_part: &Path,
+    hash: &str,
+    ext: &str,
+    unique_suffix: Option<&str>,
+    expected_len: u64,
+) -> MiaoResult<(PathBuf, bool)> {
+    let target = match unique_suffix {
+        Some(sfx) => managed_path_with_suffix(root, hash, ext, sfx)?,
+        None => managed_path(root, hash, ext)?,
+    };
+    if target_ready(&target, expected_len) {
+        let _ = std::fs::remove_file(stage_part);
+        return Ok((target, false));
+    }
+    let dir = target
+        .parent()
+        .ok_or_else(|| MiaoError::Unknown("目标路径缺少父目录".into()))?;
+    ensure_dir_all_concurrent(dir)?;
+    finalize_atomic_part(stage_part, &target, expected_len)
+}
+
 fn ensure_dir_all_concurrent(dir: &Path) -> std::io::Result<()> {
     let mut last_err = None;
     for attempt in 0..6u64 {

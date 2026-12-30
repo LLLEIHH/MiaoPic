@@ -61,6 +61,8 @@ public:
     }
     void startBackgroundThumbPregen(const QString& dbPath, int bucket);
     void cancelBackgroundThumbPregen();
+    void setThumbLibraryContext(const QString& dbPath, const QString& priorityFolderId = QString());
+    void refreshThumbUnenrichedHints();
     void setFastScrolling(bool fast);
     void shutdown();
 

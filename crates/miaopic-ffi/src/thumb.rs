@@ -45,6 +45,8 @@ struct ThumbRegistryState {
     engines: HashMap<PathBuf, Arc<ThumbEngine>>,
     default_config: ThumbEngineConfig,
     upgrade_cb: Option<UpgradeCallbackSlot>,
+    last_db_path: Option<PathBuf>,
+    last_priority_folder_id: Option<String>,
     epoch: u64,
     shutdown_roots: HashSet<PathBuf>,
 }
@@ -56,6 +58,8 @@ fn registry() -> &'static RwLock<ThumbRegistryState> {
             engines: HashMap::new(),
             default_config: ThumbEngineConfig::default(),
             upgrade_cb: None,
+            last_db_path: None,
+            last_priority_folder_id: None,
             epoch: 0,
             shutdown_roots: HashSet::new(),
         })
@@ -86,6 +90,11 @@ fn build_upgrade_listener(slot: UpgradeCallbackSlot) -> miaopic_core::media::thu
             "thumbWidth": ev.thumb_width,
             "thumbHeight": ev.thumb_height,
             "isCropped": ev.is_cropped,
+            "naturalWidth": ev.natural_width,
+            "naturalHeight": ev.natural_height,
+            "fileHash": ev.file_hash,
+            "dimsUpdated": ev.dims_updated,
+            "visualUpgrade": ev.visual_upgrade,
         })
         .to_string();
         if let (Ok(ev_c), Ok(json_c)) = (CString::new("thumb:upgraded"), CString::new(json)) {
@@ -95,17 +104,24 @@ fn build_upgrade_listener(slot: UpgradeCallbackSlot) -> miaopic_core::media::thu
 }
 
 fn insert_new_engine(key: PathBuf, init_epoch: u64, engine: Arc<ThumbEngine>) -> Result<Arc<ThumbEngine>, MiaoFfiResult> {
-    let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
-    if reg.shutdown_roots.contains(&key) || reg.epoch != init_epoch {
-        drop(reg);
-        engine.set_upgrade_listener(None);
-        engine.shutdown();
-        return Err(MiaoFfiResult::err(MiaoFfiErrorCode::Cancelled, "缩略图引擎正在关闭或释放，已中止并发初始化"));
+    let (db_ctx, folder_ctx) = {
+        let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+        if reg.shutdown_roots.contains(&key) || reg.epoch != init_epoch {
+            drop(reg);
+            engine.set_upgrade_listener(None);
+            engine.shutdown();
+            return Err(MiaoFfiResult::err(MiaoFfiErrorCode::Cancelled, "缩略图引擎正在关闭或释放，已中止并发初始化"));
+        }
+        if let Some(slot) = reg.upgrade_cb {
+            engine.set_upgrade_listener(Some(build_upgrade_listener(slot)));
+        }
+        let ctx = (reg.last_db_path.clone(), reg.last_priority_folder_id.clone());
+        reg.engines.insert(key, Arc::clone(&engine));
+        ctx
+    };
+    if db_ctx.is_some() || folder_ctx.is_some() {
+        engine.set_library_context(db_ctx, folder_ctx);
     }
-    if let Some(slot) = reg.upgrade_cb {
-        engine.set_upgrade_listener(Some(build_upgrade_listener(slot)));
-    }
-    reg.engines.insert(key, Arc::clone(&engine));
     Ok(engine)
 }
 
@@ -570,6 +586,44 @@ pub unsafe extern "C" fn miaopic_thumb_invalidate_color_pipeline(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_set_library_context(
+    cache_root: *const c_char,
+    db_path: *const c_char,
+    priority_folder_id: *const c_char,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let root = req_path(cache_root, "cache_root")?;
+        let db = opt_path(db_path, "db_path")?;
+        let folder = opt_cstr(priority_folder_id, "priority_folder_id")?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let existing = {
+            let mut reg = registry().write().unwrap_or_else(|p| p.into_inner());
+            reg.last_db_path = db.clone();
+            reg.last_priority_folder_id = folder.clone();
+            reg.engines.get(&normalize_cache_key(&root)).cloned()
+        };
+        if let Some(eng) = existing {
+            eng.set_library_context(db, folder);
+        }
+        Ok(MiaoFfiResult::ok())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_thumb_refresh_unenriched(
+    cache_root: *const c_char,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let root = req_path(cache_root, "cache_root")?;
+        if let Some(eng) = get_existing_engine(&root) {
+            eng.refresh_unenriched_hints();
+        }
+        Ok(MiaoFfiResult::ok())
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn miaopic_thumb_shutdown_all() -> MiaoFfiResult {
     ffi_try(|| {
         miaopic_core::db::pool::evict_all();
@@ -580,6 +634,8 @@ pub extern "C" fn miaopic_thumb_shutdown_all() -> MiaoFfiResult {
             let state = &mut *reg;
             state.epoch = state.epoch.wrapping_add(1);
             state.upgrade_cb = None;
+            state.last_db_path = None;
+            state.last_priority_folder_id = None;
             let mut drained = Vec::with_capacity(state.engines.len());
             for (k, e) in state.engines.drain() {
                 state.shutdown_roots.insert(k);

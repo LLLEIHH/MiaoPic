@@ -14,6 +14,7 @@
 
 pub mod anim;
 mod anim_backends;
+pub mod asset_enrich;
 pub mod cache;
 pub mod container;
 pub mod convert;

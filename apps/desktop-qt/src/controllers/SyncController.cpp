@@ -188,19 +188,34 @@ void SyncController::onLanRemoteChangeNotified(const QString& /*senderDeviceId*/
 }
 
 void SyncController::flushPendingSyncIfNeeded() {
-    if (!canAutoSyncNow() || m_syncing) return;
+    if (m_syncing) return;
     const bool needDiskScan = m_pendingDiskScan && m_isNasShared;
+    const bool diskScanSilent = m_pendingDiskScanSilent;
     const bool needFastSync = m_pendingRemotePull || m_pendingLocalPush;
+    if (!needDiskScan && !needFastSync) return;
+    if (!canAutoSyncNow() && !(needDiskScan && !diskScanSilent)) {
+        m_pendingDiskScan = false;
+        m_pendingDiskScanSilent = true;
+        m_pendingRemotePull = false;
+        m_pendingLocalPush = false;
+        return;
+    }
     m_pendingDiskScan = false;
+    m_pendingDiskScanSilent = true;
     m_pendingRemotePull = false;
     m_pendingLocalPush = false;
-    if (!needDiskScan && !needFastSync) return;
 
     const bool scanDisk = needDiskScan || !m_isNasShared;
+    const bool silent = needDiskScan ? diskScanSilent : true;
+    if (needDiskScan) {
+        // 两阶段 NAS 同步接力：立刻入队后台异步 FFI 扫盘，既不阻塞 UI，也消除 25ms 状态空窗
+        syncNowInternal(silent, scanDisk);
+        return;
+    }
     const uint64_t expectedGen = m_libraryGen;
-    QTimer::singleShot(25, this, [this, expectedGen, scanDisk]() {
+    QTimer::singleShot(25, this, [this, expectedGen, scanDisk, silent]() {
         if (expectedGen == m_libraryGen && canAutoSyncNow() && !m_syncing) {
-            syncNowInternal(true, scanDisk);
+            syncNowInternal(silent, scanDisk);
         }
     });
 }

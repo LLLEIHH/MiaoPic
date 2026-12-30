@@ -300,3 +300,80 @@ fn eagle_star_rating_and_prependable_fractional_folder_sort_order() {
     );
     assert_ne!(sorts[0], "0000000000");
 }
+
+#[test]
+fn eagle_fast_import_creates_folders_immediately_and_skips_full_hash() {
+    use std::sync::Mutex;
+    use crate::import::types::{ImportProgress, ProgressSink};
+
+    let lib = FakeLib::new("fast-dir");
+    lib.write(
+        "metadata.json",
+        r#"{"applicationVersion":"4.0.0","folders":[{"id":"EF1","name":"角色设定","children":[{"id":"EF2","name":"草图","children":[]}]}]}"#.as_bytes(),
+    );
+    let png = {
+        let img = image::RgbImage::from_pixel(80, 40, image::Rgb([180, 60, 100]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    for (eid, name, fid) in [("IT01", "alpha", "EF1"), ("IT02", "beta", "EF2")] {
+        lib.write(&format!("images/{eid}.info/{name}.png"), &png);
+        let meta = format!(
+            r#"{{"id":"{eid}","name":"{name}","ext":"png","width":80,"height":40,"size":{},"folders":["{fid}"],"tags":["概念"],"star":4,"palettes":[{{"color":[180,60,100],"ratio":80}}]}}"#,
+            png.len()
+        );
+        lib.write(&format!("images/{eid}.info/metadata.json"), meta.as_bytes());
+    }
+
+    let (db, tmp) = open_db();
+    let db_path = tmp.path().join("test.db");
+    drop(db);
+
+    struct CollectSink(Mutex<Vec<ImportProgress>>);
+    impl ProgressSink for CollectSink {
+        fn emit(&self, p: &ImportProgress) {
+            self.0.lock().unwrap().push(p.clone());
+        }
+    }
+    let sink = CollectSink(Mutex::new(Vec::new()));
+
+    let out = import_library_dir_fast_pooled(
+        &db_path,
+        lib.path(),
+        &ImportOptions::new("极速Eagle库"),
+        None,
+        &sink,
+        "t-eagle-fast",
+    )
+    .unwrap();
+    assert_eq!(out.folders_created, 2);
+    assert_eq!(out.assets_created, 2);
+    assert_eq!(out.colors_created, 2);
+
+    let events = sink.0.lock().unwrap();
+    assert!(
+        events.iter().any(|e| e.folders_ready && e.done == 0),
+        "Eagle 极速导入应在扫描资产前先发出 folders_ready 进度事件"
+    );
+
+    crate::db::pool::with_ro(&db_path, |db| {
+        let mut stmt = db.conn().prepare(
+            "SELECT file_name, file_hash, natural_width, natural_height, rating FROM assets ORDER BY file_name ASC",
+        )?;
+        let rows: Vec<(String, String, i64, i64, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 2);
+        for (name, hash, w, h, rating) in rows {
+            assert!(hash.is_empty(), "{name} Eagle 极速导入应跳过全文件哈希");
+            assert_eq!((w, h), (80, 40), "{name} 应信任 Eagle 元数据宽高");
+            assert_eq!(rating, 4);
+        }
+        Ok(())
+    })
+    .unwrap();
+    crate::db::pool::evict(&db_path);
+}

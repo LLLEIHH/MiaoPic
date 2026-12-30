@@ -178,6 +178,7 @@ public:
     void notifyThumbUpgraded(const QString& assetKey, int bucket, const QString& tier);
     void registerSource(const QString& key, const QString& sourcePath, bool forceOffline = false,
                         const QString& fileHash = QString());
+    void updateSourceFileHash(const QString& key, const QString& fileHash);
     void upsertSources(const QVector<QPair<QString, MediaSourceEntry>>& entries);
     void replaceSourcesWithPrefix(const QString& prefix, const QHash<QString, MediaSourceEntry>& entries);
     void removeSourcesWithPrefix(const QString& prefix) { replaceSourcesWithPrefix(prefix, {}); }
@@ -345,6 +346,9 @@ public:
     void registerSource(const QString& key, const QString& path, bool forceOffline = false, const QString& fileHash = QString()) {
         m_state->registerSource(key, path, forceOffline, fileHash);
     }
+    void updateSourceFileHash(const QString& key, const QString& fileHash) {
+        m_state->updateSourceFileHash(key, fileHash);
+    }
     void upsertSources(const QVector<QPair<QString, MediaSourceEntry>>& entries) {
         m_state->upsertSources(entries);
     }
@@ -410,6 +414,8 @@ public:
 signals:
     void mediaStateChanged(const QString& key, const QString& kind);
     void thumbUpgraded(const QString& assetKey, int bucket, const QString& tier);
+    void assetMetaEnriched(const QString& assetKey, int naturalWidth, int naturalHeight,
+                           const QString& fileHash, bool dimsUpdated);
 
 protected:
     void connectNotify(const QMetaMethod& signal) override;

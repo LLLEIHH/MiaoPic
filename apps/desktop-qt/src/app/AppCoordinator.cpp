@@ -159,6 +159,13 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
     });
     connect(&m_libraryController, &LibraryController::libraryStateChanged, this,
             &AppCoordinator::syncThumbConfig);
+    connect(&m_libraryController, &LibraryController::filterChanged, this, [this]() {
+        if (m_tornDown || !m_libraryController.libraryOpen()) return;
+        const QString folderId = (m_libraryController.activeSection() == QStringLiteral("folder"))
+                                     ? m_libraryController.activeFolderId()
+                                     : QString();
+        m_mediaLabController.setThumbLibraryContext(m_libraryController.currentDbPath(), folderId);
+    });
     connect(&m_libraryController, &LibraryController::rootRelocated, this,
             [this](const QString&, const QString&, bool) {
                 m_syncController.refreshSyncStatus();
@@ -192,8 +199,9 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
                 m_boardController.dropImportedAssetsAtWorld(boardId, worldX, worldY,
                                                             resolvedAssets);
             });
-    // 切换素材库或删除/关闭当前白板时自动关闭独立白板窗口（切换另一个白板期间 boardOpen 保持为 true，不误关）
+    // 切换素材库时先排空缩略图富化回写线程并自动关闭独立白板窗口（防止旧库句柄释放后仍被触碰）
     connect(&m_libraryController, &LibraryController::libraryAboutToSwitch, this, [this]() {
+        m_mediaLabController.setThumbLibraryContext(QString(), QString());
         if (m_appShellController.boardDetached()) m_appShellController.setBoardDetached(false);
     });
     connect(&m_boardController, &BoardController::boardStateChanged, this, [this]() {
@@ -210,6 +218,7 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
         }
     });
     auto resumePregen = [this](bool force) {
+        if (force) m_mediaLabController.refreshThumbUnenrichedHints();
         if (std::exchange(m_pausedPregenForImport, false) || force) triggerBgPregenIfEnabled();
     };
     connect(&m_importController, &ImportController::importCompleted, this,
@@ -218,11 +227,15 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
             [resumePregen](const QString&, const QString&) { resumePregen(false); });
     connect(&m_libraryController, &LibraryController::watchBatchReceived, this,
             [this](const QString&, int created, int restored, int) {
-                if (created > 0 || restored > 0) triggerBgPregenIfEnabled();
+                if (created > 0 || restored > 0) {
+                    m_mediaLabController.refreshThumbUnenrichedHints();
+                    triggerBgPregenIfEnabled();
+                }
             });
     connect(&m_syncController, &SyncController::syncCompleted, this,
             [this](bool ok, const QString&) {
                 if (!ok || !m_libraryController.libraryOpen()) return;
+                m_mediaLabController.refreshThumbUnenrichedHints();
                 if (m_syncController.isNasShared() && !m_syncController.nasRootPath().isEmpty()) {
                     m_mediaLabController.startNasThumbPrewarm(
                         m_libraryController.currentDbPath(),
@@ -320,6 +333,11 @@ void AppCoordinator::syncThumbConfig() {
             m_appShellController.thumbDiskQuotaMb(), syncDir);
     }
     m_mediaLabController.setBackgroundPregenTarget(dbPath, recBucket);
+    const QString priorityFolderId =
+        (libOpen && m_libraryController.activeSection() == QStringLiteral("folder"))
+            ? m_libraryController.activeFolderId()
+            : QString();
+    m_mediaLabController.setThumbLibraryContext(dbPath, priorityFolderId);
 
     if (libOpen && !m_startupBgSettled) {
         if (!m_bgStartupDeferTimer.isActive()) m_bgStartupDeferTimer.start();

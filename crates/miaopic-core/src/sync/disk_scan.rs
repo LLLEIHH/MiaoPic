@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -29,6 +30,7 @@ use crate::media::{PaletteColor, Router};
 use crate::sync::nas_manifest::verify_nas_manifest;
 
 const MAX_SCAN_DEPTH: usize = 24;
+const STREAM_COMMIT_CHUNK_SIZE: usize = 200;
 /// 常规图片全量读盘提取色板/pHash/EXIF/AI 阈值（超过则流式哈希 + 64 KB 文件头探测）。
 const MAX_FULL_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// PSD/PSB/TIFF/RAW/EXR 等重型专业格式直接走流式哈希 + 头部探测的阈值。
@@ -44,12 +46,26 @@ pub enum DiskScanMode {
     NasShared { nas_library_id: String },
 }
 
-/// 扫盘进度快照（供进度条与取消 UI 实时渲染）。
+/// 扫盘新素材探测强度策略（按存储介质区分：本地盘 64 KB 头探、NAS 零打开纯目录骨架、全量对账）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiskScanIngestMode {
+    /// 全量探测（算全文件哈希 + 小图解码提取主色调/dHash/EXIF/AI）。
+    #[default]
+    Full,
+    /// 本地索引快速入库：仅读 64 KB 文件头拿真实宽高/色彩/HDR（零全文件哈希、零像素解码），后台单遍缩略图管线补齐。
+    FastHeaderOnly,
+    /// NAS 共享库极速骨架：纯 `read_dir` 批量枚举（零单文件 SMB 打开），先出目录与 1:1 占位图，后台按视口/当前目录优先补齐。
+    FastSkeletonOnly,
+}
+
+/// 扫盘进度快照（供进度条与渐进刷新 UI 实时渲染）。
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskScanProgress {
     pub total: usize,
     pub done: usize,
+    pub created: usize,
+    pub folders_ready: bool,
     pub current_file: String,
 }
 
@@ -201,6 +217,7 @@ enum PreparedAction {
 /// 扫盘执行选项。
 pub struct DiskScanOptions<'a> {
     pub mode: DiskScanMode,
+    pub ingest_mode: DiskScanIngestMode,
     pub cancel: Option<CancelToken>,
     pub progress: Option<&'a dyn Fn(&DiskScanProgress)>,
     /// 可选目录 `mtime` 快照缓存（供阶段 3.2 低频 NAS 扫盘跳过未变动子目录的文件 `stat`）。
@@ -214,6 +231,7 @@ impl<'a> DiskScanOptions<'a> {
     pub fn local_indexed() -> Self {
         Self {
             mode: DiskScanMode::LocalIndexed,
+            ingest_mode: DiskScanIngestMode::Full,
             cancel: None,
             progress: None,
             dir_mtime_cache: None,
@@ -224,6 +242,7 @@ impl<'a> DiskScanOptions<'a> {
     pub fn nas_shared(nas_library_id: impl Into<String>) -> Self {
         Self {
             mode: DiskScanMode::NasShared { nas_library_id: nas_library_id.into() },
+            ingest_mode: DiskScanIngestMode::Full,
             cancel: None,
             progress: None,
             dir_mtime_cache: None,
@@ -343,8 +362,9 @@ fn scan_disk_inner(
         seen_rel_keys.insert(normalize_rel_key(&f.rel_path));
     }
 
-    // 按 (file_size, file_hash) 索引所有本次未出现且未进回收站的候选失踪/离线资产
+    // 按 (file_size, file_hash) 索引所有本次未出现且未进回收站的候选失踪/离线资产，并构建 O(1) 体积预筛集
     let mut missing_by_sig: HashMap<(i64, String), Vec<String>> = HashMap::new();
+    let mut missing_sizes: HashSet<u64> = HashSet::new();
     for (rel_key, entry) in &existing_assets {
         if entry.is_trashed || seen_rel_keys.contains(rel_key) {
             continue;
@@ -355,6 +375,7 @@ fn scan_disk_inner(
             continue;
         }
         if !entry.file_hash.is_empty() && entry.file_size > 0 {
+            missing_sizes.insert(entry.file_size as u64);
             missing_by_sig
                 .entry((entry.file_size, entry.file_hash.clone()))
                 .or_default()
@@ -362,159 +383,12 @@ fn scan_disk_inner(
         }
     }
 
-    let total_files = discovered_files.len();
-    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-    if let Some(cb) = opts.progress {
-        cb(&DiskScanProgress { total: total_files, done: 0, current_file: String::new() });
-    }
-
-    let mut claimed_relocated_keys: HashSet<String> = HashSet::new();
-    let mut actions = Vec::new();
-    for (idx, f) in discovered_files.into_iter().enumerate() {
-        if is_cancelled(opts.cancel.as_ref()) {
-            stats.cancelled = true;
-            break;
-        }
-        let rel_key = normalize_rel_key(&f.rel_path);
-        if ignored_keys.contains(&rel_key) {
-            continue;
-        }
-
-        if let Some(cb) = opts.progress {
-            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                let name = f
-                    .abs_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                cb(&DiskScanProgress { total: total_files, done: idx, current_file: name });
-                last_emit = Instant::now();
-            }
-        }
-
-        if let Some(existing) = existing_assets.get(&rel_key) {
-            if existing.is_trashed {
-                if existing.file_size != f.file_size as i64 || existing.mtime_ms != f.mtime_ms {
-                    if let Some(p) = read_and_probe(&f.abs_path, f.file_size, &f.ext, &existing.id) {
-                        if p.hash != existing.file_hash {
-                            actions.push(PreparedAction::Update {
-                                id: existing.id.clone(),
-                                actual_size: p.actual_size,
-                                hash: p.hash,
-                                meta: p.meta,
-                                palette: p.palette,
-                                phash: p.phash,
-                                parsed_meta: p.parsed_meta,
-                                mtime_ms: f.mtime_ms,
-                                resurrect_trashed: true,
-                            });
-                        }
-                    }
-                }
-                continue;
-            }
-            if existing.is_offline {
-                if existing.file_size != f.file_size as i64 || existing.mtime_ms != f.mtime_ms {
-                    if let Some(p) = read_and_probe(&f.abs_path, f.file_size, &f.ext, &existing.id) {
-                        actions.push(PreparedAction::Update {
-                            id: existing.id.clone(),
-                            actual_size: p.actual_size,
-                            hash: p.hash,
-                            meta: p.meta,
-                            palette: p.palette,
-                            phash: p.phash,
-                            parsed_meta: p.parsed_meta,
-                            mtime_ms: f.mtime_ms,
-                            resurrect_trashed: false,
-                        });
-                        continue;
-                    }
-                }
-                actions.push(PreparedAction::Restore {
-                    id: existing.id.clone(),
-                    file_size: f.file_size as i64,
-                    mtime_ms: f.mtime_ms,
-                });
-            } else if existing.file_size != f.file_size as i64 || existing.mtime_ms != f.mtime_ms {
-                if let Some(p) = read_and_probe(&f.abs_path, f.file_size, &f.ext, &existing.id) {
-                    actions.push(PreparedAction::Update {
-                        id: existing.id.clone(),
-                        actual_size: p.actual_size,
-                        hash: p.hash,
-                        meta: p.meta,
-                        palette: p.palette,
-                        phash: p.phash,
-                        parsed_meta: p.parsed_meta,
-                        mtime_ms: f.mtime_ms,
-                        resurrect_trashed: false,
-                    });
-                }
-            }
-            continue;
-        }
-
-        // 全新路径文件：探测并先尝试按 (file_size, file_hash) 唯一匹配失踪/离线资产做无损迁移
-        let new_asset_id = match &opts.mode {
-            DiskScanMode::NasShared { nas_library_id } => {
-                deterministic_id(nas_library_id, "nasa", &f.rel_path)
-            }
-            DiskScanMode::LocalIndexed => crate::db::ids::new_id(),
-        };
-        let Some(p) = read_and_probe(&f.abs_path, f.file_size, &f.ext, &new_asset_id) else {
-            continue;
-        };
-        let file_name = f
-            .abs_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("unnamed.{}", f.ext));
-
-        let sig = (p.actual_size, p.hash.clone());
-        let unique_missing_key = missing_by_sig.get(&sig).and_then(|keys| {
-            let mut avail = keys.iter().filter(|k| !claimed_relocated_keys.contains(*k));
-            let first = avail.next()?;
-            avail.next().is_none().then(|| first.clone())
-        });
-
-        if let Some(old_key) = unique_missing_key {
-            if let Some(old_entry) = existing_assets.get(&old_key) {
-                claimed_relocated_keys.insert(old_key);
-                actions.push(PreparedAction::Relocate {
-                    id: old_entry.id.clone(),
-                    old_rel_path: old_entry.rel_path.clone(),
-                    new_rel_path: f.rel_path,
-                    new_file_name: file_name,
-                    dir_segs: f.dir_segs,
-                    actual_size: p.actual_size,
-                    mtime_ms: f.mtime_ms,
-                });
-                continue;
-            }
-        }
-
-        let ext = stored_ext(p.meta.format, &f.ext);
-        actions.push(PreparedAction::Insert {
-            rel_key,
-            rel_path: f.rel_path,
-            dir_segs: f.dir_segs,
-            file_name,
-            stored_ext: ext,
-            asset_id: new_asset_id,
-            actual_size: p.actual_size,
-            hash: p.hash,
-            meta: p.meta,
-            palette: p.palette,
-            phash: p.phash,
-            parsed_meta: p.parsed_meta,
-            mtime_ms: f.mtime_ms,
-        });
-    }
-
     let now = crate::db::migrate::now_ms();
     discovered_dirs.sort();
     let mut folder_id_by_rel = HashMap::new();
+    let total_files = discovered_files.len();
 
-    // 阶段 3a：短 RW 锁确保目录存在
+    // 阶段 2b：优先短 RW 锁建完整个目录树并第一时间通知前端，让侧边栏秒出目录层级
     if !discovered_dirs.is_empty() {
         db.with_rw(|conn| {
             let tx = conn.transaction()?;
@@ -531,229 +405,506 @@ fn scan_disk_inner(
             Ok(())
         })?;
     }
+    let folders_ready = true;
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+    let mut first_batch_emitted = false;
+    if let Some(cb) = opts.progress {
+        cb(&DiskScanProgress {
+            total: total_files,
+            done: 0,
+            created: 0,
+            folders_ready,
+            current_file: String::new(),
+        });
+        last_emit = Instant::now();
+    }
 
-    // 阶段 3b：分 200 条短 RW 事务提交变更
-    for chunk in actions.chunks(200) {
-        db.with_rw(|conn| {
-            let tx = conn.transaction()?;
-            for act in chunk {
-                match act {
-                    PreparedAction::Restore { id, file_size, mtime_ms } => {
-                        tx.prepare_cached(
-                            "UPDATE assets SET is_offline = 0, file_size = ?2, mtime_ms = ?3, updated_at = ?4
-                             WHERE id = ?1",
-                        )?
-                        .execute(params![id, file_size, mtime_ms, now])?;
-                        stats.assets_restored += 1;
-                    }
-                    PreparedAction::Relocate {
-                        id,
-                        old_rel_path,
-                        new_rel_path,
-                        new_file_name,
-                        dir_segs,
-                        actual_size,
-                        mtime_ms,
-                    } => {
-                        // 更新路径、文件名并清除离线状态，完整保留标签/星标/备注/批注/叠放/白板引用
-                        tx.prepare_cached(
-                            "UPDATE assets
-                             SET rel_path = ?2, file_name = ?3, file_size = ?4, mtime_ms = ?5,
-                                 is_offline = 0, updated_at = ?6
-                             WHERE id = ?1",
-                        )?
-                        .execute(params![id, new_rel_path, new_file_name, actual_size, mtime_ms, now])?;
+    enum ChunkProbeResult {
+        Skip,
+        Cancelled,
+        Restore {
+            id: String,
+            file_size: i64,
+            mtime_ms: i64,
+        },
+        Update {
+            id: String,
+            probed: ProbedFile,
+            mtime_ms: i64,
+            resurrect_trashed: bool,
+        },
+        NewCandidate {
+            rel_key: String,
+            rel_path: String,
+            dir_segs: Vec<String>,
+            file_name: String,
+            ext: String,
+            asset_id: String,
+            probed: ProbedFile,
+            mtime_ms: i64,
+        },
+    }
 
-                        let old_dir_key = old_rel_path
-                            .replace('\\', "/")
-                            .rsplit_once('/')
-                            .map(|(dir, _)| format!("/{dir}"))
-                            .unwrap_or_default();
-                        let new_dir_key = if dir_segs.is_empty() {
-                            String::new()
-                        } else {
-                            format!("/{}", dir_segs.join("/"))
-                        };
-                        if !old_dir_key.eq_ignore_ascii_case(&new_dir_key) {
-                            if let Some(old_fid) = resolve_folder_id_by_rel_path(
-                                &tx,
-                                &old_dir_key,
-                                &folder_id_by_rel,
-                                &folder_by_parent_name,
-                            ) {
-                                let _ = tx.execute(
-                                    "DELETE FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
-                                    params![id, old_fid],
-                                );
-                            }
-                            if let Some(new_fid) = folder_id_by_rel.get(&new_dir_key) {
-                                let _ = tx.execute(
-                                    "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
-                                     VALUES (?1, ?2, ?3)",
-                                    params![id, new_fid, now],
-                                );
-                            }
+    // 阶段 2c + 3b：流式分块（200 条/批）受限 Rayon 并发探测 + 短 RW 事务即时落库，首屏秒出占位图
+    let mut claimed_relocated_keys: HashSet<String> = HashSet::new();
+    let mut processed_files = 0usize;
+    let cancel_ref = opts.cancel.as_ref();
+    let scan_mode = &opts.mode;
+    let ingest_mode = opts.ingest_mode;
+
+    for chunk in discovered_files.chunks(STREAM_COMMIT_CHUNK_SIZE) {
+        if is_cancelled(cancel_ref) {
+            stats.cancelled = true;
+            break;
+        }
+
+        let probed_batch: Vec<ChunkProbeResult> =
+            crate::import::run::import_thread_pool().install(|| {
+                chunk
+                    .par_iter()
+                    .map(|f| {
+                        if is_cancelled(cancel_ref) {
+                            return ChunkProbeResult::Cancelled;
                         }
-                        let _ = crate::db::fts::refresh_for_assets(&tx, std::slice::from_ref(id));
-                        stats.assets_relocated += 1;
-                    }
-                    PreparedAction::Update {
+                        let rel_key = normalize_rel_key(&f.rel_path);
+                        if ignored_keys.contains(&rel_key) {
+                            return ChunkProbeResult::Skip;
+                        }
+
+                        if let Some(existing) = existing_assets.get(&rel_key) {
+                            if existing.is_trashed {
+                                if existing.file_size != f.file_size as i64
+                                    || existing.mtime_ms != f.mtime_ms
+                                {
+                                    if let Some(p) = probe_modified_file(
+                                        &f.abs_path,
+                                        f.file_size,
+                                        &f.ext,
+                                        &existing.id,
+                                        ingest_mode,
+                                    ) {
+                                        if p.hash != existing.file_hash {
+                                            return ChunkProbeResult::Update {
+                                                id: existing.id.clone(),
+                                                probed: p,
+                                                mtime_ms: f.mtime_ms,
+                                                resurrect_trashed: true,
+                                            };
+                                        }
+                                    }
+                                }
+                                return ChunkProbeResult::Skip;
+                            }
+                            if existing.is_offline {
+                                if existing.file_size != f.file_size as i64
+                                    || existing.mtime_ms != f.mtime_ms
+                                {
+                                    if let Some(p) = probe_modified_file(
+                                        &f.abs_path,
+                                        f.file_size,
+                                        &f.ext,
+                                        &existing.id,
+                                        ingest_mode,
+                                    ) {
+                                        return ChunkProbeResult::Update {
+                                            id: existing.id.clone(),
+                                            probed: p,
+                                            mtime_ms: f.mtime_ms,
+                                            resurrect_trashed: false,
+                                        };
+                                    }
+                                }
+                                return ChunkProbeResult::Restore {
+                                    id: existing.id.clone(),
+                                    file_size: f.file_size as i64,
+                                    mtime_ms: f.mtime_ms,
+                                };
+                            }
+                            if existing.file_size != f.file_size as i64
+                                || existing.mtime_ms != f.mtime_ms
+                            {
+                                if let Some(p) = probe_modified_file(
+                                    &f.abs_path,
+                                    f.file_size,
+                                    &f.ext,
+                                    &existing.id,
+                                    ingest_mode,
+                                ) {
+                                    return ChunkProbeResult::Update {
+                                        id: existing.id.clone(),
+                                        probed: p,
+                                        mtime_ms: f.mtime_ms,
+                                        resurrect_trashed: false,
+                                    };
+                                }
+                            }
+                            return ChunkProbeResult::Skip;
+                        }
+
+                        let new_asset_id = match scan_mode {
+                            DiskScanMode::NasShared { nas_library_id } => {
+                                deterministic_id(nas_library_id, "nasa", &f.rel_path)
+                            }
+                            DiskScanMode::LocalIndexed => crate::db::ids::new_id(),
+                        };
+                        let may_relocate = missing_sizes.contains(&f.file_size);
+                        let Some(p) = probe_new_file(
+                            &f.abs_path,
+                            f.file_size,
+                            &f.ext,
+                            &new_asset_id,
+                            ingest_mode,
+                            may_relocate,
+                        ) else {
+                            return ChunkProbeResult::Skip;
+                        };
+                        let file_name = f
+                            .abs_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("unnamed.{}", f.ext));
+                        ChunkProbeResult::NewCandidate {
+                            rel_key,
+                            rel_path: f.rel_path.clone(),
+                            dir_segs: f.dir_segs.clone(),
+                            file_name,
+                            ext: f.ext.clone(),
+                            asset_id: new_asset_id,
+                            probed: p,
+                            mtime_ms: f.mtime_ms,
+                        }
+                    })
+                    .collect()
+            });
+
+        let mut chunk_cancelled = false;
+        let mut actions = Vec::with_capacity(chunk.len());
+        for item in probed_batch {
+            match item {
+                ChunkProbeResult::Skip => {}
+                ChunkProbeResult::Cancelled => chunk_cancelled = true,
+                ChunkProbeResult::Restore { id, file_size, mtime_ms } => {
+                    actions.push(PreparedAction::Restore { id, file_size, mtime_ms });
+                }
+                ChunkProbeResult::Update { id, probed, mtime_ms, resurrect_trashed } => {
+                    actions.push(PreparedAction::Update {
                         id,
-                        actual_size,
-                        hash,
-                        meta,
-                        palette,
-                        phash,
-                        parsed_meta,
+                        actual_size: probed.actual_size,
+                        hash: probed.hash,
+                        meta: probed.meta,
+                        palette: probed.palette,
+                        phash: probed.phash,
+                        parsed_meta: probed.parsed_meta,
                         mtime_ms,
                         resurrect_trashed,
-                    } => {
-                        if *resurrect_trashed {
-                            tx.prepare_cached(
-                                "UPDATE assets
-                                 SET file_size = ?2, file_hash = ?3, phash = COALESCE(?4, phash),
-                                     natural_width = ?5, natural_height = ?6,
-                                     aspect_ratio = ?7, color_mode = ?8, bit_depth = ?9,
-                                     icc_profile = ?10, hdr_type = ?11, mtime_ms = ?12,
-                                     is_offline = 0, is_trashed = 0, trashed_at = NULL, updated_at = ?13
-                                 WHERE id = ?1",
-                            )?
-                            .execute(params![
-                                id,
-                                actual_size,
-                                hash,
-                                phash,
-                                i64::from(meta.width),
-                                i64::from(meta.height),
-                                meta.aspect_ratio(),
-                                meta.color_mode,
-                                i64::from(meta.bit_depth),
-                                meta.icc_profile,
-                                meta.hdr_type,
+                    });
+                }
+                ChunkProbeResult::NewCandidate {
+                    rel_key,
+                    rel_path,
+                    dir_segs,
+                    file_name,
+                    ext,
+                    asset_id,
+                    probed,
+                    mtime_ms,
+                } => {
+                    let unique_missing_key = if !probed.hash.is_empty() {
+                        let sig = (probed.actual_size, probed.hash.clone());
+                        missing_by_sig.get(&sig).and_then(|keys| {
+                            let mut avail =
+                                keys.iter().filter(|k| !claimed_relocated_keys.contains(*k));
+                            let first = avail.next()?;
+                            avail.next().is_none().then(|| first.clone())
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(old_key) = unique_missing_key {
+                        if let Some(old_entry) = existing_assets.get(&old_key) {
+                            claimed_relocated_keys.insert(old_key);
+                            actions.push(PreparedAction::Relocate {
+                                id: old_entry.id.clone(),
+                                old_rel_path: old_entry.rel_path.clone(),
+                                new_rel_path: rel_path,
+                                new_file_name: file_name,
+                                dir_segs,
+                                actual_size: probed.actual_size,
                                 mtime_ms,
-                                now,
-                            ])?;
-                            crate::vector::index::invalidate_conn(&tx);
-                            stats.assets_restored += 1;
-                        } else {
-                            tx.prepare_cached(
-                                "UPDATE assets
-                                 SET file_size = ?2, file_hash = ?3, phash = COALESCE(?4, phash),
-                                     natural_width = ?5, natural_height = ?6,
-                                     aspect_ratio = ?7, color_mode = ?8, bit_depth = ?9,
-                                     icc_profile = ?10, hdr_type = ?11, mtime_ms = ?12,
-                                     is_offline = 0, updated_at = ?13
-                                 WHERE id = ?1",
-                            )?
-                            .execute(params![
-                                id,
-                                actual_size,
-                                hash,
-                                phash,
-                                i64::from(meta.width),
-                                i64::from(meta.height),
-                                meta.aspect_ratio(),
-                                meta.color_mode,
-                                i64::from(meta.bit_depth),
-                                meta.icc_profile,
-                                meta.hdr_type,
-                                mtime_ms,
-                                now,
-                            ])?;
-                            stats.assets_updated += 1;
+                            });
+                            continue;
                         }
-                        if !palette.is_empty() {
-                            let _ = crate::media::palette::store(&tx, id, palette);
-                        }
-                        if let Some(pm) = parsed_meta {
-                            let _ = ingest_meta::persist_parsed_metadata(&tx, pm, true);
-                        } else if *resurrect_trashed {
-                            let _ = crate::db::fts::refresh_for_assets(&tx, std::slice::from_ref(id));
-                        }
-                        stats.updated_asset_ids.push(id.clone());
                     }
-                    PreparedAction::Insert {
+
+                    let stored = stored_ext(probed.meta.format, &ext);
+                    actions.push(PreparedAction::Insert {
                         rel_key,
                         rel_path,
                         dir_segs,
                         file_name,
-                        stored_ext,
+                        stored_ext: stored,
                         asset_id,
-                        actual_size,
-                        hash,
-                        meta,
-                        palette,
-                        phash,
-                        parsed_meta,
+                        actual_size: probed.actual_size,
+                        hash: probed.hash,
+                        meta: probed.meta,
+                        palette: probed.palette,
+                        phash: probed.phash,
+                        parsed_meta: probed.parsed_meta,
                         mtime_ms,
-                    } => {
-                        let folder_id = (!dir_segs.is_empty())
-                            .then(|| folder_id_by_rel.get(&format!("/{}", dir_segs.join("/"))).cloned())
-                            .flatten();
-                        let (fts_ocr, fts_prompt) = match parsed_meta.as_ref() {
-                            Some(pm) => (pm.ai.ocr_text.as_str(), pm.ai.positive_prompt.as_str()),
-                            None => ("", ""),
-                        };
-                        let (inserted, _) = insert_asset_bundle(
-                            &tx,
-                            &AssetBundle {
-                                id: asset_id,
-                                root_id,
-                                rel_path,
-                                file_name,
-                                ext: stored_ext,
-                                file_size: *actual_size,
-                                file_hash: hash,
-                                phash: *phash,
-                                width: i64::from(meta.width),
-                                height: i64::from(meta.height),
-                                aspect_ratio: meta.aspect_ratio(),
-                                color_mode: &meta.color_mode,
-                                bit_depth: i64::from(meta.bit_depth),
-                                icc_profile: meta.icc_profile.as_deref(),
-                                hdr_type: &meta.hdr_type,
-                                rating: 0,
-                                note: "",
-                                source_url: "",
-                                mtime_ms: *mtime_ms,
-                                now_ms: now,
-                                folder_ids: folder_id.as_slice(),
-                                palette,
-                                fts: FtsPayload::Raw {
-                                    file_name,
-                                    note: "",
-                                    tags: "",
-                                    ocr: fts_ocr,
-                                    ai_prompt: fts_prompt,
-                                },
-                                ignore_conflict: true,
-                                best_effort_extras: true,
-                            },
-                        )?;
-                        if inserted {
-                            if let Some(pm) = parsed_meta {
-                                let _ = ingest_meta::persist_parsed_metadata(&tx, pm, false);
+                    });
+                }
+            }
+        }
+
+        if !actions.is_empty() {
+            db.with_rw(|conn| {
+                let tx = conn.transaction()?;
+                for act in &actions {
+                    match act {
+                        PreparedAction::Restore { id, file_size, mtime_ms } => {
+                            tx.prepare_cached(
+                                "UPDATE assets SET is_offline = 0, file_size = ?2, mtime_ms = ?3, updated_at = ?4
+                                 WHERE id = ?1",
+                            )?
+                            .execute(params![id, file_size, mtime_ms, now])?;
+                            stats.assets_restored += 1;
+                        }
+                        PreparedAction::Relocate {
+                            id,
+                            old_rel_path,
+                            new_rel_path,
+                            new_file_name,
+                            dir_segs,
+                            actual_size,
+                            mtime_ms,
+                        } => {
+                            // 更新路径、文件名并清除离线状态，完整保留标签/星标/备注/批注/叠放/白板引用
+                            tx.prepare_cached(
+                                "UPDATE assets
+                                 SET rel_path = ?2, file_name = ?3, file_size = ?4, mtime_ms = ?5,
+                                     is_offline = 0, updated_at = ?6
+                                 WHERE id = ?1",
+                            )?
+                            .execute(params![id, new_rel_path, new_file_name, actual_size, mtime_ms, now])?;
+
+                            let old_dir_key = old_rel_path
+                                .replace('\\', "/")
+                                .rsplit_once('/')
+                                .map(|(dir, _)| format!("/{dir}"))
+                                .unwrap_or_default();
+                            let new_dir_key = if dir_segs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("/{}", dir_segs.join("/"))
+                            };
+                            if !old_dir_key.eq_ignore_ascii_case(&new_dir_key) {
+                                if let Some(old_fid) = resolve_folder_id_by_rel_path(
+                                    &tx,
+                                    &old_dir_key,
+                                    &folder_id_by_rel,
+                                    &folder_by_parent_name,
+                                ) {
+                                    let _ = tx.execute(
+                                        "DELETE FROM asset_folders WHERE asset_id = ?1 AND folder_id = ?2",
+                                        params![id, old_fid],
+                                    );
+                                }
+                                if let Some(new_fid) = folder_id_by_rel.get(&new_dir_key) {
+                                    let _ = tx.execute(
+                                        "INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, added_at)
+                                         VALUES (?1, ?2, ?3)",
+                                        params![id, new_fid, now],
+                                    );
+                                }
                             }
-                            existing_assets.insert(
-                                rel_key.clone(),
-                                ExistingAssetEntry {
-                                    id: asset_id.clone(),
-                                    rel_path: rel_path.clone(),
+                            let _ = crate::db::fts::refresh_for_assets(&tx, std::slice::from_ref(id));
+                            stats.assets_relocated += 1;
+                        }
+                        PreparedAction::Update {
+                            id,
+                            actual_size,
+                            hash,
+                            meta,
+                            palette,
+                            phash,
+                            parsed_meta,
+                            mtime_ms,
+                            resurrect_trashed,
+                        } => {
+                            if *resurrect_trashed {
+                                tx.prepare_cached(
+                                    "UPDATE assets
+                                     SET file_size = ?2, file_hash = ?3, phash = COALESCE(?4, phash),
+                                         natural_width = ?5, natural_height = ?6,
+                                         aspect_ratio = ?7, color_mode = ?8, bit_depth = ?9,
+                                         icc_profile = ?10, hdr_type = ?11, mtime_ms = ?12,
+                                         is_offline = 0, is_trashed = 0, trashed_at = NULL, updated_at = ?13
+                                     WHERE id = ?1",
+                                )?
+                                .execute(params![
+                                    id,
+                                    actual_size,
+                                    hash,
+                                    phash,
+                                    i64::from(meta.width),
+                                    i64::from(meta.height),
+                                    meta.aspect_ratio(),
+                                    meta.color_mode,
+                                    i64::from(meta.bit_depth),
+                                    meta.icc_profile,
+                                    meta.hdr_type,
+                                    mtime_ms,
+                                    now,
+                                ])?;
+                                crate::vector::index::invalidate_conn(&tx);
+                                stats.assets_restored += 1;
+                            } else {
+                                tx.prepare_cached(
+                                    "UPDATE assets
+                                     SET file_size = ?2, file_hash = ?3, phash = COALESCE(?4, phash),
+                                         natural_width = ?5, natural_height = ?6,
+                                         aspect_ratio = ?7, color_mode = ?8, bit_depth = ?9,
+                                         icc_profile = ?10, hdr_type = ?11, mtime_ms = ?12,
+                                         is_offline = 0, updated_at = ?13
+                                     WHERE id = ?1",
+                                )?
+                                .execute(params![
+                                    id,
+                                    actual_size,
+                                    hash,
+                                    phash,
+                                    i64::from(meta.width),
+                                    i64::from(meta.height),
+                                    meta.aspect_ratio(),
+                                    meta.color_mode,
+                                    i64::from(meta.bit_depth),
+                                    meta.icc_profile,
+                                    meta.hdr_type,
+                                    mtime_ms,
+                                    now,
+                                ])?;
+                                stats.assets_updated += 1;
+                            }
+                            if !palette.is_empty() {
+                                let _ = crate::media::palette::store(&tx, id, palette);
+                            }
+                            if let Some(pm) = parsed_meta {
+                                let _ = ingest_meta::persist_parsed_metadata(&tx, pm, true);
+                            } else if *resurrect_trashed {
+                                let _ = crate::db::fts::refresh_for_assets(&tx, std::slice::from_ref(id));
+                            }
+                            stats.updated_asset_ids.push(id.clone());
+                        }
+                        PreparedAction::Insert {
+                            rel_key,
+                            rel_path,
+                            dir_segs,
+                            file_name,
+                            stored_ext,
+                            asset_id,
+                            actual_size,
+                            hash,
+                            meta,
+                            palette,
+                            phash,
+                            parsed_meta,
+                            mtime_ms,
+                        } => {
+                            let folder_id = (!dir_segs.is_empty())
+                                .then(|| folder_id_by_rel.get(&format!("/{}", dir_segs.join("/"))).cloned())
+                                .flatten();
+                            let (fts_ocr, fts_prompt) = match parsed_meta.as_ref() {
+                                Some(pm) => (pm.ai.ocr_text.as_str(), pm.ai.positive_prompt.as_str()),
+                                None => ("", ""),
+                            };
+                            let (inserted, _) = insert_asset_bundle(
+                                &tx,
+                                &AssetBundle {
+                                    id: asset_id,
+                                    root_id,
+                                    rel_path,
+                                    file_name,
+                                    ext: stored_ext,
                                     file_size: *actual_size,
+                                    file_hash: hash,
+                                    phash: *phash,
+                                    width: i64::from(meta.width),
+                                    height: i64::from(meta.height),
+                                    aspect_ratio: meta.aspect_ratio(),
+                                    color_mode: &meta.color_mode,
+                                    bit_depth: i64::from(meta.bit_depth),
+                                    icc_profile: meta.icc_profile.as_deref(),
+                                    hdr_type: &meta.hdr_type,
+                                    rating: 0,
+                                    note: "",
+                                    source_url: "",
                                     mtime_ms: *mtime_ms,
-                                    file_hash: hash.clone(),
-                                    is_offline: false,
-                                    is_trashed: false,
+                                    now_ms: now,
+                                    folder_ids: folder_id.as_slice(),
+                                    palette,
+                                    fts: FtsPayload::Raw {
+                                        file_name,
+                                        note: "",
+                                        tags: "",
+                                        ocr: fts_ocr,
+                                        ai_prompt: fts_prompt,
+                                    },
+                                    ignore_conflict: true,
+                                    best_effort_extras: true,
                                 },
-                            );
-                            stats.assets_added += 1;
+                            )?;
+                            if inserted {
+                                if let Some(pm) = parsed_meta {
+                                    let _ = ingest_meta::persist_parsed_metadata(&tx, pm, false);
+                                }
+                                existing_assets.insert(
+                                    rel_key.clone(),
+                                    ExistingAssetEntry {
+                                        id: asset_id.clone(),
+                                        rel_path: rel_path.clone(),
+                                        file_size: *actual_size,
+                                        mtime_ms: *mtime_ms,
+                                        file_hash: hash.clone(),
+                                        is_offline: false,
+                                        is_trashed: false,
+                                    },
+                                );
+                                stats.assets_added += 1;
+                            }
                         }
                     }
                 }
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
+
+        processed_files += chunk.len();
+        let should_emit_first = !first_batch_emitted && stats.assets_added > 0;
+        if let Some(cb) = opts.progress {
+            if should_emit_first || last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                if should_emit_first {
+                    first_batch_emitted = true;
+                }
+                let name = chunk
+                    .last()
+                    .and_then(|f| f.abs_path.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                cb(&DiskScanProgress {
+                    total: total_files,
+                    done: processed_files,
+                    created: stats.assets_added as usize,
+                    folders_ready,
+                    current_file: name,
+                });
+                last_emit = Instant::now();
             }
-            tx.commit()?;
-            Ok(())
-        })?;
+        }
+        if chunk_cancelled || is_cancelled(cancel_ref) {
+            stats.cancelled = true;
+            break;
+        }
     }
 
     // 阶段 3c & 3d：仅在未取消且根目录守卫依然完好时，执行离线标记与外部已删空目录清理
@@ -807,11 +958,91 @@ fn scan_disk_inner(
         cb(&DiskScanProgress {
             total: total_files,
             done: total_files,
+            created: stats.assets_added as usize,
+            folders_ready,
             current_file: String::new(),
         });
     }
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(stats)
+}
+
+fn probe_modified_file(
+    path: &Path,
+    known_size: u64,
+    ext: &str,
+    asset_id: &str,
+    ingest_mode: DiskScanIngestMode,
+) -> Option<ProbedFile> {
+    match ingest_mode {
+        DiskScanIngestMode::Full => read_and_probe(path, known_size, ext, asset_id),
+        DiskScanIngestMode::FastHeaderOnly | DiskScanIngestMode::FastSkeletonOnly => {
+            let (actual_size, hash, meta) = stream_hash_and_probe_header(path)?;
+            Some(ProbedFile {
+                actual_size,
+                hash,
+                meta,
+                palette: Vec::new(),
+                phash: None,
+                parsed_meta: None,
+            })
+        }
+    }
+}
+
+fn probe_new_file(
+    path: &Path,
+    known_size: u64,
+    ext: &str,
+    asset_id: &str,
+    ingest_mode: DiskScanIngestMode,
+    may_relocate: bool,
+) -> Option<ProbedFile> {
+    if may_relocate && ingest_mode != DiskScanIngestMode::Full {
+        let (actual_size, hash, meta) = stream_hash_and_probe_header(path)?;
+        return Some(ProbedFile {
+            actual_size,
+            hash,
+            meta,
+            palette: Vec::new(),
+            phash: None,
+            parsed_meta: None,
+        });
+    }
+    match ingest_mode {
+        DiskScanIngestMode::Full => read_and_probe(path, known_size, ext, asset_id),
+        DiskScanIngestMode::FastHeaderOnly => {
+            let meta = probe_header_meta_fast(path)?;
+            Some(ProbedFile {
+                actual_size: known_size as i64,
+                hash: String::new(),
+                meta,
+                palette: Vec::new(),
+                phash: None,
+                parsed_meta: None,
+            })
+        }
+        DiskScanIngestMode::FastSkeletonOnly => {
+            let fmt = format_from_ext(ext)?;
+            Some(ProbedFile {
+                actual_size: known_size as i64,
+                hash: String::new(),
+                meta: MediaMetadata {
+                    hash: String::new(),
+                    format: fmt,
+                    width: 0,
+                    height: 0,
+                    color_mode: "RGB".to_string(),
+                    bit_depth: 8,
+                    hdr_type: "none".to_string(),
+                    icc_profile: None,
+                },
+                palette: Vec::new(),
+                phash: None,
+                parsed_meta: None,
+            })
+        }
+    }
 }
 
 /// 清理磁盘目录已不存在、且没有任何非回收站素材引用/子目录/挂靠画板的空文件夹。
@@ -894,29 +1125,26 @@ fn cleanup_deleted_empty_folders(
     })
 }
 
-/// 仅读取文件首部（最高 64 KB）轻量探测格式、宽高与色彩/HDR 元信息（用于已校验完哈希的大文件补齐元数据，零整文件重读）。
-pub(crate) fn probe_header_meta_only(path: &Path, known_hash: &str) -> Option<MediaMetadata> {
-    let mut file = File::open(path).ok()?;
-    let mut header =
-        Vec::with_capacity(crate::media::mem_budget::HEADER_PRECHECK_BYTES.min(8192));
-    (&mut file)
-        .take(crate::media::mem_budget::HEADER_PRECHECK_BYTES as u64)
-        .read_to_end(&mut header)
-        .ok()?;
+/// 从已截取的文件首部切片（最高 64 KB）轻量探测格式、宽高与色彩/HDR 元信息（零额外磁盘打开，供单遍流式复制与快速入库共用）。
+pub(crate) fn probe_header_from_slice(
+    path: &Path,
+    header: &[u8],
+    known_hash: &str,
+) -> Option<MediaMetadata> {
     if header.is_empty() {
         return None;
     }
     let probe_slice = &header[..header.len().min(MAGIC_PROBE_LEN)];
     let fmt = crate::media::format::detect_format(path, probe_slice).ok()?;
-    let (width, height) = probe_dimensions_lightweight(path, fmt, &header).unwrap_or((0, 0));
+    let (width, height) = probe_dimensions_lightweight(path, fmt, header).unwrap_or((0, 0));
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let hdr_meta = crate::media::hdr::probe_hdr_metadata(fmt, &ext, &header);
+    let hdr_meta = crate::media::hdr::probe_hdr_metadata(fmt, &ext, header);
     let (color_mode, bit_depth, hdr_type, icc_profile) =
-        crate::media::router::color_meta(fmt, &header, hdr_meta.as_ref());
+        crate::media::router::color_meta(fmt, header, hdr_meta.as_ref());
     Some(MediaMetadata {
         hash: known_hash.to_string(),
         format: fmt,
@@ -929,6 +1157,23 @@ pub(crate) fn probe_header_meta_only(path: &Path, known_hash: &str) -> Option<Me
     })
 }
 
+/// 仅读取文件首部（最高 64 KB）轻量探测格式、宽高与色彩/HDR 元信息（用于已校验完哈希的大文件或快速索引入库，零整文件读盘）。
+pub(crate) fn probe_header_meta_only(path: &Path, known_hash: &str) -> Option<MediaMetadata> {
+    let mut file = File::open(path).ok()?;
+    let mut header =
+        Vec::with_capacity(crate::media::mem_budget::HEADER_PRECHECK_BYTES.min(8192));
+    (&mut file)
+        .take(crate::media::mem_budget::HEADER_PRECHECK_BYTES as u64)
+        .read_to_end(&mut header)
+        .ok()?;
+    probe_header_from_slice(path, &header, known_hash)
+}
+
+/// 快速索引专用：仅读前 64 KB 探测格式、宽高与色彩/HDR，`file_hash` 留空由后台单遍富化补齐。
+pub(crate) fn probe_header_meta_fast(path: &Path) -> Option<MediaMetadata> {
+    probe_header_meta_only(path, "")
+}
+
 /// 64 KB 流式哈希 + 文件头轻探测（绝不整文件读入百 MB PSD/PSB/TIFF/RAW）。
 pub(crate) fn stream_hash_and_probe_header(path: &Path) -> Option<(i64, String, MediaMetadata)> {
     let (hash, file_size, header) = crate::media::cache::content_hash_file(
@@ -939,27 +1184,7 @@ pub(crate) fn stream_hash_and_probe_header(path: &Path) -> Option<(i64, String, 
     if file_size == 0 || header.is_empty() {
         return None;
     }
-    let probe_slice = &header[..header.len().min(MAGIC_PROBE_LEN)];
-    let fmt = crate::media::format::detect_format(path, probe_slice).ok()?;
-    let (width, height) = probe_dimensions_lightweight(path, fmt, &header).unwrap_or((0, 0));
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let hdr_meta = crate::media::hdr::probe_hdr_metadata(fmt, &ext, &header);
-    let (color_mode, bit_depth, hdr_type, icc_profile) =
-        crate::media::router::color_meta(fmt, &header, hdr_meta.as_ref());
-    let meta = MediaMetadata {
-        hash: hash.clone(),
-        format: fmt,
-        width,
-        height,
-        color_mode,
-        bit_depth,
-        hdr_type,
-        icc_profile,
-    };
+    let meta = probe_header_from_slice(path, &header, &hash)?;
     Some((file_size as i64, hash, meta))
 }
 

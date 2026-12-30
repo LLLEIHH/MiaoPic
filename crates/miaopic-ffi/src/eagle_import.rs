@@ -115,10 +115,6 @@ fn run_eagle_import_job(
     cancel_token: Arc<AtomicBool>,
     sink: &dyn ProgressSink,
 ) -> MiaoFfiResult {
-    let scan = match eagle::scan_library(eagle_dir) {
-        Ok(s) => s,
-        Err(err) => return MiaoFfiResult::from_core_error(&err),
-    };
     let name = display_name.unwrap_or_else(|| {
         eagle_dir
             .file_name()
@@ -133,9 +129,9 @@ fn run_eagle_import_job(
     let mut opts = EagleImportOptions::new(name);
     opts.include_deleted = include_deleted;
 
-    let res = eagle::import_library_pooled(
+    let res = eagle::import_library_dir_fast_pooled(
         db_path,
-        &scan,
+        eagle_dir,
         &opts,
         Some(cancel_token),
         sink,

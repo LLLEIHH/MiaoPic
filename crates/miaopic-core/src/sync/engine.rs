@@ -518,6 +518,7 @@ pub(crate) fn run_incremental_sync(
             let force_full_stat = !was_empty
                 && mtime_state.fast_scans_since_full >= NAS_FAST_SCANS_BEFORE_FULL_STAT;
             let mut scan_opts = DiskScanOptions::nas_shared(nas_library_id.clone());
+            scan_opts.ingest_mode = disk_scan::DiskScanIngestMode::FastSkeletonOnly;
             scan_opts.dir_mtime_cache = Some(&mut mtime_state.mtimes);
             scan_opts.force_full_stat = force_full_stat;
             let scan_res =

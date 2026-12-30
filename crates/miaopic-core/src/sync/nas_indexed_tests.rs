@@ -761,3 +761,208 @@ fn nas_permanent_delete_uses_hidden_trash_and_empty_clears_it() {
     .unwrap_err();
     assert_eq!(err.code(), crate::error::ERR_INVALID_ARGS);
 }
+
+#[test]
+fn disk_scan_fast_modes_and_merge_anti_clobber_for_skeleton_assets() {
+    use crate::sync::disk_scan::{scan_disk_pooled, DiskScanIngestMode, DiskScanOptions};
+    use crate::sync::hlc::{system_now_ms, HlcTimestamp};
+    use crate::sync::merge::apply_op;
+    use crate::sync::oplog::{OpEntry, OpKind};
+
+    let tmp = TempDir::new().unwrap();
+    let local_idx_dir = tmp.path().join("local_idx");
+    let nas_dir = tmp.path().join("nas_skel");
+    let local_meta_dir = tmp.path().join("nas_local_meta");
+    fs::create_dir_all(local_idx_dir.join("壁纸")).unwrap();
+    fs::create_dir_all(nas_dir.join("原画")).unwrap();
+    fs::create_dir_all(&local_meta_dir).unwrap();
+
+    let img_1 = {
+        let img = image::RgbImage::from_pixel(64, 32, image::Rgb([200, 90, 40]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    fs::write(local_idx_dir.join("壁纸/wide.png"), &img_1).unwrap();
+    fs::write(nas_dir.join("原画/concept.png"), &img_1).unwrap();
+
+    // 1) 本地索引库 FastHeaderOnly：立即建目录、64KB 探测准确宽高、免全文件哈希
+    let local_sess = LibrarySession::open(OpenOptions::new(&local_idx_dir)).unwrap();
+    let local_db = local_sess.db_path().to_path_buf();
+    let local_root = crate::db::roots::create(
+        local_sess.db().conn(),
+        crate::db::roots::NewLibraryRoot {
+            name: "local",
+            root_path: &local_idx_dir.to_string_lossy().replace('\\', "/"),
+            volume_id: None,
+            mode: crate::db::roots::RootMode::Indexed,
+        },
+    )
+    .unwrap();
+    let mut local_opts = DiskScanOptions::local_indexed();
+    local_opts.ingest_mode = DiskScanIngestMode::FastHeaderOnly;
+    let saw_folders_ready = std::sync::Arc::new(AtomicBool::new(false));
+    let saw_clone = std::sync::Arc::clone(&saw_folders_ready);
+    let progress_cb = move |p: &crate::sync::disk_scan::DiskScanProgress| {
+        if p.folders_ready {
+            saw_clone.store(true, Ordering::Relaxed);
+        }
+    };
+    local_opts.progress = Some(&progress_cb);
+    let st_local = scan_disk_pooled(&local_db, &local_root.id, &local_idx_dir, &mut local_opts).unwrap();
+    assert_eq!(st_local.assets_added, 1);
+    assert!(saw_folders_ready.load(Ordering::Relaxed), "扫盘必须先发出 folders_ready");
+    let (lh, lw, lh_px): (String, i64, i64) = local_sess
+        .db()
+        .conn()
+        .query_row(
+            "SELECT file_hash, natural_width, natural_height FROM assets WHERE file_name = 'wide.png'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(lh.is_empty(), "FastHeaderOnly 新图入库应免全文件哈希");
+    assert_eq!((lw, lh_px), (64, 32));
+    local_sess.close().unwrap();
+
+    // 2) NAS 共享库 FastSkeletonOnly：零文件打开，写入 0×0 骨架 + 1:1 占位宽高比
+    let nas_sess = LibrarySession::open(OpenOptions::new(&local_meta_dir)).unwrap();
+    let nas_db = nas_sess.db_path().to_path_buf();
+    let init = init_nas_shared_library(&nas_db, &nas_dir, Some("骨架防覆盖库")).unwrap();
+    let mut nas_opts = DiskScanOptions::nas_shared(init.library_id.clone());
+    nas_opts.ingest_mode = DiskScanIngestMode::FastSkeletonOnly;
+    let st_nas = scan_disk_pooled(&nas_db, &init.root_id, &nas_dir, &mut nas_opts).unwrap();
+    assert_eq!(st_nas.assets_added, 1);
+
+    let (aid, rel_path, file_size, mtime_ms, skel_hash, skel_w, skel_ar): (
+        String,
+        String,
+        i64,
+        i64,
+        String,
+        i64,
+        f64,
+    ) = nas_sess
+        .db()
+        .conn()
+        .query_row(
+            "SELECT id, rel_path, file_size, mtime_ms, file_hash, natural_width, aspect_ratio
+             FROM assets WHERE file_name = 'concept.png'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .unwrap();
+    assert!(skel_hash.is_empty());
+    assert_eq!(skel_w, 0);
+    assert!((skel_ar - 1.0).abs() < 1e-6);
+
+    // 3) 模拟本端完成富化，随后远端推来一条 HLC 更新的同版本骨架 Upsert -> 绝不得覆盖已富化字段！
+    let enriched_hash = "ab".repeat(32);
+    nas_sess
+        .db()
+        .conn()
+        .execute(
+            "UPDATE assets
+             SET file_hash = ?2, natural_width = 320, natural_height = 240,
+                 aspect_ratio = 1.3333333333333333, color_mode = 'CMYK', bit_depth = 16
+             WHERE id = ?1",
+            params![&aid, &enriched_hash],
+        )
+        .unwrap();
+
+    let newer_hlc = HlcTimestamp {
+        physical_ms: system_now_ms() + 50,
+        logical: 1,
+        device_id: "dev-remote".into(),
+    }
+    .to_string();
+    let skeleton_op = OpEntry {
+        op_id: "op-skel-1".into(),
+        hlc: newer_hlc,
+        device_id: "dev-remote".into(),
+        kind: OpKind::AssetUpsert {
+            id: aid.clone(),
+            rel_path: rel_path.clone(),
+            file_name: "concept.png".into(),
+            ext: "png".into(),
+            file_size,
+            file_hash: String::new(),
+            phash: None,
+            natural_width: 0,
+            natural_height: 0,
+            aspect_ratio: 1.0,
+            color_mode: "RGB".into(),
+            bit_depth: 8,
+            icc_profile: None,
+            hdr_type: "none".into(),
+            imported_at: 1000,
+            mtime_ms,
+        },
+    };
+    apply_op(nas_sess.db().conn(), &init.root_id, &skeleton_op).unwrap();
+
+    let (h_after, w_after, ht_after, cm_after, bd_after): (String, i64, i64, String, i64) =
+        nas_sess
+            .db()
+            .conn()
+            .query_row(
+                "SELECT file_hash, natural_width, natural_height, color_mode, bit_depth
+                 FROM assets WHERE id = ?1",
+                params![&aid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+    assert_eq!(h_after, enriched_hash, "同版本骨架 Upsert 绝不得覆盖已富化 file_hash");
+    assert_eq!((w_after, ht_after), (320, 240), "同版本骨架 Upsert 绝不得把宽高清零");
+    assert_eq!(cm_after, "CMYK");
+    assert_eq!(bd_after, 16);
+
+    // 4) 若文件真实被修改（新 file_size / mtime_ms + 新哈希与宽高），Upsert 必须正常更新
+    let edited_hash = "cd".repeat(32);
+    let edited_hlc = HlcTimestamp {
+        physical_ms: system_now_ms() + 100,
+        logical: 2,
+        device_id: "dev-remote".into(),
+    }
+    .to_string();
+    let edited_op = OpEntry {
+        op_id: "op-edit-2".into(),
+        hlc: edited_hlc,
+        device_id: "dev-remote".into(),
+        kind: OpKind::AssetUpsert {
+            id: aid.clone(),
+            rel_path,
+            file_name: "concept.png".into(),
+            ext: "png".into(),
+            file_size: file_size + 123,
+            file_hash: edited_hash.clone(),
+            phash: None,
+            natural_width: 640,
+            natural_height: 480,
+            aspect_ratio: 640.0 / 480.0,
+            color_mode: "RGB".into(),
+            bit_depth: 8,
+            icc_profile: None,
+            hdr_type: "none".into(),
+            imported_at: 1000,
+            mtime_ms: mtime_ms + 5000,
+        },
+    };
+    apply_op(nas_sess.db().conn(), &init.root_id, &edited_op).unwrap();
+    let (h_edit, w_edit, ht_edit): (String, i64, i64) = nas_sess
+        .db()
+        .conn()
+        .query_row(
+            "SELECT file_hash, natural_width, natural_height FROM assets WHERE id = ?1",
+            params![&aid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(h_edit, edited_hash);
+    assert_eq!((w_edit, ht_edit), (640, 480));
+
+    nas_sess.close().unwrap();
+}
+

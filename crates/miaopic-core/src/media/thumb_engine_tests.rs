@@ -2126,3 +2126,170 @@ fn quality_requested_edge_deadband_skips_near_1_to_1_resampling() {
         Some((391, 293))
     );
 }
+
+#[test]
+fn viewport_single_pass_enrichment_and_priority_folder_bg_pregen() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("enrich_lib");
+    fs::create_dir_all(&lib_dir).unwrap();
+
+    // 3 张测试图：1 张大图走前景视口解码单遍富化，1 张活跃目录骨架图 + 1 张非活跃目录极小直通图走后台预生成富化
+    let vp_img = lib_dir.join("vp_wide.png");
+    let active_img = lib_dir.join("active_tall.png");
+    let tiny_img = lib_dir.join("tiny_other.png");
+    let vp_bytes = testdata::solid_png(640, 320, [210, 60, 40, 255]);
+    let active_bytes = testdata::solid_png(300, 600, [40, 160, 220, 255]);
+    let tiny_bytes = testdata::solid_png(32, 24, [80, 200, 90, 255]);
+    fs::write(&vp_img, &vp_bytes).unwrap();
+    fs::write(&active_img, &active_bytes).unwrap();
+    fs::write(&tiny_img, &tiny_bytes).unwrap();
+
+    let db_path = lib_dir.join("library.db");
+    let (active_fid, _other_fid) = {
+        let mut db = crate::db::Db::open(&db_path, crate::db::OpenMode::ReadWrite).unwrap();
+        crate::db::migrate::migrate(db.conn_mut()).unwrap();
+        let root = crate::db::roots::create(
+            db.conn(),
+            crate::db::roots::NewLibraryRoot {
+                name: "enrich",
+                root_path: &lib_dir.to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: crate::db::roots::RootMode::Indexed,
+            },
+        )
+        .unwrap();
+        let f_active = crate::db::folders::create(db.conn(), None, "当前活跃目录").unwrap();
+        let f_other = crate::db::folders::create(db.conn(), None, "其他目录").unwrap();
+        for (idx, (id, name, len, fid)) in [
+            ("id_vp", "vp_wide.png", vp_bytes.len() as i64, &f_other.id),
+            ("id_act", "active_tall.png", active_bytes.len() as i64, &f_active.id),
+            ("id_tiny", "tiny_other.png", tiny_bytes.len() as i64, &f_other.id),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.conn()
+                .execute(
+                    "INSERT INTO assets
+                       (id, root_id, rel_path, file_name, ext, file_size, mtime_ms, file_hash,
+                        natural_width, natural_height, aspect_ratio, imported_at, updated_at,
+                        is_trashed, is_offline)
+                     VALUES (?1, ?2, ?3, ?3, 'png', ?4, 0, '', 0, 0, 1.0, ?5, ?5, 0, 0)",
+                    rusqlite::params![id, root.id, name, len, 1000 + idx as i64],
+                )
+                .unwrap();
+            db.conn()
+                .execute(
+                    "INSERT INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, 1000)",
+                    rusqlite::params![id, fid],
+                )
+                .unwrap();
+        }
+        let _ = db.close();
+        (f_active.id, f_other.id)
+    };
+
+    let engine = ThumbEngine::new(
+        tmp.path().join("cache"),
+        ThumbEngineConfig {
+            tier: ThumbTier::Quality,
+            display_tier: DisplayTier::L,
+            disk_quota_mb: 1024,
+            sync_thumbs_dir: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let events = Arc::new(parking_lot::Mutex::new(Vec::<ThumbUpgradeEvent>::new()));
+    let ev_clone = Arc::clone(&events);
+    engine.set_upgrade_listener(Some(Arc::new(move |ev| {
+        ev_clone.lock().push(ev);
+    })));
+    engine.set_library_context(Some(db_path.clone()), Some(active_fid));
+
+    // 1) 视口前景解码 id_vp -> 同步返回像素，同时异步 EnrichWriter 回写哈希/宽高/dHash/主色调并触发 dims_updated 事件
+    let cancel = AtomicBool::new(false);
+    let out = engine
+        .resolve_blocking(
+            &ThumbRequest {
+                asset_id: "asset/id_vp".into(),
+                source_path: vp_img,
+                known_file_hash: None,
+                bucket: 512,
+                tier: ThumbTier::Quality,
+                display_tier: DisplayTier::L,
+                priority: ThumbPriority::High,
+                lod_max_edge: 0,
+                requested_edge: 0,
+                cache_only: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!((out.pixels.natural_width, out.pixels.natural_height), (640, 320));
+
+    for _ in 0..80 {
+        if events.lock().iter().any(|e| e.asset_id == "asset/id_vp") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let evs = events.lock();
+        let vp_ev = evs
+            .iter()
+            .find(|e| e.asset_id == "asset/id_vp")
+            .expect("前景视口单遍解码后必须推送 asset/id_vp 的富化事件");
+        assert!(vp_ev.dims_updated);
+        assert!(!vp_ev.visual_upgrade);
+        assert_eq!((vp_ev.natural_width, vp_ev.natural_height), (640, 320));
+        assert_eq!(vp_ev.file_hash.len(), 64);
+    }
+
+    // 2) 后台预生成按当前活跃目录优先补齐剩余全部骨架素材（含 <128KB 极小直通图）
+    engine.start_bg_pregen(db_path.clone(), 512);
+    for _ in 0..200 {
+        let st = engine.stats();
+        if !st.pregen.active && st.pregen.total > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 校验活跃目录的 id_act 排在非活跃目录 id_tiny 之前完成富化
+    {
+        let evs = events.lock();
+        let pos_act = evs.iter().position(|e| e.asset_id == "asset/id_act");
+        let pos_tiny = evs.iter().position(|e| e.asset_id == "asset/id_tiny");
+        assert!(
+            pos_act.is_some() && pos_tiny.is_some() && pos_act.unwrap() < pos_tiny.unwrap(),
+            "活跃目录素材必须优先于非活跃目录完成后台富化: events={evs:?}"
+        );
+    }
+
+    // 校验主库 3 条记录的 file_hash、真实宽高、phash 与 asset_colors 已 100% 回填
+    crate::db::pool::with_ro(&db_path, |db| {
+        for (id, exp_w, exp_h) in [("id_vp", 640, 320), ("id_act", 300, 600), ("id_tiny", 32, 24)] {
+            let (hlen, w, h, has_phash, color_cnt): (i64, i64, i64, i64, i64) = db
+                .conn()
+                .query_row(
+                    "SELECT length(file_hash), natural_width, natural_height,
+                            CASE WHEN phash IS NOT NULL THEN 1 ELSE 0 END,
+                            (SELECT COUNT(*) FROM asset_colors WHERE asset_id = a.id)
+                     FROM assets a WHERE a.id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+            assert_eq!(hlen, 64, "{id} file_hash 必须回填完成");
+            assert_eq!((w, h), (exp_w, exp_h), "{id} 自然宽高必须回填准确");
+            assert_eq!(has_phash, 1, "{id} dHash 必须回填完成");
+            assert!(color_cnt > 0, "{id} 主色调必须回填完成");
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    engine.shutdown();
+    crate::db::pool::evict(&db_path);
+}
+

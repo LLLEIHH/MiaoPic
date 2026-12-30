@@ -481,10 +481,38 @@ struct AssetBaseRef<'a> {
 fn update_asset_base(conn: &Connection, id: &str, a: &AssetBaseRef<'_>, ts: i64, hlc: &str) -> MiaoResult<()> {
     conn.prepare_cached(
         "UPDATE assets
-         SET rel_path = ?2, file_name = ?3, ext = ?4, file_size = ?5, file_hash = ?6,
+         SET rel_path = ?2, file_name = ?3, ext = ?4, file_size = ?5,
+             file_hash = CASE
+                 WHEN ?6 != '' THEN ?6
+                 WHEN file_size = ?5 AND mtime_ms = ?15 AND file_hash != '' THEN file_hash
+                 ELSE ?6
+             END,
              phash = COALESCE(?7, phash),
-             natural_width = ?8, natural_height = ?9, aspect_ratio = ?10,
-             color_mode = ?11, bit_depth = ?12,
+             natural_width = CASE
+                 WHEN ?8 > 0 THEN ?8
+                 WHEN file_size = ?5 AND mtime_ms = ?15 AND natural_width > 0 THEN natural_width
+                 ELSE ?8
+             END,
+             natural_height = CASE
+                 WHEN ?9 > 0 THEN ?9
+                 WHEN file_size = ?5 AND mtime_ms = ?15 AND natural_height > 0 THEN natural_height
+                 ELSE ?9
+             END,
+             aspect_ratio = CASE
+                 WHEN ?8 > 0 AND ?9 > 0 THEN ?10
+                 WHEN file_size = ?5 AND mtime_ms = ?15 AND natural_width > 0 AND natural_height > 0 THEN aspect_ratio
+                 ELSE ?10
+             END,
+             color_mode = CASE
+                 WHEN ?8 > 0 THEN ?11
+                 WHEN file_size = ?5 AND mtime_ms = ?15 AND natural_width > 0 THEN color_mode
+                 ELSE ?11
+             END,
+             bit_depth = CASE
+                 WHEN ?8 > 0 THEN ?12
+                 WHEN file_size = ?5 AND mtime_ms = ?15 AND natural_width > 0 THEN bit_depth
+                 ELSE ?12
+             END,
              icc_profile = COALESCE(?13, icc_profile),
              hdr_type = CASE WHEN ?14 != 'none' THEN ?14 ELSE hdr_type END,
              mtime_ms = ?15, is_offline = 0, updated_at = ?16, hlc_ts = ?17
@@ -716,7 +744,8 @@ fn apply_op_outcome_inner(
                     .optional()?;
                 if let Some((other_id, other_hash)) = conflict {
                     let other_unsynced = !has_entity_hlc(conn, "asset", &other_id, "__base")?;
-                    let same_content_newer = other_hash == *file_hash
+                    let same_content_newer = !file_hash.is_empty()
+                        && other_hash == *file_hash
                         && can_claim_field(conn, "asset", &other_id, "__base", &op.hlc)?;
                     if other_unsynced || same_content_newer {
                         merge_asset_relations_into_existing(conn, &other_id, &target_id)?;
@@ -1658,16 +1687,73 @@ fn migrate_asset_by_path(
     ts: i64,
     hlc: &str,
 ) -> MiaoResult<()> {
-    type OldAssetMeta = (i64, String, String, i64, Option<i64>, Option<i64>, Option<String>, String);
-    let (old_rating, old_note, old_url, old_trashed, old_trashed_at, old_phash, old_icc, old_hdr): OldAssetMeta = conn.query_row(
-        "SELECT rating, note, source_url, is_trashed, trashed_at, phash, icc_profile, hdr_type FROM assets WHERE id = ?1",
+    struct OldAssetMeta {
+        rating: i64,
+        note: String,
+        source_url: String,
+        is_trashed: i64,
+        trashed_at: Option<i64>,
+        phash: Option<i64>,
+        icc_profile: Option<String>,
+        hdr_type: String,
+        file_size: i64,
+        mtime_ms: i64,
+        file_hash: String,
+        natural_width: i64,
+        natural_height: i64,
+        aspect_ratio: f64,
+        color_mode: String,
+        bit_depth: i64,
+    }
+    let old: OldAssetMeta = conn.query_row(
+        "SELECT rating, note, source_url, is_trashed, trashed_at, phash, icc_profile, hdr_type,
+                file_size, mtime_ms, file_hash, natural_width, natural_height, aspect_ratio,
+                color_mode, bit_depth
+         FROM assets WHERE id = ?1",
         params![old_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+        |r| {
+            Ok(OldAssetMeta {
+                rating: r.get(0)?,
+                note: r.get(1)?,
+                source_url: r.get(2)?,
+                is_trashed: r.get(3)?,
+                trashed_at: r.get(4)?,
+                phash: r.get(5)?,
+                icc_profile: r.get(6)?,
+                hdr_type: r.get(7)?,
+                file_size: r.get(8)?,
+                mtime_ms: r.get(9)?,
+                file_hash: r.get(10)?,
+                natural_width: r.get(11)?,
+                natural_height: r.get(12)?,
+                aspect_ratio: r.get(13)?,
+                color_mode: r.get(14)?,
+                bit_depth: r.get(15)?,
+            })
+        },
     )?;
 
-    let effective_phash = a.phash.or(old_phash);
-    let effective_icc = a.icc_profile.or(old_icc.as_deref());
-    let effective_hdr = if a.hdr_type != "none" { a.hdr_type } else { old_hdr.as_str() };
+    let same_ver = old.file_size == a.file_size && old.mtime_ms == a.mtime_ms;
+    let effective_hash = if !a.file_hash.is_empty() {
+        a.file_hash
+    } else if same_ver && !old.file_hash.is_empty() {
+        old.file_hash.as_str()
+    } else {
+        a.file_hash
+    };
+    let preserve_dims = a.natural_width <= 0
+        && a.natural_height <= 0
+        && same_ver
+        && old.natural_width > 0
+        && old.natural_height > 0;
+    let effective_w = if preserve_dims { old.natural_width } else { a.natural_width };
+    let effective_h = if preserve_dims { old.natural_height } else { a.natural_height };
+    let effective_ar = if preserve_dims { old.aspect_ratio } else { a.aspect_ratio };
+    let effective_color = if preserve_dims { old.color_mode.as_str() } else { a.color_mode };
+    let effective_depth = if preserve_dims { old.bit_depth } else { a.bit_depth };
+    let effective_phash = a.phash.or(old.phash);
+    let effective_icc = a.icc_profile.or(old.icc_profile.as_deref());
+    let effective_hdr = if a.hdr_type != "none" { a.hdr_type } else { old.hdr_type.as_str() };
 
     conn.execute("UPDATE assets SET rel_path = ?2 WHERE id = ?1", params![old_id, format!("__merge_tmp__{old_id}")])?;
     conn.execute(
@@ -1679,10 +1765,10 @@ fn migrate_asset_by_path(
             imported_at, mtime_ms, updated_at, hlc_ts)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,?19,?20,?21,?22,?23,?24)",
         params![
-            new_id, managed_root_id, a.rel_path, a.file_name, a.ext, a.file_size, a.file_hash, effective_phash,
-            a.natural_width, a.natural_height, a.aspect_ratio, a.color_mode, a.bit_depth,
+            new_id, managed_root_id, a.rel_path, a.file_name, a.ext, a.file_size, effective_hash, effective_phash,
+            effective_w, effective_h, effective_ar, effective_color, effective_depth,
             effective_icc, effective_hdr,
-            old_rating, old_note, old_url, old_trashed, old_trashed_at,
+            old.rating, old.note, old.source_url, old.is_trashed, old.trashed_at,
             a.imported_at, a.mtime_ms, ts, hlc,
         ],
     )?;

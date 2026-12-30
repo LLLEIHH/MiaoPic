@@ -540,6 +540,48 @@ pub fn copy_file_to_dir(src: &Path, target_dir: &Path, preferred_name: &str) -> 
     Ok(dest)
 }
 
+/// 单遍流式复制文件到目标目录：同步计算 BLAKE3 并截取前 `header_cap` 字节文件头，消除二次读盘。
+pub(crate) fn copy_file_to_dir_single_pass(
+    src: &Path,
+    target_dir: &Path,
+    preferred_name: &str,
+    header_cap: usize,
+) -> MiaoResult<(PathBuf, u64, String, Vec<u8>)> {
+    static RENAME_LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
+    crate::watcher::suppress_path(target_dir);
+    fs::create_dir_all(target_dir)
+        .map_err(|e| MiaoError::IoPermission(format!("创建目标目录失败: {e}")))?;
+    let tmp_name = format!(".miaopic_copy_{}_{}.part", std::process::id(), super::ids::new_id());
+    let part = target_dir.join(tmp_name);
+    crate::watcher::suppress_path(&part);
+    let (len, hash, header) =
+        crate::import::copy::stream_copy_hash_and_sniff_header(src, &part, header_cap)?;
+    let _guard = RENAME_LOCK.get_or_init(|| parking_lot::Mutex::new(())).lock();
+    for attempt in 0..8u32 {
+        let dest = unique_dest_path(target_dir, preferred_name);
+        crate::watcher::suppress_path(&dest);
+        match fs::rename(&part, &dest) {
+            Ok(()) => return Ok((dest, len, hash, header)),
+            Err(e)
+                if attempt < 7
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2 * u64::from(attempt + 1)));
+                continue;
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(MiaoError::IoPermission(format!("复制文件到目标文件夹失败: {e}")));
+            }
+        }
+    }
+    let _ = fs::remove_file(&part);
+    Err(MiaoError::IoPermission("复制文件到目标文件夹失败：目标重命名并发冲突".into()))
+}
+
 /// 将文件移动到目标目录（优先 rename，跨卷回退 copy + remove）。
 pub fn move_file_to_dir(src: &Path, target_dir: &Path, preferred_name: &str) -> MiaoResult<PathBuf> {
     crate::watcher::suppress_path(target_dir);
@@ -1916,12 +1958,78 @@ pub fn relocate_and_detach_assets_pooled(
     Ok(moved_items.len())
 }
 
-/// 连接池版本：短 RO 拉取已有 `file_size` 候选集 → 锁外仅对体积命中的文件流式哈希（无 200 条截断）→ 短 RO 批量核对重复。
+struct CachedImportPrecheck {
+    created_at: std::time::Instant,
+    plan: crate::import::ImportPlan,
+    hashes_by_path_key: HashMap<String, String>,
+}
+
+const PRECHECK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const PRECHECK_CACHE_MAX_ENTRIES: usize = 4;
+
+fn precheck_cache_key(db_path: &Path, paths: &[String]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(normalize_path_key(db_path).as_bytes());
+    h.update(b"\0");
+    for p in paths {
+        h.update(normalize_path_key(Path::new(p)).as_bytes());
+        h.update(b"\x1f");
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn precheck_plan_cache() -> &'static parking_lot::Mutex<HashMap<String, CachedImportPrecheck>> {
+    static CACHE: std::sync::OnceLock<
+        parking_lot::Mutex<HashMap<String, CachedImportPrecheck>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn store_cached_import_precheck(
+    db_path: &Path,
+    paths: &[String],
+    plan: crate::import::ImportPlan,
+    hashes_by_path_key: HashMap<String, String>,
+) {
+    let key = precheck_cache_key(db_path, paths);
+    let now = std::time::Instant::now();
+    let mut map = precheck_plan_cache().lock();
+    map.retain(|_, v| now.duration_since(v.created_at) < PRECHECK_CACHE_TTL);
+    if map.len() >= PRECHECK_CACHE_MAX_ENTRIES {
+        if let Some(oldest_k) = map
+            .iter()
+            .min_by_key(|(_, v)| v.created_at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_k);
+        }
+    }
+    map.insert(
+        key,
+        CachedImportPrecheck { created_at: now, plan, hashes_by_path_key },
+    );
+}
+
+/// 取出并消费 60 秒内由 `check_indexed_import_dups_pooled` 产出的目录规划与已算哈希，避免导入阶段二次扫盘与二次哈希。
+pub fn take_cached_import_precheck(
+    db_path: &Path,
+    paths: &[String],
+) -> Option<(crate::import::ImportPlan, HashMap<String, String>)> {
+    let key = precheck_cache_key(db_path, paths);
+    let now = std::time::Instant::now();
+    let mut map = precheck_plan_cache().lock();
+    map.retain(|_, v| now.duration_since(v.created_at) < PRECHECK_CACHE_TTL);
+    map.remove(&key).map(|entry| (entry.plan, entry.hashes_by_path_key))
+}
+
+/// 连接池版本：短 RO 拉取已有 `file_size` 候选集 → 锁外受限 Rayon 并发流式哈希（并缓存规划与哈希供后续导入直接复用）→ 短 RO 批量核对重复。
 pub fn check_indexed_import_dups_pooled(
     db_path: &Path,
     paths: &[String],
     target_folder_id: Option<&str>,
 ) -> MiaoResult<IndexedImportDupPlan> {
+    use rayon::prelude::*;
+
     let target_fid = target_folder_id.map(str::trim).filter(|s| !s.is_empty());
     let Some((root_id, root_path, target_dir, target_name, known_sizes)) =
         super::pool::with_ro(db_path, |db| {
@@ -1960,31 +2068,52 @@ pub fn check_indexed_import_dups_pooled(
         });
     }
 
-    // 锁外遍历全部待导入文件：先用 O(1) 体积预筛，仅对体积命中的候选计算 64 KB 流式 BLAKE3
+    // 锁外遍历全部待导入文件：先用 O(1) 体积预筛，再对体积命中的候选受限 Rayon 并发流式 BLAKE3
     let Ok(plan) = crate::import::plan_import(paths) else {
         return Ok(IndexedImportDupPlan::default());
     };
     let root_key = normalize_path_key(&root_path);
     let root_prefix = format!("{root_key}/");
-    let mut hashed_files: Vec<(String, String)> = Vec::new();
-    for f in &plan.files {
-        if f.size == 0 || !known_sizes.contains(&f.size) {
-            continue;
-        }
-        // 已位于本索引库根目录内的文件且未指定外部复制到其他目标目录时走原位索引，不视作跨目录重复
-        let f_key = normalize_path_key(&f.path);
-        if f_key.starts_with(&root_prefix)
-            && (target_fid.is_none() || same_parent_dir(&f.path, &target_dir))
-        {
-            continue;
-        }
-        let Ok((hash, file_size, _)) = crate::media::cache::content_hash_file(&f.path, 0) else {
-            continue;
-        };
-        if file_size > 0 {
-            hashed_files.push((file_name_or(&f.path, ""), hash));
-        }
+    let candidates: Vec<(String, String, PathBuf)> = plan
+        .files
+        .iter()
+        .filter_map(|f| {
+            if f.size == 0 || !known_sizes.contains(&f.size) {
+                return None;
+            }
+            // 已位于本索引库根目录内的文件且未指定外部复制到其他目标目录时走原位索引，不视作跨目录重复
+            let f_key = normalize_path_key(&f.path);
+            if f_key.starts_with(&root_prefix)
+                && (target_fid.is_none() || same_parent_dir(&f.path, &target_dir))
+            {
+                return None;
+            }
+            Some((f_key, file_name_or(&f.path, ""), f.path.clone()))
+        })
+        .collect();
+
+    let hashed_entries: Vec<(String, String, String)> = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        crate::import::run::import_thread_pool().install(|| {
+            candidates
+                .par_iter()
+                .filter_map(|(f_key, fname, path)| {
+                    let (hash, file_size, _) = crate::media::cache::content_hash_file(path, 0).ok()?;
+                    (file_size > 0).then(|| (f_key.clone(), fname.clone(), hash))
+                })
+                .collect()
+        })
+    };
+
+    let mut hashes_by_path_key = HashMap::with_capacity(hashed_entries.len());
+    let mut hashed_files: Vec<(String, String)> = Vec::with_capacity(hashed_entries.len());
+    for (path_key, fname, hash) in hashed_entries {
+        hashes_by_path_key.insert(path_key, hash.clone());
+        hashed_files.push((fname, hash));
     }
+    store_cached_import_precheck(db_path, paths, plan, hashes_by_path_key);
+
     if hashed_files.is_empty() {
         return Ok(IndexedImportDupPlan {
             needs_confirm: false,

@@ -405,6 +405,8 @@ private:
                                    void* userData) noexcept;
     void handleWatchEventOnGui(const QByteArray& payloadJsonUtf8, uint64_t handleId);
     void handleThumbUpgraded(const QString& assetKey, int bucket, const QString& tier);
+    void handleAssetMetaEnriched(const QString& assetKey, int naturalWidth, int naturalHeight,
+                                 const QString& fileHash, bool dimsUpdated);
     void handleShowSubfolderContentsChanged();
     void resolveLockConflict(bool readOnly, bool forceTakeover);
     void closeLocalSessionAfterLostLock();
@@ -466,6 +468,7 @@ private:
     FolderTreeModel m_folderModel;
     QTimer m_idleCheckpointTimer;
     QTimer m_watchRefreshDebounce;
+    QTimer m_enrichRelayoutTimer;
     SafeEventHandle m_watchEventHandle;
     std::shared_ptr<std::atomic<uint64_t>> m_watchEpoch;
     uint64_t m_watchBoundEpoch = 0;

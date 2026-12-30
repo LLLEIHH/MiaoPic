@@ -151,6 +151,11 @@ private:
     QString m_pendingIndexedFolder;
     bool m_pendingIndexedPreserveStructure = false;
     QString m_pendingIndexedExpandFolder;
+    bool m_foldersRefreshed = false;
+    bool m_firstBatchRefreshed = false;
+    qint64 m_lastProgressiveRefreshMs = 0;
+    int m_progressiveRefreshCount = 0;
+    int m_lastRefreshedCreated = 0;
     QVariantList m_ignoredPaths;
     SafeEventHandle m_progressEventHandle;
 };

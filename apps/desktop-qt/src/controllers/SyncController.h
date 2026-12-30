@@ -75,6 +75,7 @@ public:
         m_pendingRemotePull = false;
         m_pendingLocalPush = false;
         m_pendingDiskScan = false;
+        m_pendingDiskScanSilent = true;
         m_lanNotifier.stop();
     }
 
@@ -174,6 +175,7 @@ private:
     [[nodiscard]] QString resolveLanChannelKey() const;
     void onLanRemoteChangeNotified(const QString& senderDeviceId, quint64 seq, int ops);
     void flushPendingSyncIfNeeded();
+    void startNasTwoPhaseSync(bool silentPhase1, bool silentPhase2);
     void syncNowInternal(bool silent, bool scanDisk = true);
     void recordRecentLibrary(const QString& dbPath, const QString& nameHint = QString(),
                              const QString& displayDirOverride = QString(), bool nasShared = false,
@@ -226,6 +228,7 @@ private:
     bool m_pendingRemotePull = false;
     bool m_pendingLocalPush = false;
     bool m_pendingDiskScan = false;
+    bool m_pendingDiskScanSilent = true;
     qint64 m_lastSilentToastMs = 0;
     int m_fallbackPollTicks = 0;
     QVariantMap m_lastReport;
