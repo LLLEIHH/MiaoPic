@@ -9,6 +9,7 @@ members = [
     "crates/miaopic-mcp",
     "crates/miaopic-ffi",
     "crates/miaopic-plugin-sdk",
+    "crates/miaopic-plugin-library-converter",
     "crates/installer",
 ]
 

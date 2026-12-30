@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,10 +15,12 @@ use crate::db::plugin_store::{self, PluginMetaUpsert};
 use crate::db::{pool, Db};
 use crate::error::{MiaoError, MiaoResult};
 
+use super::host::ProgressCallback;
 use super::manifest::PluginManifest;
 use super::protocol::{
-    RpcRequest, RpcResponse, RPC_ERR_INTERNAL, RPC_ERR_INVALID_PARAMS, RPC_ERR_IO,
-    RPC_ERR_METHOD_NOT_FOUND, RPC_ERR_PERMISSION_DENIED, RPC_ERR_READ_ONLY,
+    RpcRequest, RpcResponse, RPC_ERR_CANCELLED, RPC_ERR_INTERNAL, RPC_ERR_INVALID_PARAMS,
+    RPC_ERR_IO, RPC_ERR_METHOD_NOT_FOUND, RPC_ERR_NOT_FOUND, RPC_ERR_PERMISSION_DENIED,
+    RPC_ERR_READ_ONLY,
 };
 use super::{rpc_handlers, rpc_media_export};
 
@@ -35,6 +38,8 @@ pub struct HostRpcContext<'a> {
     pub official: bool,
     /// 宿主已核验用户完成了本次动作的二次覆盖确认（禁止轻信插件进程自报的 `overwriteConfirmed`）
     pub overwrite_confirmed: bool,
+    pub cancel_token: Option<&'a AtomicBool>,
+    pub progress_cb: Option<&'a ProgressCallback>,
     pub mutated_library: Cell<bool>,
     pub mutated_meta: Cell<bool>,
 }
@@ -55,6 +60,8 @@ impl<'a> HostRpcContext<'a> {
             read_only,
             official: false,
             overwrite_confirmed: false,
+            cancel_token: None,
+            progress_cb: None,
             mutated_library: Cell::new(false),
             mutated_meta: Cell::new(false),
         }
@@ -67,6 +74,16 @@ impl<'a> HostRpcContext<'a> {
 
     pub fn with_overwrite_confirmed(mut self, confirmed: bool) -> Self {
         self.overwrite_confirmed = confirmed;
+        self
+    }
+
+    pub fn with_cancel_token(mut self, token: Option<&'a AtomicBool>) -> Self {
+        self.cancel_token = token;
+        self
+    }
+
+    pub fn with_progress_cb(mut self, cb: Option<&'a ProgressCallback>) -> Self {
+        self.progress_cb = cb;
         self
     }
 }
@@ -175,6 +192,8 @@ pub(super) fn miao_err_to_rpc(req_id: u64, err: MiaoError) -> RpcResponse {
     match err {
         MiaoError::InvalidArgs(msg) => RpcResponse::err(req_id, RPC_ERR_INVALID_PARAMS, msg),
         MiaoError::IoPermission(msg) => RpcResponse::err(req_id, RPC_ERR_IO, msg),
+        MiaoError::AssetNotFound(msg) => RpcResponse::err(req_id, RPC_ERR_NOT_FOUND, msg),
+        MiaoError::Cancelled(msg) => RpcResponse::err(req_id, RPC_ERR_CANCELLED, msg),
         other => RpcResponse::err(req_id, RPC_ERR_INTERNAL, other.to_string()),
     }
 }
@@ -245,6 +264,8 @@ pub fn dispatch_host_rpc(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcRespo
         "library.updateAssetMeta" => rpc_handlers::handle_update_asset_meta(ctx, req),
         "library.assignFolders" => rpc_handlers::handle_assign_folders(ctx, req),
         "library.createFolder" => rpc_handlers::handle_create_folder(ctx, req),
+        "library.inspectExternal" => rpc_handlers::handle_inspect_external_library(ctx, req),
+        "library.convertExternal" => rpc_handlers::handle_convert_external_library(ctx, req),
         "meta.setAssetMeta" => rpc_rw(ctx, req, "meta:write", "当前素材库处于只读模式，禁止写入扩展元数据", |ctx, db, p: SetAssetMetaParams| {
             let upserts: Vec<PluginMetaUpsert> = p
                 .entries

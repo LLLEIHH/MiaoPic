@@ -663,6 +663,88 @@ Item {
 
     ImportProgressBar { anchors { left: parent.left; bottom: parent.bottom; leftMargin: 16; bottomMargin: 70 } z: 25 }
 
+    // 插件长耗时任务（如素材库转换）悬浮进度条
+    Item {
+        id: pluginProgressBar
+        visible: PluginController.running && PluginController.progressMessage.length > 0
+        anchors {
+            left: parent.left
+            bottom: parent.bottom
+            leftMargin: 16
+            bottomMargin: ImportController.barVisible ? 168 : 70
+        }
+        z: 25
+        implicitWidth: 360
+        implicitHeight: pluginProgCol.implicitHeight + 20
+
+        GlassSurface {
+            anchors.fill: parent
+            enableBackdropBlur: false
+            tintColor: Theme.bgPopover
+            borderColor: Theme.accentRing
+            cornerRadius: Theme.radiusCard
+            enableShadow: true
+            enableHighlight: true
+            shadowOffsetY: Theme.isDark ? 8.0 : 6.0
+            shadowBlur: Theme.isDark ? 18.0 : 14.0
+        }
+
+        ColumnLayout {
+            id: pluginProgCol
+            anchors.fill: parent
+            anchors.margins: 10
+            spacing: 6
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                MText {
+                    Layout.fillWidth: true
+                    text: PluginController.progressPercent >= 0
+                        ? ("插件任务执行中 · " + Math.round(PluginController.progressPercent) + "%")
+                        : "插件任务执行中…"
+                    color: Theme.textEmphasis
+                    fontSize: Theme.fontSizeSm
+                    fontWeight: Theme.weightEmphasis
+                    tabularNums: true
+                    elideRight: true
+                }
+                MButton {
+                    text: "中止"
+                    compact: true
+                    pill: true
+                    variant: "danger"
+                    onClicked: PluginController.cancelRunningAction()
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 5
+                radius: 3
+                color: Theme.bgTrack
+                clip: true
+                Rectangle {
+                    anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                    width: PluginController.progressPercent >= 0
+                        ? parent.width * (Math.min(100, Math.max(0, PluginController.progressPercent)) / 100.0)
+                        : parent.width * 0.25
+                    radius: 3
+                    color: Theme.accent
+                    Behavior on width { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
+                }
+            }
+
+            MText {
+                Layout.fillWidth: true
+                text: PluginController.progressMessage
+                color: Theme.textSecondary
+                fontSize: Theme.fontSizeXs
+                elideRight: true
+            }
+        }
+    }
+
     // 后台缩略图预生成轻胶囊
     Rectangle {
         visible: MediaLabController.thumbPregenActive && MediaLabController.thumbPregenTotal > 0 && !ImportController.barVisible

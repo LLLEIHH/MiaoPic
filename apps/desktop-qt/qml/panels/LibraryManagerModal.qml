@@ -492,5 +492,18 @@ MModal {
                 }
             }
         }
+        MButton {
+            visible: PluginController.hasEnabledAction("miaopic.library-converter", "convert-library")
+            Layout.fillWidth: true
+            Layout.preferredHeight: 34
+            text: PluginController.running && PluginController.runningPluginId === "miaopic.library-converter"
+                ? "正在转换外部素材库…"
+                : "转换 Eagle / 外部素材库（托管库 / 索引库）…"
+            enabled: !PluginController.running
+            onClicked: {
+                managerModal.closed()
+                PluginController.runAction("miaopic.library-converter", "convert-library", [], ({}), "libraryManager")
+            }
+        }
     }
 }

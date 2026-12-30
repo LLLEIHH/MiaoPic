@@ -160,13 +160,14 @@ pub(crate) fn plugin_list_sync(request_json: &str, db_path: Option<&Path>) -> Mi
 
 #[cfg(test)]
 pub(crate) fn plugin_run_action_sync(db_path: Option<&Path>, request_json: &str) -> MiaoFfiResult {
-    plugin_run_action_with_req_id(0, db_path, request_json)
+    plugin_run_action_with_req_id(0, db_path, request_json, None)
 }
 
 pub(crate) fn plugin_run_action_with_req_id(
     request_id: u64,
     db_path: Option<&Path>,
     request_json: &str,
+    progress_cb: Option<miaopic_core::plugin::ProgressCallback>,
 ) -> MiaoFfiResult {
     let _cancel_guard = PluginCancelGuard(request_id);
     let cancel_token = if request_id != 0 {
@@ -201,7 +202,7 @@ pub(crate) fn plugin_run_action_with_req_id(
         settings: Value::Null,
         extra_options: req.options,
         cancel_token,
-        progress_cb: None,
+        progress_cb,
         log_cb: None,
     };
 

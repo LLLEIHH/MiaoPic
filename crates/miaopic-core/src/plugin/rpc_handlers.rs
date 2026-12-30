@@ -336,3 +336,69 @@ pub(super) fn handle_media_extract_colors(ctx: &HostRpcContext<'_>, req: &RpcReq
             .collect::<Vec<Value>>())
     })
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectExternalLibraryParams {
+    source_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvertExternalLibraryParams {
+    source_path: String,
+    target_kind: String,
+    output_parent_dir: String,
+    #[serde(default)]
+    library_name: Option<String>,
+    #[serde(default)]
+    include_deleted: bool,
+}
+
+pub(super) fn handle_inspect_external_library(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
+    handle_rpc(ctx, req, &["fs:read"], |_ctx, p: InspectExternalLibraryParams| {
+        let src = p.source_path.trim();
+        if src.is_empty() {
+            return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "请先选择要转换的素材库目录"));
+        }
+        crate::library_convert::inspect_external_library(Path::new(src))
+            .map_err(|e| super::rpc_dispatch::miao_err_to_rpc(req.id, e))
+    })
+}
+
+pub(super) fn handle_convert_external_library(ctx: &HostRpcContext<'_>, req: &RpcRequest) -> RpcResponse {
+    run_rpc(req.id, || {
+        require_perm(ctx, req.id, "fs:read")?;
+        require_perm(ctx, req.id, "fs:write")?;
+        require_perm(ctx, req.id, "library:write")?;
+        let p: ConvertExternalLibraryParams = parse_params(req)?;
+        let src = p.source_path.trim();
+        let out_parent = p.output_parent_dir.trim();
+        if src.is_empty() {
+            return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "请先选择要转换的源素材库目录"));
+        }
+        if out_parent.is_empty() {
+            return Err(RpcResponse::err(req.id, RPC_ERR_INVALID_PARAMS, "请先选择转换后的保存路径"));
+        }
+        let target_kind = crate::library_convert::TargetLibraryKind::parse(&p.target_kind)
+            .map_err(|e| super::rpc_dispatch::miao_err_to_rpc(req.id, e))?;
+        let opts = crate::library_convert::LibraryConvertOptions {
+            source_dir: PathBuf::from(src),
+            target_kind,
+            output_parent_dir: PathBuf::from(out_parent),
+            library_name: p.library_name.filter(|s| !s.trim().is_empty()),
+            include_deleted: p.include_deleted,
+        };
+        let progress_closure = |pct: Option<f64>, msg: String| {
+            if let Some(cb) = ctx.progress_cb {
+                cb(pct, msg);
+            }
+        };
+        let progress_opt = ctx
+            .progress_cb
+            .map(|_| &progress_closure as crate::library_convert::ConvertProgressFn<'_>);
+        crate::library_convert::convert_external_library(&opts, ctx.cancel_token, progress_opt)
+            .map_err(|e| super::rpc_dispatch::miao_err_to_rpc(req.id, e))
+    })
+}
+

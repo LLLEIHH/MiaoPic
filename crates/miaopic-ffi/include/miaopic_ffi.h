@@ -1313,6 +1313,15 @@ struct MiaoFfiResult miaopic_plugin_run_action_async(const struct MiaoEngineHand
                                                      MiaoFfiAsyncCallback callback,
                                                      void *user_data);
 
+struct MiaoFfiResult miaopic_plugin_run_action_with_events_async(const struct MiaoEngineHandle *handle,
+                                                                 uint64_t request_id,
+                                                                 const char *db_path,
+                                                                 const char *request_json,
+                                                                 MiaoFfiEventCallback event_cb,
+                                                                 void *event_user_data,
+                                                                 MiaoFfiAsyncCallback callback,
+                                                                 void *user_data);
+
 bool miaopic_plugin_cancel_action(uint64_t request_id);
 
 struct MiaoFfiResult miaopic_plugin_inspect_source_async(const struct MiaoEngineHandle *handle,

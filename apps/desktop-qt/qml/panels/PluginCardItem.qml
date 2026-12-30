@@ -64,6 +64,7 @@ Rectangle {
 
     readonly property string cardIconName: {
         if (pCard.isL3) return "cpu"
+        if (pCard.pid.indexOf("convert") >= 0) return "import"
         if (pCard.pid.indexOf("exif") >= 0 || pCard.pid.indexOf("ai") >= 0) return "smart"
         const rt = String(pluginData.runtime || "")
         if (rt === "python" || rt === "node") return "code"
@@ -268,6 +269,26 @@ Rectangle {
                     Layout.alignment: Qt.AlignRight
                     spacing: 8
 
+                    // 独立全局工具类插件（selection == "none"）直接提供卡片头一键启动，无需先展开抽屉
+                    MButton {
+                        visible: !pCard.isL3 && pCard.pEnabled && pCard.pResolved && !pCard.isThisRunning
+                            && pCard.pActions.length === 1
+                            && String(pCard.pActions[0].selection || "").toLowerCase() === "none"
+                        text: pCard.pActions.length > 0 ? String(pCard.pActions[0].title || "运行") : "运行"
+                        compact: true
+                        variant: "primary"
+                        enabled: !PluginController.running
+                        onClicked: PluginController.runAction(pCard.pid, String(pCard.pActions[0].id), [], ({}), "pluginManager")
+                    }
+
+                    MButton {
+                        visible: pCard.isThisRunning
+                        text: "中止"
+                        compact: true
+                        variant: "danger"
+                        onClicked: PluginController.cancelRunningAction()
+                    }
+
                     // 状态胶囊（明暗双态统一呈现）
                     Rectangle {
                         implicitWidth: stPillTxt.implicitWidth + 14
@@ -314,6 +335,50 @@ Rectangle {
                         rotation: pCard.detailsExpanded ? 180 : 0
                         Behavior on rotation { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutCubic } }
                     }
+                }
+            }
+        }
+
+        // 运行中实时进度条（长耗时任务如整库转换）
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: pCard.isThisRunning && PluginController.progressMessage.length > 0
+            spacing: 5
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                MText {
+                    Layout.fillWidth: true
+                    text: PluginController.progressMessage
+                    color: Theme.textSecondary
+                    fontSize: Theme.fontSizeXs
+                    elideRight: true
+                }
+                MText {
+                    visible: PluginController.progressPercent >= 0
+                    text: Math.round(PluginController.progressPercent) + "%"
+                    color: Theme.accentText
+                    fontSize: Theme.fontSizeXs
+                    fontFamily: Theme.fontMono
+                    tabularNums: true
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 4
+                radius: 2
+                color: Theme.bgTrack
+                clip: true
+                Rectangle {
+                    anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                    width: PluginController.progressPercent >= 0
+                        ? parent.width * (Math.min(100, Math.max(0, PluginController.progressPercent)) / 100.0)
+                        : parent.width * 0.25
+                    radius: 2
+                    color: Theme.accent
+                    Behavior on width { NumberAnimation { duration: Theme.animInstant; easing.type: Easing.OutCubic } }
                 }
             }
         }

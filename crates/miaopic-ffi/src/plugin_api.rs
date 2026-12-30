@@ -1,14 +1,16 @@
 //! Sidecar 插件体系异步 C ABI 导出入口（发现 / 执行与取消 / 导入与预检 / 卸载 / 设置 / 清理）。
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CString};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::error::{MiaoFfiErrorCode, MiaoFfiResult};
-use crate::ffi_util::{dispatch_db_str, ffi_try, opt_path, req_cstr};
+use crate::ffi_util::{dispatch_db_str, ffi_try, opt_path, req_cstr, SendPtr};
 use crate::library_api::dispatch_blocking_async;
 use crate::ping::MiaoFfiAsyncCallback;
 use crate::plugin_mgmt_ops;
 use crate::plugin_ops;
-use crate::runtime::MiaoEngineHandle;
+use crate::runtime::{MiaoEngineHandle, MiaoFfiEventCallback};
 
 #[no_mangle]
 pub unsafe extern "C" fn miaopic_plugin_list_async(
@@ -30,7 +32,56 @@ pub unsafe extern "C" fn miaopic_plugin_run_action_async(
         let (db, req) = (opt_path(db_path, "db_path")?, req_cstr(request_json, "request_json")?);
         let _ = plugin_ops::preregister_plugin_cancel(request_id);
         let res = dispatch_blocking_async(handle, request_id, callback, user_data, move || {
-            plugin_ops::plugin_run_action_with_req_id(request_id, db.as_deref(), &req)
+            plugin_ops::plugin_run_action_with_req_id(request_id, db.as_deref(), &req, None)
+        });
+        if res.code != MiaoFfiErrorCode::Ok {
+            plugin_ops::unregister_plugin_cancel(request_id);
+        }
+        Ok(res)
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn miaopic_plugin_run_action_with_events_async(
+    handle: *const MiaoEngineHandle,
+    request_id: u64,
+    db_path: *const c_char,
+    request_json: *const c_char,
+    event_cb: MiaoFfiEventCallback,
+    event_user_data: *mut c_void,
+    callback: MiaoFfiAsyncCallback,
+    user_data: *mut c_void,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let engine = MiaoEngineHandle::lookup(handle)?;
+        let (db, req) = (opt_path(db_path, "db_path")?, req_cstr(request_json, "request_json")?);
+        let shutting_down = engine.shutting_down_flag();
+        let ev_ud = SendPtr::new(event_user_data);
+        let progress_cb: Option<miaopic_core::plugin::ProgressCallback> = event_cb.map(|cb| {
+            let cb_fn: miaopic_core::plugin::ProgressCallback = Arc::new(move |pct, msg| {
+                if shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                let payload = serde_json::json!({
+                    "requestId": request_id,
+                    "percent": pct,
+                    "message": msg,
+                });
+                if let Ok(json_s) = serde_json::to_string(&payload) {
+                    if let (Ok(ev_c), Ok(json_c)) =
+                        (CString::new("plugin:progress"), CString::new(json_s))
+                    {
+                        cb(ev_c.as_ptr(), json_c.as_ptr(), ev_ud.as_ptr());
+                    }
+                }
+            });
+            cb_fn
+        });
+
+        let _ = plugin_ops::preregister_plugin_cancel(request_id);
+        let res = dispatch_blocking_async(handle, request_id, callback, user_data, move || {
+            plugin_ops::plugin_run_action_with_req_id(request_id, db.as_deref(), &req, progress_cb)
         });
         if res.code != MiaoFfiErrorCode::Ok {
             plugin_ops::unregister_plugin_cancel(request_id);

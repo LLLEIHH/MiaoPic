@@ -1,5 +1,6 @@
 #include <QDir>
 #include <QFile>
+#include <QProcess>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -360,6 +361,215 @@ private slots:
             QCOMPARE(uninstSpy.at(0).at(1).toBool(), true);
             QVERIFY(!QDir(QDir(userDir).filePath(QStringLiteral("demo.resolution-tagger"))).exists());
         }
+
+        library.shutdown();
+        engine.shutdown();
+    }
+
+    void standaloneLibraryConverterMpluginEndToEnd() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString initialDb = QDir(tmp.path()).filePath(QStringLiteral("init_lib/library.db"));
+        qputenv("MIAOPIC_LIBRARY_DB", initialDb.toUtf8());
+
+        // 1. 构造含 2 级嵌套目录与一图双文件夹引用的 Eagle .library
+        const QString eagleDir = QDir(tmp.path()).filePath(QStringLiteral("DemoRef.library"));
+        const QString infoDir = QDir(eagleDir).filePath(QStringLiteral("images/E_ITEM1.info"));
+        QVERIFY(QDir().mkpath(infoDir));
+
+        const QString fixturePng = findFixture(QStringLiteral("test-fixtures/test.png"));
+        QVERIFY(!fixturePng.isEmpty());
+        QVERIFY(QFile::copy(fixturePng, QDir(infoDir).filePath(QStringLiteral("角色主图.png"))));
+        const qint64 imgSize = QFileInfo(QDir(infoDir).filePath(QStringLiteral("角色主图.png"))).size();
+
+        {
+            QFile rootMeta(QDir(eagleDir).filePath(QStringLiteral("metadata.json")));
+            QVERIFY(rootMeta.open(QIODevice::WriteOnly));
+            rootMeta.write(R"({
+                "applicationVersion": "4.0.0",
+                "folders": [
+                    {
+                        "id": "EF_A",
+                        "name": "场景",
+                        "children": [
+                            { "id": "EF_B", "name": "夜景", "children": [] }
+                        ]
+                    },
+                    { "id": "EF_C", "name": "精选", "children": [] }
+                ]
+            })");
+        }
+        {
+            QFile itemMeta(QDir(infoDir).filePath(QStringLiteral("metadata.json")));
+            QVERIFY(itemMeta.open(QIODevice::WriteOnly));
+            const QByteArray payload = QStringLiteral(
+                R"({"id":"E_ITEM1","name":"角色主图","ext":"png","size":%1,"width":16,"height":16,"star":4,"isDeleted":false,"tags":["测试"],"folders":["EF_B","EF_C"]})")
+                                           .arg(imgSize)
+                                           .toUtf8();
+            itemMeta.write(payload);
+        }
+
+        // 2. 组装独立的 .mplugin 插件目录并打包为 .mplugin 压缩包，走真实导入安装链路
+        const QString pluginManifest =
+            findFixture(QStringLiteral("plugins/miaopic.library-converter/manifest.json"));
+        QVERIFY2(!pluginManifest.isEmpty(), "未找到独立插件源码 plugins/miaopic.library-converter");
+        const QString repoRoot =
+            QDir(QFileInfo(pluginManifest).absolutePath()).filePath(QStringLiteral("../.."));
+        QString converterBin;
+        for (const QString& cand : {
+                 QDir(repoRoot).filePath(QStringLiteral("target/debug/miaopic-plugin-library-converter")),
+                 QDir(repoRoot).filePath(QStringLiteral("target/debug/miaopic-plugin-library-converter.exe")),
+                 QDir(repoRoot).filePath(QStringLiteral("target/release/miaopic-plugin-library-converter")),
+                 QDir(repoRoot).filePath(QStringLiteral("target/release/miaopic-plugin-library-converter.exe")),
+             }) {
+            if (QFileInfo::exists(cand)) {
+                converterBin = cand;
+                break;
+            }
+        }
+        QVERIFY2(!converterBin.isEmpty(), "未找到已编译的 miaopic-plugin-library-converter 二进制");
+
+        const QString stageDir = QDir(tmp.path()).filePath(QStringLiteral("pkg-stage"));
+        QVERIFY(QDir().mkpath(QDir(stageDir).filePath(QStringLiteral("bin"))));
+        QVERIFY(QFile::copy(pluginManifest, QDir(stageDir).filePath(QStringLiteral("manifest.json"))));
+        const QString binName = QFileInfo(converterBin).fileName();
+        const QString stagedBin = QDir(stageDir).filePath(QStringLiteral("bin/") + binName);
+        QVERIFY(QFile::copy(converterBin, stagedBin));
+        QFile::setPermissions(stagedBin, QFile::permissions(converterBin) | QFileDevice::ExeOwner |
+                                             QFileDevice::ExeGroup | QFileDevice::ExeOther);
+
+        const QString mpluginPath =
+            QDir(tmp.path()).filePath(QStringLiteral("miaopic.library-converter-v1.0.0.mplugin"));
+        const QString cliScript = QDir(repoRoot).filePath(QStringLiteral("sdk/tools/miaopic_plugin_cli.py"));
+        QString importSource = stageDir;
+        if (QFileInfo::exists(cliScript)) {
+            QProcess packer;
+            packer.start(QStringLiteral("python3"),
+                         {cliScript, QStringLiteral("pack"), stageDir, QStringLiteral("--output"), mpluginPath});
+            if (packer.waitForFinished(10000) && packer.exitCode() == 0 && QFileInfo::exists(mpluginPath)) {
+                importSource = mpluginPath;
+            }
+        }
+
+        // 3. 启动宿主控制器并通过「导入插件包」安装独立 .mplugin
+        miaopic::AppShellController shell(nullptr);
+        shell.initialize(tmp.filePath(QStringLiteral("cfg")));
+        miaopic::EngineController engine(nullptr);
+        QVERIFY(engine.initialize());
+        miaopic::MediaRegistry registry(nullptr);
+        registry.setCacheRoot(QDir(tmp.path()).filePath(QStringLiteral("cache")));
+        miaopic::LibraryController library(nullptr);
+        library.initialize(&engine, &registry, &shell, tmp.filePath(QStringLiteral("cfg")), false);
+        library.openLibrary(initialDb, false, false);
+        QTRY_VERIFY_WITH_TIMEOUT(library.libraryOpen(), 5000);
+
+        miaopic::OrganizeController organize(nullptr);
+        organize.initialize(&engine, &library, &shell);
+        miaopic::PluginController plugins(nullptr);
+        plugins.initialize(&engine, &library, &organize, &shell, tmp.filePath(QStringLiteral("cfg")));
+
+        const QString emptyOfficial = QDir(tmp.path()).filePath(QStringLiteral("empty-official"));
+        const QString userPluginsDir = QDir(tmp.path()).filePath(QStringLiteral("user-plugins"));
+        QVERIFY(QDir().mkpath(emptyOfficial));
+        QVERIFY(QDir().mkpath(userPluginsDir));
+        plugins.setSearchDirs({emptyOfficial}, {userPluginsDir}, {});
+
+        QSignalSpy inspectSpy(&plugins, &miaopic::PluginController::pluginInspectCompleted);
+        plugins.inspectPluginSource(importSource);
+        QTRY_COMPARE_WITH_TIMEOUT(inspectSpy.count(), 1, 5000);
+        QVERIFY2(inspectSpy.at(0).at(0).toBool(), qPrintable(inspectSpy.at(0).at(2).toString()));
+        const QVariantMap preview = inspectSpy.at(0).at(1).toMap();
+        QCOMPARE(preview.value(QStringLiteral("conflictsOfficial")).toBool(), false);
+        QCOMPARE(preview.value(QStringLiteral("entryExistsInSource")).toBool(), true);
+
+        QSignalSpy importSpy(&plugins, &miaopic::PluginController::pluginImportCompleted);
+        plugins.importPlugin(importSource, true);
+        QTRY_COMPARE_WITH_TIMEOUT(importSpy.count(), 1, 5000);
+        QVERIFY2(importSpy.at(0).at(0).toBool(), qPrintable(importSpy.at(0).at(2).toString()));
+        QCOMPARE(importSpy.at(0).at(1).toMap().value(QStringLiteral("entryResolved")).toBool(), true);
+
+        QTRY_VERIFY_WITH_TIMEOUT(
+            plugins.hasEnabledAction(QStringLiteral("miaopic.library-converter"),
+                                     QStringLiteral("convert-library")),
+            5000);
+
+        // 4. 通过已导入的独立插件将 Eagle 转为「索引库」，验证目录层级与一图双文件夹引用
+        const QString indexedSaveDir = QDir(tmp.path()).filePath(QStringLiteral("save_indexed"));
+        QVERIFY(QDir().mkpath(indexedSaveDir));
+        QSignalSpy doneSpy(&plugins, &miaopic::PluginController::actionCompleted);
+        QSignalSpy openSpy(&plugins, &miaopic::PluginController::openLibraryRequested);
+        plugins.runAction(QStringLiteral("miaopic.library-converter"),
+                          QStringLiteral("convert-library"), {},
+                          QVariantMap{
+                              {QStringLiteral("sourceLibraryDir"), eagleDir},
+                              {QStringLiteral("targetKind"), QStringLiteral("indexed")},
+                              {QStringLiteral("outputParentDir"), indexedSaveDir},
+                              {QStringLiteral("openAfterConvert"), true},
+                          },
+                          QStringLiteral("pluginManager"));
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, 15000);
+        QVERIFY2(doneSpy.at(0).at(2).toBool(), qPrintable(doneSpy.at(0).at(3).toString()));
+        QCOMPARE(openSpy.count(), 1);
+
+        const QString convertedIndexedDb = openSpy.at(0).at(0).toString();
+        QVERIFY(QFileInfo::exists(convertedIndexedDb));
+        const QString convertedIndexedRoot = QFileInfo(convertedIndexedDb).absolutePath();
+        QVERIFY(QFileInfo::exists(QDir(convertedIndexedRoot).filePath(QStringLiteral("场景/夜景/角色主图.png"))));
+        QVERIFY(!QFileInfo::exists(QDir(convertedIndexedRoot).filePath(QStringLiteral("精选/角色主图.png"))));
+
+        library.openLibrary(convertedIndexedDb, false, false);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            library.libraryOpen() && library.currentDbPath().endsWith(QStringLiteral("DemoRef/library.db")),
+            5000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.libraryKind(), QStringLiteral("indexed"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 1, 5000);
+        QCOMPARE(library.flatFolders().size(), 3);
+
+        QString nightFid;
+        QString pickedFid;
+        for (const QVariant& fv : library.flatFolders()) {
+            const QVariantMap fm = fv.toMap();
+            if (fm.value(QStringLiteral("name")).toString() == QStringLiteral("夜景")) {
+                nightFid = fm.value(QStringLiteral("id")).toString();
+            } else if (fm.value(QStringLiteral("name")).toString() == QStringLiteral("精选")) {
+                pickedFid = fm.value(QStringLiteral("id")).toString();
+            }
+        }
+        QVERIFY(!nightFid.isEmpty());
+        QVERIFY(!pickedFid.isEmpty());
+        library.selectSection(QStringLiteral("folder"), nightFid);
+        QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 1, 5000);
+        library.selectSection(QStringLiteral("folder"), pickedFid);
+        QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 1, 5000);
+
+        // 5. 再转为「托管库」并验证
+        const QString managedSaveDir = QDir(tmp.path()).filePath(QStringLiteral("save_managed"));
+        QVERIFY(QDir().mkpath(managedSaveDir));
+        plugins.runAction(QStringLiteral("miaopic.library-converter"),
+                          QStringLiteral("convert-library"), {},
+                          QVariantMap{
+                              {QStringLiteral("sourceLibraryDir"), eagleDir},
+                              {QStringLiteral("targetKind"), QStringLiteral("managed")},
+                              {QStringLiteral("outputParentDir"), managedSaveDir},
+                              {QStringLiteral("openAfterConvert"), true},
+                          },
+                          QStringLiteral("pluginManager"));
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 2, 15000);
+        QVERIFY2(doneSpy.at(1).at(2).toBool(), qPrintable(doneSpy.at(1).at(3).toString()));
+        QCOMPARE(openSpy.count(), 2);
+
+        const QString convertedManagedDb = openSpy.at(1).at(0).toString();
+        library.openLibrary(convertedManagedDb, false, false);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            library.libraryOpen() && library.libraryKind() == QStringLiteral("managed"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 1, 5000);
+        QCOMPARE(library.flatFolders().size(), 3);
+
+        // 6. 验证独立插件可正常卸载
+        QSignalSpy uninstSpy(&plugins, &miaopic::PluginController::pluginUninstallCompleted);
+        plugins.uninstallPlugin(QStringLiteral("miaopic.library-converter"), true);
+        QTRY_COMPARE_WITH_TIMEOUT(uninstSpy.count(), 1, 5000);
+        QCOMPARE(uninstSpy.at(0).at(1).toBool(), true);
 
         library.shutdown();
         engine.shutdown();

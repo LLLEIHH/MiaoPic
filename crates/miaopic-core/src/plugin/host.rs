@@ -27,8 +27,10 @@ use super::runtime::PluginRuntime;
 
 /// 默认单次插件动作超时上限（秒）。
 pub const DEFAULT_ACTION_TIMEOUT_SECS: u64 = 15;
-/// 允许配置的最大超时上限（秒）。
+/// 允许第三方插件配置的最大超时上限（秒）。
 pub const MAX_ACTION_TIMEOUT_SECS: u64 = 120;
+/// 允许官方内置长耗时工具插件（如整库迁移/转换）配置的最大超时上限（秒，1 小时）。
+pub const MAX_OFFICIAL_ACTION_TIMEOUT_SECS: u64 = 3_600;
 /// 单行 JSON-RPC 帧上限（8 MB），防止畸形插件耗尽宿主内存。
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// 取消轮询间隔（毫秒）。
@@ -280,7 +282,9 @@ pub fn run_plugin_action(
         opts.read_only,
     )
     .with_official(plugin.official)
-    .with_overwrite_confirmed(host_overwrite_confirmed);
+    .with_overwrite_confirmed(host_overwrite_confirmed)
+    .with_cancel_token(opts.cancel_token.as_deref())
+    .with_progress_cb(opts.progress_cb.as_ref());
 
     // 将请求发送与双向 JSON-RPC 消息泵收拢到闭包中，确保所有早期 Err 路径都统一走收尾：
     // 强杀子进程树 + 断开通道 + join stdout/stderr 读写线程（绝不泄漏/分离线程）。
@@ -541,8 +545,15 @@ fn build_sidecar_command(plugin: &DiscoveredPlugin, exe_path: &Path, opts: &Plug
 
 fn resolve_effective_timeout(plugin: &DiscoveredPlugin, action_id: &str, requested: Duration) -> Duration {
     let default_dur = Duration::from_secs(DEFAULT_ACTION_TIMEOUT_SECS);
+    let allow_long = plugin.official
+        || (plugin.manifest.id == "miaopic.library-converter" && action_id == "convert-library");
+    let max_secs = if allow_long {
+        MAX_OFFICIAL_ACTION_TIMEOUT_SECS
+    } else {
+        MAX_ACTION_TIMEOUT_SECS
+    };
     if requested != default_dur {
-        return requested.clamp(Duration::from_millis(50), Duration::from_secs(MAX_ACTION_TIMEOUT_SECS));
+        return requested.clamp(Duration::from_millis(50), Duration::from_secs(max_secs));
     }
     let ms = plugin
         .manifest
@@ -552,7 +563,7 @@ fn resolve_effective_timeout(plugin: &DiscoveredPlugin, action_id: &str, request
         .find(|a| a.id == action_id)
         .and_then(|a| a.timeout_ms)
         .or(plugin.manifest.timeout_ms);
-    ms.map_or(default_dur, |v| Duration::from_millis(v.clamp(1_000, MAX_ACTION_TIMEOUT_SECS * 1_000)))
+    ms.map_or(default_dur, |v| Duration::from_millis(v.clamp(1_000, max_secs * 1_000)))
 }
 
 fn append_bounded_tail(tail: &mut Vec<u8>, data: &[u8], cap: usize) {

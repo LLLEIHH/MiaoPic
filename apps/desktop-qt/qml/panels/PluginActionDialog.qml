@@ -21,16 +21,18 @@ MModal {
     property bool confirmStep: false
     property string validationError: ""
     property string activePickerKey: ""
+    property string activePickerTitle: "选择目标文件夹"
 
     readonly property var inputDefs: (actionMeta && actionMeta.inputs) ? actionMeta.inputs : []
     readonly property var confirmRule: (actionMeta && actionMeta.confirmWhen) ? actionMeta.confirmWhen : null
     readonly property int assetCount: assetIds ? assetIds.length : 0
+    readonly property bool isStandaloneAction: String((actionMeta && actionMeta.selection) || "").toLowerCase() === "none"
     readonly property bool needsConfirm: matchesConfirmRule(dlgRoot.formVersion)
 
     title: dlgRoot.confirmStep && dlgRoot.confirmRule && dlgRoot.confirmRule.title
         ? String(dlgRoot.confirmRule.title)
         : (actionMeta && actionMeta.title ? String(actionMeta.title) : "插件参数设置")
-    dialogWidth: 560
+    dialogWidth: 580
 
     function openForRequest(pid: string, aid: string, meta: var, ids: var, pl: string, settings: var): void {
         dlgRoot.pluginId = pid; dlgRoot.actionId = aid
@@ -133,7 +135,7 @@ MModal {
 
     FolderDialog {
         id: folderPicker
-        title: "选择输出目标文件夹"
+        title: dlgRoot.activePickerTitle
         onAccepted: {
             const p = PluginController.urlToLocalPath(selectedFolder)
             if (p.length > 0 && dlgRoot.activePickerKey.length > 0) dlgRoot.setFieldValue(dlgRoot.activePickerKey, p)
@@ -158,7 +160,12 @@ MModal {
 
         RowLayout {
             Layout.fillWidth: true; spacing: 8
-            MPill { label: "已选 " + dlgRoot.assetCount + " 张图片"; active: true }
+            MPill {
+                label: dlgRoot.isStandaloneAction
+                    ? (dlgRoot.actionId === "convert-library" ? "素材库转换" : "全局工具")
+                    : ("已选 " + dlgRoot.assetCount + " 张图片")
+                active: true
+            }
             MText {
                 Layout.fillWidth: true
                 text: dlgRoot.actionMeta && dlgRoot.actionMeta.description ? String(dlgRoot.actionMeta.description) : ""
@@ -171,7 +178,7 @@ MModal {
         Flickable {
             id: formFlick
             Layout.fillWidth: true
-            Layout.preferredHeight: Math.min(400, formCol.implicitHeight)
+            Layout.preferredHeight: Math.min(460, formCol.implicitHeight)
             contentWidth: width; contentHeight: formCol.implicitHeight
             clip: true; boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: MScrollBar {}
@@ -276,19 +283,32 @@ MModal {
                         RowLayout {
                             visible: fieldItem.fType === "folder" || fieldItem.fType === "saveFile"
                             Layout.fillWidth: true; spacing: 6
-                            Rectangle {
-                                Layout.fillWidth: true; implicitHeight: 30; radius: Theme.radiusSm
-                                color: Theme.bgInputFocus; border.width: 1; border.color: Theme.borderSubtle
-                                MText {
-                                    anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
-                                    text: String(fieldItem.curVal || "").length > 0 ? String(fieldItem.curVal)
-                                        : (dlgRoot.assetCount === 1 && fieldItem.fType === "saveFile" ? "选择保存路径..." : "选择输出目录...")
-                                    color: String(fieldItem.curVal || "").length > 0 ? Theme.textPrimary : Theme.textMuted
-                                    fontSize: Theme.fontSizeXs; elideRight: true
+                            MTextField {
+                                id: pathInput
+                                Layout.fillWidth: true
+                                fieldHeight: 30
+                                bgColor: Theme.bgInputFocus
+                                fontSize: Theme.fontSizeXs
+                                monospace: true
+                                placeholder: (dlgRoot.assetCount === 1 && fieldItem.fType === "saveFile")
+                                    ? "选择或输入保存路径..."
+                                    : ("请选择「" + String(fieldItem.modelData.title) + "」...")
+                                text: fieldItem.curVal !== undefined ? String(fieldItem.curVal) : ""
+                                onEdited: (txt) => dlgRoot.setFieldValue(fieldItem.fKey, txt)
+                            }
+                            MButton {
+                                visible: fieldItem.fType === "saveFile" && dlgRoot.assetCount === 1
+                                compact: true; text: "选文件…"
+                                onClicked: { dlgRoot.activePickerKey = fieldItem.fKey; saveFilePicker.open() }
+                            }
+                            MButton {
+                                compact: true; text: "选目录…"
+                                onClicked: {
+                                    dlgRoot.activePickerKey = fieldItem.fKey
+                                    dlgRoot.activePickerTitle = String(fieldItem.modelData.title || "选择文件夹")
+                                    folderPicker.open()
                                 }
                             }
-                            MButton { visible: fieldItem.fType === "saveFile" && dlgRoot.assetCount === 1; compact: true; text: "选文件..."; onClicked: { dlgRoot.activePickerKey = fieldItem.fKey; saveFilePicker.open() } }
-                            MButton { compact: true; text: "选目录..."; onClicked: { dlgRoot.activePickerKey = fieldItem.fKey; folderPicker.open() } }
                         }
                     }
                 }
@@ -307,7 +327,7 @@ MModal {
             Item { Layout.fillWidth: true }
             MButton { text: "取消"; variant: "ghost"; onClicked: dlgRoot.open = false }
             MButton {
-                text: dlgRoot.needsConfirm ? "下一步" : "开始执行"
+                text: dlgRoot.needsConfirm ? "下一步" : (dlgRoot.actionId === "convert-library" ? "开始转换" : "开始执行")
                 variant: dlgRoot.needsConfirm ? "danger" : "primary"
                 onClicked: dlgRoot.handlePrimaryClick()
             }

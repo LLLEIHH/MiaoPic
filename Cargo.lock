@@ -1691,6 +1691,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "miaopic-plugin-library-converter"
+version = "1.0.1"
+dependencies = [
+ "miaopic-plugin-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "miaopic-plugin-sdk"
 version = "1.0.1"
 dependencies = [

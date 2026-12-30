@@ -47,6 +47,7 @@ pub struct ZipEntryInfo {
     pub compressed_size: u64,
     pub uncompressed_size: u64,
     pub local_header_offset: u64,
+    pub unix_mode: u32,
 }
 
 /// 内存中的安全 ZIP 归档视图。
@@ -134,6 +135,7 @@ impl SafeZipArchive {
                     compressed_size: comp_size,
                     uncompressed_size: uncomp_size,
                     local_header_offset: local_offset,
+                    unix_mode: (ext_attrs >> 16) & 0o777,
                 });
             }
             cursor = next_cursor;
@@ -234,6 +236,11 @@ impl SafeZipArchive {
             ensure_zip!(total_bytes <= MAX_ZIP_UNCOMPRESSED_BYTES, "解压总体积超过 128 MB 上限");
             fs::write(&target, &content)
                 .map_err(|e| MiaoError::Unknown(format!("写入插件文件失败: {e}")))?;
+            #[cfg(unix)]
+            if (entry.unix_mode & 0o111) != 0 {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+            }
             files_written += 1;
         }
         Ok((files_written, total_bytes))

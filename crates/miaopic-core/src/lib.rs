@@ -30,6 +30,7 @@ pub mod error;
 pub mod import;
 pub mod ingest_meta;
 pub mod layout;
+pub mod library_convert;
 pub mod media;
 pub mod pack;
 pub mod plugin;

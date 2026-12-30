@@ -14,6 +14,7 @@
 
 #include <cstdint>
 
+#include "bridge/SafeCallbackRegistry.h"
 #include "controllers/ControllerCommon.h"
 
 namespace miaopic {
@@ -41,12 +42,14 @@ class PluginController : public QObject {
     Q_PROPERTY(QVariantMap l3CodecStatus READ l3CodecStatus NOTIFY l3CodecStatusChanged)
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
     Q_PROPERTY(QString runningPluginId READ runningPluginId NOTIFY runningChanged)
+    Q_PROPERTY(double progressPercent READ progressPercent NOTIFY progressChanged)
+    Q_PROPERTY(QString progressMessage READ progressMessage NOTIFY progressChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
     Q_PROPERTY(QString lastSummary READ lastSummary NOTIFY lastSummaryChanged)
 
 public:
     explicit PluginController(QObject* parent);
-    ~PluginController() override = default;
+    ~PluginController() override;
 
     MIAOPIC_QML_SINGLETON(PluginController);
 
@@ -65,6 +68,7 @@ public:
                                const QStringList& assetIds,
                                const QVariantMap& options = QVariantMap(),
                                const QString& placement = QString());
+    Q_INVOKABLE bool hasEnabledAction(const QString& pluginId, const QString& actionId) const;
     Q_INVOKABLE void cancelRunningAction();
     Q_INVOKABLE void setPluginEnabled(const QString& pluginId, bool enabled);
     void refreshL3Codecs();
@@ -98,6 +102,8 @@ public:
     [[nodiscard]] QVariantMap l3CodecStatus() const { return m_l3CodecStatus; }
     [[nodiscard]] bool running() const noexcept { return m_running; }
     [[nodiscard]] QString runningPluginId() const { return m_runningPluginId; }
+    [[nodiscard]] double progressPercent() const noexcept { return m_progressPercent; }
+    [[nodiscard]] QString progressMessage() const { return m_progressMessage; }
     [[nodiscard]] bool importing() const noexcept { return m_importing; }
     [[nodiscard]] QString lastSummary() const { return m_lastSummary; }
     [[nodiscard]] QString officialPluginsDir() const { return m_officialPluginsDir; }
@@ -107,6 +113,7 @@ signals:
     void activeAssetMetaChanged();
     void l3CodecStatusChanged();
     void runningChanged();
+    void progressChanged();
     void importingChanged();
     void lastSummaryChanged();
     void actionCompleted(const QString& pluginId, const QString& actionId, bool ok,
@@ -114,11 +121,16 @@ signals:
     void actionInputRequested(const QString& pluginId, const QString& actionId,
                               const QVariantMap& actionMeta, const QStringList& assetIds,
                               const QString& placement, const QVariantMap& pluginSettings);
+    void openLibraryRequested(const QString& dbPath);
     void pluginInspectCompleted(bool ok, const QVariantMap& preview, const QString& error);
     void pluginImportCompleted(bool ok, const QVariantMap& report, const QString& error);
     void pluginUninstallCompleted(const QString& pluginId, bool ok, const QString& message);
 
 private:
+    static void onProgressEventStatic(const char* eventType, const char* payloadJson,
+                                      void* userData) noexcept;
+    void handleProgressOnGui(const QByteArray& payloadJsonUtf8);
+    void resetProgress();
     void resolveDefaultDirs();
     [[nodiscard]] QString pluginStateFilePath() const { return m_stateFilePath; }
     void refreshPluginsInternal(bool includeL3);
@@ -173,10 +185,13 @@ private:
     QVector<QPair<uint64_t, QString>> m_runningRequests;
     bool m_running = false;
     QString m_runningPluginId;
+    double m_progressPercent = -1.0;
+    QString m_progressMessage;
     int m_importOpCount = 0;
     int m_uninstallOpCount = 0;
     bool m_importing = false;
     QString m_lastSummary;
+    SafeEventHandle m_progressEventHandle;
 };
 
 }  // namespace miaopic

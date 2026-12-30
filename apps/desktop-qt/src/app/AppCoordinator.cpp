@@ -157,6 +157,12 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
             m_boardController.flushDirtyPatchSync();
         }
     });
+    connect(&m_pluginController, &PluginController::openLibraryRequested, this,
+            [this](const QString& dbPath) {
+                if (!dbPath.trimmed().isEmpty()) {
+                    m_syncController.switchLibrary(dbPath);
+                }
+            });
     connect(&m_libraryController, &LibraryController::libraryStateChanged, this,
             &AppCoordinator::syncThumbConfig);
     connect(&m_libraryController, &LibraryController::filterChanged, this, [this]() {

@@ -66,18 +66,69 @@ void PluginController::removeRunningRequest(uint64_t reqId) {
     m_runningRequests.removeIf([reqId](const QPair<uint64_t, QString>& p) { return p.first == reqId; });
     if (m_runningRequests.isEmpty()) {
         setRunning(false);
+        resetProgress();
     } else {
         setRunning(true, m_runningRequests.last().second);
     }
 }
 
+void PluginController::resetProgress() {
+    if (m_progressPercent < 0.0 && m_progressMessage.isEmpty()) return;
+    m_progressPercent = -1.0;
+    m_progressMessage.clear();
+    emit progressChanged();
+}
+
+void PluginController::onProgressEventStatic(const char* eventType, const char* payloadJson,
+                                             void* userData) noexcept {
+    try {
+        if (eventType == nullptr || payloadJson == nullptr || userData == nullptr) return;
+        if (QString::fromUtf8(eventType) != QStringLiteral("plugin:progress")) return;
+        const QByteArray payload(payloadJson);
+        SafeEventHandle::postToGui<PluginController>(
+            userData, [payload](PluginController* self) { self->handleProgressOnGui(payload); });
+    } catch (...) {
+        // 严禁 C++ 异常跨越 extern "C" 回调边界
+    }
+}
+
+void PluginController::handleProgressOnGui(const QByteArray& payloadJsonUtf8) {
+    if (!m_running) return;
+    const QJsonObject obj = JsonUtil::parseObject(payloadJsonUtf8);
+    const QJsonValue pctVal = obj.value(QStringLiteral("percent"));
+    const double nextPct = pctVal.isDouble() ? std::clamp(pctVal.toDouble(), 0.0, 100.0) : -1.0;
+    const QString nextMsg = obj.value(QStringLiteral("message")).toString();
+    if (nextPct == m_progressPercent && nextMsg == m_progressMessage) return;
+    m_progressPercent = nextPct;
+    m_progressMessage = nextMsg;
+    emit progressChanged();
+}
+
+bool PluginController::hasEnabledAction(const QString& pluginId, const QString& actionId) const {
+    if (pluginId.isEmpty() || actionId.isEmpty() || m_disabledIds.contains(pluginId)) return false;
+    for (const QVariant& pv : m_plugins) {
+        const QVariantMap p = pv.toMap();
+        if (p.value(QStringLiteral("id")).toString() != pluginId) continue;
+        if (!p.value(QStringLiteral("enabled"), true).toBool() ||
+            !p.value(QStringLiteral("entryResolved"), false).toBool()) {
+            return false;
+        }
+        for (const QVariant& av : p.value(QStringLiteral("actions")).toList()) {
+            if (av.toMap().value(QStringLiteral("id")).toString() == actionId) return true;
+        }
+    }
+    return false;
+}
+
 void PluginController::cancelAllRunningActionsSilent() {
     if (m_runningRequests.isEmpty()) {
         setRunning(false);
+        resetProgress();
         return;
     }
     const auto active = std::exchange(m_runningRequests, {});
     setRunning(false);
+    resetProgress();
     for (const auto& [reqId, pid] : active) {
         Q_UNUSED(pid);
         if (reqId != 0) miaopic_plugin_cancel_action(reqId);
@@ -90,7 +141,11 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
     if (m_engine == nullptr || !m_engine->ready() || pluginId.isEmpty() || actionId.isEmpty()) {
         return;
     }
-    if (m_library != nullptr && m_library->readOnly()) {
+    QVariantMap pluginSettings;
+    const QVariantMap actMeta = findActionMeta(pluginId, actionId, &pluginSettings);
+    const bool isStandaloneConverter = (pluginId == QStringLiteral("miaopic.library-converter") &&
+                                        actionId == QStringLiteral("convert-library"));
+    if (!isStandaloneConverter && m_library != nullptr && m_library->readOnly()) {
         const QString msg = QStringLiteral("当前素材库处于只读模式，禁止执行插件动作");
         showToast(msg, QStringLiteral("error"));
         emit actionCompleted(pluginId, actionId, false, msg);
@@ -103,8 +158,6 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
 
     if (options.isEmpty() &&
         isSignalConnected(QMetaMethod::fromSignal(&PluginController::actionInputRequested))) {
-        QVariantMap pluginSettings;
-        const QVariantMap actMeta = findActionMeta(pluginId, actionId, &pluginSettings);
         if (!actMeta.value(QStringLiteral("inputs")).toList().isEmpty()) {
             const QString sel = actMeta.value(QStringLiteral("selection")).toString().toLower();
             if (assetIds.isEmpty() && sel != QStringLiteral("none")) {
@@ -136,6 +189,7 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
     const QByteArray reqBytes = JsonUtil::toCompact(req);
     const QByteArray dbUtf8 = currentDbPath().toUtf8();
     auto reqIdHolder = std::make_shared<uint64_t>(0);
+    const QString actTitle = actMeta.value(QStringLiteral("title")).toString();
 
     FfiAsync::submit(
         m_engine->dispatcher(), this,
@@ -143,14 +197,21 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
             *reqIdHolder = reqId;
             m_runningRequests.append({reqId, pluginId});
             setRunning(true, pluginId);
-            return miaopic_plugin_run_action_async(m_engine->engineHandle().raw(), reqId,
-                                                   FfiAsync::cStrOrNull(dbUtf8),
-                                                   reqBytes.constData(), cb, tok);
+            m_progressPercent = -1.0;
+            m_progressMessage = actTitle.isEmpty()
+                                    ? QStringLiteral("正在执行插件动作...")
+                                    : QStringLiteral("正在执行「%1」...").arg(actTitle);
+            emit progressChanged();
+            return miaopic_plugin_run_action_with_events_async(
+                m_engine->engineHandle().raw(), reqId, FfiAsync::cStrOrNull(dbUtf8),
+                reqBytes.constData(), &PluginController::onProgressEventStatic,
+                m_progressEventHandle.asUserData(), cb, tok);
         },
-        [this, reqIdHolder, epoch, pluginId, actionId, assetIds](const FfiCallResult& res) {
+        [this, reqIdHolder, epoch, pluginId, actionId, assetIds, isStandaloneConverter](
+            const FfiCallResult& res) {
             removeRunningRequest(*reqIdHolder);
             const bool sameLibrary = (m_library == nullptr || m_library->libraryEpoch() == epoch);
-            if (!sameLibrary) return;
+            if (!sameLibrary && !isStandaloneConverter) return;
             if (!res.isOk()) {
                 m_lastSummary = res.message;
                 emit lastSummaryChanged();
@@ -166,13 +227,14 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
             emit lastSummaryChanged();
             showToast(summary, tone.isEmpty() ? QStringLiteral("success") : tone);
 
-            if (root.value(QStringLiteral("refreshLibrary")).toBool() && m_library != nullptr) {
+            if (sameLibrary && root.value(QStringLiteral("refreshLibrary")).toBool() &&
+                m_library != nullptr) {
                 m_library->notifyDataMutated();
                 if (m_organize != nullptr && !m_organize->activeDetailAssetId().isEmpty()) {
                     m_organize->loadAssetDetail(m_organize->activeDetailAssetId());
                 }
             }
-            if (root.value(QStringLiteral("refreshInspector")).toBool()) {
+            if (sameLibrary && root.value(QStringLiteral("refreshInspector")).toBool()) {
                 const QString targetId =
                     !m_metaAssetId.isEmpty()
                         ? m_metaAssetId
@@ -180,6 +242,15 @@ void PluginController::runAction(const QString& pluginId, const QString& actionI
                 if (!targetId.isEmpty()) loadAssetMeta(targetId);
             }
             emit actionCompleted(pluginId, actionId, true, summary);
+
+            const QString openDb = root.value(QStringLiteral("details"))
+                                       .toObject()
+                                       .value(QStringLiteral("openLibraryDbPath"))
+                                       .toString()
+                                       .trimmed();
+            if (!openDb.isEmpty()) {
+                emit openLibraryRequested(openDb);
+            }
         },
         [this, reqIdHolder](const FfiCallResult& sub) {
             removeRunningRequest(*reqIdHolder);

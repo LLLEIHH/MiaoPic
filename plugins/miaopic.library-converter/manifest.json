@@ -1,0 +1,85 @@
+{
+  "$schema": "../../sdk/schema/manifest.schema.json",
+  "id": "miaopic.library-converter",
+  "name": "素材库转换器",
+  "version": "1.0.0",
+  "description": "将 Eagle 素材库一键转换为 MiaoPic 托管库或索引库，完整保留全部文件夹层级与一图多文件夹引用关系（Billfish 暂未支持，后续补充）。",
+  "author": "MiaoPic 官方",
+  "license": "GPL-3.0",
+  "apiVersion": "1.0",
+  "minAppVersion": ">=1.0.0",
+  "runtime": "native",
+  "main": "bin/miaopic-plugin-library-converter",
+  "timeoutMs": 3600000,
+  "permissions": [
+    "fs:read",
+    "fs:write",
+    "library:write"
+  ],
+  "activationEvents": [
+    "onAction:convert-library"
+  ],
+  "contributes": {
+    "actions": [
+      {
+        "id": "convert-library",
+        "title": "转换外部素材库",
+        "description": "按步骤选择源素材库（Eagle .library）、转换类型（托管库 / 索引库）与保存路径，保留全部层级与多文件夹引用",
+        "icon": "import",
+        "placements": [
+          "commandPalette"
+        ],
+        "selection": "none",
+        "timeoutMs": 3600000,
+        "inputs": [
+          {
+            "key": "sourceLibraryDir",
+            "title": "1. 选择要转换的素材库",
+            "description": "请选择 Eagle 素材库文件夹（*.library，包含 metadata.json 与 images 目录）；Billfish 格式暂未支持",
+            "type": "folder",
+            "default": "",
+            "required": true
+          },
+          {
+            "key": "targetKind",
+            "title": "2. 选择转换类型",
+            "description": "两种模式均完整保留原库所有文件夹层级，以及同一张图片被多个文件夹引用的关系",
+            "type": "select",
+            "default": "managed",
+            "options": [
+              "managed",
+              "indexed"
+            ],
+            "optionLabels": {
+              "managed": "托管库（集中存储在 images 目录，适合跨端同步与单库归档）",
+              "indexed": "索引库（按原层级生成真实磁盘文件夹，一图单份存储并保留全部多文件夹引用）"
+            },
+            "required": true
+          },
+          {
+            "key": "outputParentDir",
+            "title": "3. 选择保存路径",
+            "description": "请选择保存目录（将自动以素材库名称创建独立子文件夹，不会覆盖已有素材库）",
+            "type": "folder",
+            "default": "",
+            "required": true
+          },
+          {
+            "key": "libraryName",
+            "title": "新素材库名称（可选）",
+            "description": "留空则自动沿用原 Eagle 素材库名称",
+            "type": "string",
+            "default": ""
+          },
+          {
+            "key": "openAfterConvert",
+            "title": "转换完成后立即打开新素材库",
+            "description": "关闭此项则仅保存到磁盘，保持当前素材库不变",
+            "type": "boolean",
+            "default": true
+          }
+        ]
+      }
+    ]
+  }
+}

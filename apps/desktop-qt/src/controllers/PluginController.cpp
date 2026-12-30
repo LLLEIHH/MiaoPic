@@ -54,7 +54,13 @@ bool matchesWhenExtensions(const QVariantMap& act, const QSet<QString>& normExts
 
 }  // namespace
 
-PluginController::PluginController(QObject* parent) : QObject(parent) {}
+PluginController::PluginController(QObject* parent) : QObject(parent) {
+    m_progressEventHandle.bind(this);
+}
+
+PluginController::~PluginController() {
+    m_progressEventHandle.invalidate();
+}
 
 void PluginController::initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                                   OrganizeController* organizeCtrl, AppShellController* shellCtrl,

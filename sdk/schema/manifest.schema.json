@@ -80,8 +80,8 @@
     "timeoutMs": {
       "type": "integer",
       "minimum": 1000,
-      "maximum": 120000,
-      "description": "Default action timeout in milliseconds (clamped to 1s..120s, default 15000)"
+      "maximum": 3600000,
+      "description": "Default action timeout in milliseconds (third-party clamped to 1s..120s, official up to 3600s, default 15000)"
     },
     "metaLabels": {
       "type": "object",
@@ -166,7 +166,7 @@
               "timeoutMs": {
                 "type": "integer",
                 "minimum": 1000,
-                "maximum": 120000
+                "maximum": 3600000
               },
               "inputs": {
                 "type": "array",
