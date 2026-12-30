@@ -414,7 +414,17 @@ def cmd_test_rpc(args: argparse.Namespace) -> int:
     return 0 if final_resp and "error" not in final_resp else 1
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="MiaoPic v3 Plugin Developer CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
     specs = [

@@ -90,6 +90,7 @@ $pluginId = [string]$manifest.id
 $pluginVer = [string]$manifest.version
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 $StageDir = Join-Path $OutDir ".stage-$pluginId"
 if (Test-Path -LiteralPath $StageDir) {
     Remove-Item -Recurse -Force -LiteralPath $StageDir
@@ -107,7 +108,7 @@ $OutArchive = Join-Path $OutDir "$pluginId-v$pluginVer-win-x64.mplugin"
 $CliPath = Join-Path $V3Root "sdk\tools\miaopic_plugin_cli.py"
 
 Write-Host "==> 打包独立插件压缩包：$OutArchive" -ForegroundColor Cyan
-& python $CliPath pack $StageDir --output $OutArchive
+& python -X utf8 $CliPath pack $StageDir --output $OutArchive
 if ($LASTEXITCODE -ne 0) {
     throw "miaopic_plugin_cli.py pack 失败（退出码 $LASTEXITCODE）。"
 }
