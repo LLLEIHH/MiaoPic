@@ -25,6 +25,7 @@
 #include "controllers/LibraryController.h"
 #include "controllers/OrganizeController.h"
 #include "controllers/TransferController.h"
+#include "items/HdrImageItem.h"
 #include "items/MasonryViewportItem.h"
 #include "layout/LayoutIndex.h"
 #include "layout/MasonrySourceBase.h"
@@ -133,6 +134,7 @@ private slots:
     void galleryDragMimeDataEnforcesCopyOnlyAndLazyUrls();
     void viewportAdoptNativeCardDragClearsPressWithoutCancel();
     void organizeSidebarBoardDropDirectHelper();
+    void hdrImageItemUpgradesMaxEdgeInPlaceWithoutBlanking();
 };
 
 void LightboxTransferTest::copyBitmapPngAndPsdFallbackPlusDragUrlsAndPreload() {
@@ -856,6 +858,45 @@ void LightboxTransferTest::organizeSidebarBoardDropDirectHelper() {
 
     lib.shutdown();
     engine.shutdown();
+}
+
+void LightboxTransferTest::hdrImageItemUpgradesMaxEdgeInPlaceWithoutBlanking() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString tallPath = tmp.filePath(QStringLiteral("hdr_tall_1400x6020.png"));
+    QVERIFY(writePng(tallPath, 1400, 6020, QColor(88, 150, 210)));
+
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("cache")));
+    QThreadPool pool;
+    pool.setMaxThreadCount(2);
+    registry.setDecodePool(&pool);
+    miaopic::MediaRegistry::setGlobalInstance(&registry);
+    struct GlobalResetGuard {
+        ~GlobalResetGuard() { miaopic::MediaRegistry::setGlobalInstance(nullptr); }
+    } resetGuard;
+
+    miaopic::HdrImageItem item;
+    item.setSourcePath(tallPath);
+    item.setActive(true);
+    QTRY_COMPARE_WITH_TIMEOUT(item.status(), QStringLiteral("ready"), 15000);
+    QCOMPARE(item.decodedSize(), QSize(595, 2560));
+
+    // 同图原位升档到 6020px：状态必须始终保持 ready（零闪烁/零退回 loading），完成后像素升至 1400×6020
+    bool droppedOutOfReady = false;
+    QObject::connect(&item, &miaopic::HdrImageItem::loadStateChanged, &item, [&]() {
+        if (item.status() != QStringLiteral("ready")) droppedOutOfReady = true;
+    });
+    item.setMaxEdge(6020);
+    QTRY_COMPARE_WITH_TIMEOUT(item.decodedSize(), QSize(1400, 6020), 15000);
+    QVERIFY2(!droppedOutOfReady, "HdrImageItem 原位升档期间不得退回 loading/error 造成闪烁");
+
+    // 全分辨率 RGBA16F 不应写入 2560px 跨图 LRU，避免冲刷邻近预热缓存
+    QVERIFY(!registry.hasHdrPreview(miaopic::MediaRegistry::hdrCacheKey(tallPath, 6020, false)));
+    QVERIFY(registry.hasHdrPreview(miaopic::MediaRegistry::hdrCacheKey(tallPath, 2560, false)));
+
+    item.setActive(false);
+    pool.waitForDone(5000);
 }
 
 QTEST_MAIN(LightboxTransferTest)

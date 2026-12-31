@@ -79,6 +79,19 @@ uint32_t requestedEdgeFor(const QSize& size) {
                : 0U;
 }
 
+uint32_t queryPreviewEdgeFor(const QString& rawId) {
+    const qsizetype qIdx = rawId.indexOf(QLatin1Char('?'));
+    if (qIdx < 0) return 0U;
+    QString queryPart = rawId.mid(qIdx + 1);
+    if (const qsizetype hIdx = queryPart.indexOf(QLatin1Char('#')); hIdx >= 0) {
+        queryPart.truncate(hIdx);
+    }
+    const QUrlQuery uq(queryPart);
+    bool ok = false;
+    const int edge = uq.queryItemValue(QStringLiteral("edge")).toInt(&ok);
+    return (ok && edge > 0) ? static_cast<uint32_t>(edge) : 0U;
+}
+
 /// 将 `MiaoFfiImageResult` 零拷贝移交为 `QImage`（支持预乘 Alpha 与只读 `Arc<[u8]>` 共享缓冲）。
 QImage takeZeroCopyImage(MiaoFfiImageResult& ffiRes, double elapsedMs, MediaLoadState* outState) {
     QImage image = wrapRustRgba8Image(ffiRes.rgba_ptr, ffiRes.rgba_len, ffiRes.rgba_cap,
@@ -383,8 +396,9 @@ void MediaImageResponse::startPreviewRequest(MediaRegistry* registry, QThreadPoo
     // 先校验素材存在性与离线状态，再查内存预览缓存（避免离线/已删除素材被旧预览缓存短路）
     if (!resolveSourceOrFail(registry, key, QStringLiteral("preview"), &entry)) return;
 
-    const uint32_t reqEdge = requestedEdgeFor(requestedSize);
-    const uint32_t effectiveEdge = (reqEdge == 0) ? 2560U : std::clamp(reqEdge, 256U, 4096U);
+    const uint32_t queryEdge = queryPreviewEdgeFor(rawId);
+    const uint32_t reqEdge = (queryEdge > 0) ? queryEdge : requestedEdgeFor(requestedSize);
+    const uint32_t effectiveEdge = (reqEdge == 0) ? 2560U : std::clamp(reqEdge, 256U, 8192U);
     if (effectiveEdge == 2560) {
         QImage cached;
         if (registry->lookupPreviewImage(key, &cached)) {

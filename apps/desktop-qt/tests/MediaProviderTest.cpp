@@ -917,6 +917,93 @@ private slots:
         vp.setPixelBuffer(nullptr, QSize(256, 256), 1);
         vp.setGainMapBuffers(nullptr, QSize(256, 256), nullptr, QSize(64, 64), {}, 1);
     }
+
+    void largePortraitPreviewDecodesFullResolutionUpTo8192() {
+        QTemporaryDir tmpDir;
+        QVERIFY(tmpDir.isValid());
+        const QString tallPath = tmpDir.filePath(QStringLiteral("portrait_1400x6020.png"));
+        {
+            QImage tall(1400, 6020, QImage::Format_RGB888);
+            tall.fill(QColor(30, 80, 160));
+            for (int y = 0; y < 6020; ++y) {
+                uchar* line = tall.scanLine(y);
+                const bool bottomBand = (y >= 5000);
+                const uchar r = bottomBand ? 220 : ((y % 4 < 2) ? 40 : 200);
+                const uchar g = bottomBand ? 50 : 120;
+                const uchar b = bottomBand ? 60 : 210;
+                for (int x = 0; x < 1400; ++x) {
+                    line[x * 3 + 0] = r;
+                    line[x * 3 + 1] = g;
+                    line[x * 3 + 2] = b;
+                }
+            }
+            QVERIFY(tall.save(tallPath, "PNG"));
+        }
+
+        miaopic::MediaRegistry registry;
+        registry.setCacheRoot(tmpDir.filePath(QStringLiteral("cache")));
+        const QString key = QStringLiteral("asset/tall_1400x6020");
+        registry.registerSource(key, tallPath, false);
+
+        QThreadPool pool;
+        pool.setMaxThreadCount(2);
+        miaopic::PreviewImageProvider previewProvider(&registry, &pool);
+
+        // 1) 默认预览保持 2560px 基础档并写入内存 LRU（保证翻图秒开）
+        {
+            std::unique_ptr<QQuickImageResponse> resp(
+                previewProvider.requestImageResponse(key + QStringLiteral("?rev=1"), QSize()));
+            QSignalSpy spy(resp.get(), &QQuickImageResponse::finished);
+            QVERIFY(spy.wait(10000));
+            QVERIFY2(resp->errorString().isEmpty(), qPrintable(resp->errorString()));
+            std::unique_ptr<QQuickTextureFactory> factory(resp->textureFactory());
+            QVERIFY(factory != nullptr);
+            const QImage baseImg = factory->image();
+            QCOMPARE(baseImg.width(), 595);
+            QCOMPARE(baseImg.height(), 2560);
+            QVERIFY(registry.hasPreviewImage(key));
+        }
+
+        // 2) 通过 URL `?edge=6020` 请求全分辨率：必须穿透 2560px 缓存直出 1400×6020，且不驱逐 2560px 缓存
+        {
+            std::unique_ptr<QQuickImageResponse> resp(previewProvider.requestImageResponse(
+                key + QStringLiteral("?rev=1&edge=6020"), QSize()));
+            QSignalSpy spy(resp.get(), &QQuickImageResponse::finished);
+            QVERIFY(spy.wait(15000));
+            QVERIFY2(resp->errorString().isEmpty(), qPrintable(resp->errorString()));
+            std::unique_ptr<QQuickTextureFactory> factory(resp->textureFactory());
+            QVERIFY(factory != nullptr);
+            const QImage hiImg = factory->image();
+            QCOMPARE(hiImg.width(), 1400);
+            QCOMPARE(hiImg.height(), 6020);
+            const QColor bottomPx = hiImg.pixelColor(700, 5500);
+            QVERIFY(bottomPx.red() > 200 && bottomPx.green() < 80);
+            QImage cachedBase;
+            QVERIFY(registry.lookupPreviewImage(key, &cachedBase));
+            QCOMPARE(cachedBase.height(), 2560);
+        }
+
+        // 3) 通过 QSize(6020, 6020) 请求同样突破旧 4096px 上限，完整解码 1400×6020
+        {
+            std::unique_ptr<QQuickImageResponse> resp(previewProvider.requestImageResponse(
+                key + QStringLiteral("?rev=2"), QSize(6020, 6020)));
+            QSignalSpy spy(resp.get(), &QQuickImageResponse::finished);
+            QVERIFY(spy.wait(15000));
+            QVERIFY2(resp->errorString().isEmpty(), qPrintable(resp->errorString()));
+            std::unique_ptr<QQuickTextureFactory> factory(resp->textureFactory());
+            QVERIFY(factory != nullptr);
+            QCOMPARE(factory->image().size(), QSize(1400, 6020));
+        }
+
+        // 4) HDR / 广色域同步解码同样支持 6020px 完整分辨率
+        miaopic::HdrPreviewEntry hdrEntry;
+        QString hdrErr;
+        QVERIFY2(miaopic::decodeHdrEntrySync(tallPath, 6020, false, 0, hdrEntry, hdrErr),
+                 qPrintable(hdrErr));
+        QCOMPARE(hdrEntry.size, QSize(1400, 6020));
+
+        pool.waitForDone(5000);
+    }
 };
 
 QTEST_MAIN(MediaProviderTest)

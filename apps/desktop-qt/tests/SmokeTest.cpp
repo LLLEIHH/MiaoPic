@@ -1,6 +1,7 @@
 #include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QImage>
@@ -162,6 +163,15 @@ int main(int argc, char* argv[]) {
         sample.fill(QColor(68, 136, 224));
         if (!sample.save(smokePngPath, "PNG")) {
             qCritical() << "[Smoke] Failed to write sample PNG for lightbox regression test";
+            return 1;
+        }
+    }
+    const QString smokeTallPngPath = smokeImgDir + QStringLiteral("/tall_1400x6020.png");
+    {
+        QImage tall(1400, 6020, QImage::Format_RGB888);
+        tall.fill(QColor(52, 118, 204));
+        if (!tall.save(smokeTallPngPath, "PNG")) {
+            qCritical() << "[Smoke] Failed to write 1400x6020 PNG for lightbox regression test";
             return 1;
         }
     }
@@ -894,7 +904,7 @@ int main(int argc, char* argv[]) {
                                                     400, smokeWin,
                                                     [smokeWin, qmlShellCtrl, qmlLibraryCtrl,
                                                      qmlBoardCtrl, assetMenu, listBox, ctxMenu,
-                                                     sendClick]() {
+                                                     sendClick, smokePngPath]() {
                                                         auto* viewport =
                                                             smokeWin->findChild<QQuickItem*>(
                                                     QStringLiteral("galleryViewport"));
@@ -967,6 +977,32 @@ int main(int argc, char* argv[]) {
                                                     listBox->mapToScene(QPointF(40.0, 13.0));
                                                 sendClick(sidebarRowPt, Qt::RightButton);
                                                 const bool folderMenuBlocked = !isMenuOpen(ctxMenu);
+
+                                                // 2b) 验证小图（120×90）100% 物理像素缩放不卡死在 1.0x
+                                                bool smallActualOk = false;
+                                                auto* lbItem = qobject_cast<QQuickItem*>(
+                                                    lightboxLoader->property("item")
+                                                        .value<QObject*>());
+                                                if (lbItem) {
+                                                    QMetaObject::invokeMethod(lbItem,
+                                                                              "setActualSize");
+                                                    QCoreApplication::processEvents();
+                                                    const qreal dprSmall =
+                                                        lbItem->property("stageDpr").toReal();
+                                                    const qreal smallPhysW =
+                                                        lbItem->property("targetFrameW").toReal() *
+                                                        dprSmall;
+                                                    const qreal smallPhysH =
+                                                        lbItem->property("targetFrameH").toReal() *
+                                                        dprSmall;
+                                                    const int smallPct =
+                                                        lbItem->property("displayZoomPercent")
+                                                            .toInt();
+                                                    smallActualOk =
+                                                        qAbs(smallPhysW - 120.0) < 1.5 &&
+                                                        qAbs(smallPhysH - 90.0) < 1.5 &&
+                                                        smallPct == 100;
+                                                }
 
                                                 QMetaObject::invokeMethod(lightboxLoader, "close");
                                                 QCoreApplication::processEvents();
@@ -1103,10 +1139,135 @@ int main(int argc, char* argv[]) {
                                                                .arg(hasDetail ? 1 : 0);
                                                 }
 
+                                                // 4) 验证 1400×6020 长图 100% 物理像素缩放与全分辨率解码升级（放在 Inspector 检查之后，避免覆盖已导入素材的 activeDetail）
+                                                bool tallActualOk = false;
+                                                bool tallHiResDecodedOk = false;
+                                                bool tallCleanupOk = false;
+                                                if (lbItem) {
+                                                    const QString smokeTallPngPath =
+                                                        QFileInfo(smokePngPath)
+                                                            .dir()
+                                                            .filePath(QStringLiteral(
+                                                                "tall_1400x6020.png"));
+                                                    if (auto* reg =
+                                                            miaopic::MediaRegistry::globalInstance()) {
+                                                        reg->registerSource(
+                                                            QStringLiteral(
+                                                                "asset/smoke_tall_1400x6020"),
+                                                            smokeTallPngPath, false);
+                                                    }
+                                                    QVariantMap tallMeta{
+                                                        {QStringLiteral("id"),
+                                                         QStringLiteral("smoke_tall_1400x6020")},
+                                                        {QStringLiteral("fileName"),
+                                                         QStringLiteral("tall_1400x6020.png")},
+                                                        {QStringLiteral("ext"),
+                                                         QStringLiteral("PNG")},
+                                                        {QStringLiteral("absPath"),
+                                                         smokeTallPngPath},
+                                                        {QStringLiteral("thumbUrl"),
+                                                         QStringLiteral(
+                                                             "image://miaopic-thumb/asset/"
+                                                             "smoke_tall_1400x6020")},
+                                                        {QStringLiteral("previewUrl"),
+                                                         QStringLiteral(
+                                                             "image://miaopic-preview/asset/"
+                                                             "smoke_tall_1400x6020")},
+                                                        {QStringLiteral("naturalWidth"), 1400},
+                                                        {QStringLiteral("naturalHeight"), 6020},
+                                                        {QStringLiteral("dimensions"),
+                                                         QStringLiteral("1400×6020 px")},
+                                                        {QStringLiteral("isOffline"), false},
+                                                    };
+                                                    QMetaObject::invokeMethod(
+                                                        lbItem, "openStandalone",
+                                                        Q_ARG(QVariant,
+                                                              QVariant::fromValue(tallMeta)));
+                                                    QCoreApplication::processEvents();
+                                                    QMetaObject::invokeMethod(lbItem,
+                                                                              "setActualSize");
+                                                    QCoreApplication::processEvents();
+
+                                                    const qreal dprTall =
+                                                        lbItem->property("stageDpr").toReal();
+                                                    const qreal tallPhysW =
+                                                        lbItem->property("targetFrameW").toReal() *
+                                                        dprTall;
+                                                    const qreal tallPhysH =
+                                                        lbItem->property("targetFrameH").toReal() *
+                                                        dprTall;
+                                                    const int tallPct =
+                                                        lbItem->property("displayZoomPercent")
+                                                            .toInt();
+                                                    tallActualOk =
+                                                        qAbs(tallPhysW - 1400.0) < 1.5 &&
+                                                        qAbs(tallPhysH - 6020.0) < 1.5 &&
+                                                        tallPct == 100 &&
+                                                        lbItem->property("hiResActiveEdge")
+                                                                .toInt() == 6020;
+
+                                                    auto* hiResImg = lbItem->findChild<QQuickItem*>(
+                                                        QStringLiteral("lightboxHiResPreviewImg"));
+                                                    QElapsedTimer hiResWait;
+                                                    hiResWait.start();
+                                                    while (hiResImg &&
+                                                           !hiResImg->property("showingOverBase")
+                                                                .toBool() &&
+                                                           hiResWait.elapsed() < 10000) {
+                                                        QCoreApplication::processEvents(
+                                                            QEventLoop::AllEvents, 20);
+                                                    }
+                                                    if (hiResImg) {
+                                                        tallHiResDecodedOk =
+                                                            hiResImg->property("showingOverBase")
+                                                                .toBool() &&
+                                                            qRound(hiResImg
+                                                                       ->property("implicitWidth")
+                                                                       .toReal()) == 1400 &&
+                                                            qRound(hiResImg
+                                                                       ->property("implicitHeight")
+                                                                       .toReal()) == 6020;
+                                                    }
+                                                    qInfo().noquote()
+                                                        << QStringLiteral(
+                                                               "[Smoke LightboxZoom] smallActual=%1 "
+                                                               "tallActual=%2(%3x%4,%5%,dpr=%6,edge=%7) "
+                                                               "tallHiRes=%8(%9x%10)")
+                                                               .arg(smallActualOk ? 1 : 0)
+                                                               .arg(tallActualOk ? 1 : 0)
+                                                               .arg(tallPhysW, 0, 'f', 1)
+                                                               .arg(tallPhysH, 0, 'f', 1)
+                                                               .arg(tallPct)
+                                                               .arg(dprTall, 0, 'f', 2)
+                                                               .arg(lbItem->property("hiResActiveEdge").toInt())
+                                                               .arg(tallHiResDecodedOk ? 1 : 0)
+                                                               .arg(hiResImg ? qRound(hiResImg->property("implicitWidth").toReal()) : 0)
+                                                               .arg(hiResImg ? qRound(hiResImg->property("implicitHeight").toReal()) : 0);
+
+                                                    QMetaObject::invokeMethod(lightboxLoader,
+                                                                              "close");
+                                                    QCoreApplication::processEvents();
+                                                    QElapsedTimer closeTeardownWait;
+                                                    closeTeardownWait.start();
+                                                    while (lbItem->property("hiResActiveEdge")
+                                                                   .toInt() != 0 &&
+                                                           closeTeardownWait.elapsed() < 1000) {
+                                                        QCoreApplication::processEvents(
+                                                            QEventLoop::AllEvents, 20);
+                                                    }
+                                                    tallCleanupOk =
+                                                        (lbItem->property("hiResActiveEdge")
+                                                             .toInt() == 0);
+                                                }
+
                                                 const bool lightboxGuardOk = galleryMenuOpened &&
                                                                              lbOpened &&
                                                                              assetMenuBlocked &&
                                                                              folderMenuBlocked &&
+                                                                             smallActualOk &&
+                                                                             tallActualOk &&
+                                                                             tallHiResDecodedOk &&
+                                                                             tallCleanupOk &&
                                                                              inspActionsOk;
                                                 qInfo().noquote()
                                                     << QStringLiteral(

@@ -118,11 +118,31 @@ void HdrImageItem::setFloatRenderParam(float& field, float value, float lo, floa
     update();
 }
 
+bool HdrImageItem::hasValidCurrentPixels() const noexcept {
+    if (m_imageSize.isEmpty()) return false;
+    return m_isGainMapDual
+               ? (static_cast<bool>(m_baseRgba8Bytes) && static_cast<bool>(m_gainMapRgba8Bytes) &&
+                  !m_gainMapSize.isEmpty())
+               : static_cast<bool>(m_rgba16fBytes);
+}
+
 void HdrImageItem::setSourcePath(const QString& path) {
     if (m_sourcePath == path) return;
     m_sourcePath = path;
     emit sourceChanged();
     scheduleDecode();
+}
+
+void HdrImageItem::setMaxEdge(int maxEdge) {
+    const int clamped = std::clamp(maxEdge, 256, 8192);
+    if (m_maxEdge == clamped) return;
+    m_maxEdge = clamped;
+    emit sourceChanged();
+    if (!m_active || m_sourcePath.trimmed().isEmpty() || m_status == QStringLiteral("idle")) {
+        return;
+    }
+    const bool keepExisting = (m_status == QStringLiteral("ready") && hasValidCurrentPixels());
+    scheduleDecode(keepExisting);
 }
 
 void HdrImageItem::setActive(bool active) {
@@ -230,10 +250,12 @@ void HdrImageItem::refreshCanvasLut() {
     update();
 }
 
-void HdrImageItem::scheduleDecode() {
+void HdrImageItem::scheduleDecode(bool keepExistingWhileLoading) {
     ++m_requestSeq;
     cancelActiveHdrWaiter();
-    clearBuffers(/*releaseViewportGpu=*/!m_active);
+    if (!keepExistingWhileLoading) {
+        clearBuffers(/*releaseViewportGpu=*/!m_active);
+    }
 
     auto notifySyncUpdate = [this]() {
         emit loadStateChanged();
@@ -259,23 +281,26 @@ void HdrImageItem::scheduleDecode() {
         }
     }
 
-    m_status = QStringLiteral("loading");
-    notifySyncUpdate();
+    if (!keepExistingWhileLoading) {
+        m_status = QStringLiteral("loading");
+        notifySyncUpdate();
+    }
 
     const uint64_t seq = m_requestSeq;
     QPointer<HdrImageItem> self(this);
-    auto deliverResult = [self, seq](bool ok, HdrPreviewEntry entry, QString /*errorMessage*/) {
+    auto deliverResult = [self, seq, keepExistingWhileLoading](bool ok, HdrPreviewEntry entry,
+                                                               QString /*errorMessage*/) {
         QObject* dispatcher = QCoreApplication::instance();
         if (!dispatcher) return;
         QMetaObject::invokeMethod(
             dispatcher,
-            [self, seq, ok, entry = std::move(entry)]() mutable {
+            [self, seq, keepExistingWhileLoading, ok, entry = std::move(entry)]() mutable {
                 if (!self || seq != self->m_requestSeq || !self->m_active) return;
                 self->m_activeHdrWaiterCancel.reset();
                 self->m_activeHdrFlightKey.clear();
                 if (ok && entry.hasValidPixels()) {
                     self->applyReadyEntry(std::move(entry));
-                } else {
+                } else if (!keepExistingWhileLoading) {
                     self->m_status = QStringLiteral("error");
                 }
                 emit self->loadStateChanged();
@@ -324,7 +349,10 @@ void HdrImageItem::scheduleDecode() {
             HdrPreviewEntry entry;
             QString err;
             const bool ok = decodeHdrEntrySync(path, edge, rawLin, taskId, entry, err);
-            if (ok && state->sourceEpoch() == epoch) state->storeHdrPreview(cacheKey, entry);
+            // 仅将常规 2560px 基础预览写入跨图 96MB LRU，避免单张全分辨率 RGBA16F 冲刷邻近预热缓存
+            if (ok && edge == 2560u && state->sourceEpoch() == epoch) {
+                state->storeHdrPreview(cacheKey, entry);
+            }
             state->finishHdrPreview(cacheKey, taskId, ok, entry, err);
         }),
         2);
@@ -488,9 +516,11 @@ void HdrImageItem::syncNativeHdrViewport() {
     if (!m_hdrViewport) return;
 
     // 仅在原生 HDR 子视口已实际完成可见首帧 Present 后才隐藏底层 QML SDR 图层，
-    // 防止 ShowWindow 尚未被 DWM 合成前出现数帧完全空白的闪烁。
+    // 防止 ShowWindow 尚未被 DWM 合成前出现数帧完全空白的闪烁；
+    // 同图原位升档（maxEdge 变化）期间若原生视口已呈现上一帧，保持激活避免主窗口重建冗余 SG 纹理。
     const bool nowActive = m_hdrViewport->isVisible() && !m_hdrViewport->isRhiFailed() &&
-                           m_hdrViewport->hasExposedFrameForCurrent();
+                           (m_hdrViewport->hasExposedFrameForCurrent() ||
+                            (m_nativeHdrWindowActive && m_hdrViewport->hasAnyExposedFrame()));
     if (m_nativeHdrWindowActive != nowActive) {
         m_nativeHdrWindowActive = nowActive;
         if (nowActive) releaseSceneGraphTextureAsync();

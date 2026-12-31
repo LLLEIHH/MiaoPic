@@ -52,6 +52,7 @@ class HdrImageItem : public QQuickItem {
     Q_PROPERTY(float maxNits READ maxNits NOTIFY loadStateChanged)
     Q_PROPERTY(int bitDepth READ bitDepth NOTIFY loadStateChanged)
     Q_PROPERTY(bool isHdr READ isHdr NOTIFY loadStateChanged)
+    Q_PROPERTY(QSize decodedSize READ decodedSize NOTIFY loadStateChanged)
 
 public:
     explicit HdrImageItem(QQuickItem* parent = nullptr);
@@ -62,7 +63,7 @@ public:
     [[nodiscard]] bool active() const noexcept { return m_active; }
     void setActive(bool active);
     [[nodiscard]] int maxEdge() const noexcept { return m_maxEdge; }
-    void setMaxEdge(int maxEdge) { setSourceParam(m_maxEdge, std::clamp(maxEdge, 256, 8192)); }
+    void setMaxEdge(int maxEdge);
     [[nodiscard]] float exposureEv() const noexcept { return m_exposureEv; }
     void setExposureEv(float ev) { setFloatRenderParam(m_exposureEv, ev, -4.0f, 4.0f); }
     [[nodiscard]] int toneMapMode() const noexcept { return m_toneMapMode; }
@@ -96,6 +97,7 @@ public:
     [[nodiscard]] float maxNits() const noexcept { return m_maxNits; }
     [[nodiscard]] int bitDepth() const noexcept { return m_bitDepth; }
     [[nodiscard]] bool isHdr() const noexcept { return m_isHdr; }
+    [[nodiscard]] QSize decodedSize() const noexcept { return m_imageSize; }
 
     Q_INVOKABLE void prepareForSwitch();
 
@@ -143,9 +145,10 @@ private:
         if (m_active) scheduleDecode();
     }
 
+    [[nodiscard]] bool hasValidCurrentPixels() const noexcept;
     void cancelActiveHdrWaiter();
     void applyReadyEntry(HdrPreviewEntry entry);
-    void scheduleDecode();
+    void scheduleDecode(bool keepExistingWhileLoading = false);
     void refreshCanvasLut();
     void clearBuffers(bool releaseViewportGpu = true);
     void releaseSceneGraphTextureAsync();

@@ -39,6 +39,8 @@ Item {
     property bool barVisible: true
     property string debouncedPreviewUrl: ""
     property int previewRetryCount: 0
+    property int hiResActiveEdge: 0
+    property int hiResRetryCount: 0
     property bool previewFromRamCache: false
     property real hdrExposureEv: 0.0
     property int hdrToneMapMode: 0
@@ -115,23 +117,96 @@ Item {
     readonly property bool firstFrameReady: lightbox.isOffline
         || thumbImg.readyForCurrent
         || previewImg.readyForCurrent
+        || hiResPreviewImg.readyForCurrent
         || (lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready")
         || (lightbox.useTiledPipeline && tiledStageItem.status === "ready")
         || lightbox.animActiveShowing
 
+    readonly property var hostWindow: lightbox.Window.window
+    readonly property real stageDpr: {
+        const _shellDpr = AppShellController.windowDpr
+        if (lightbox.hostWindow && lightbox.hostWindow.devicePixelRatio > 0.25) {
+            return lightbox.hostWindow.devicePixelRatio
+        }
+        return _shellDpr > 0.25 ? _shellDpr : 1.0
+    }
     readonly property real inspectorReserve: AppShellController.inspectorOpen ? Theme.inspectorWidth : 0
     // 原生 HDR 子视口底部固定预留底栏安全区（与 barVisible 解耦），杜绝 1.8s 闲置淡隐/鼠标移动反复重建 DXGI SwapChain 且绝不遮挡底栏
     readonly property real hdrBottomReserve: lightbox.useHdrGpuPipeline ? 116 : 0
     readonly property real stageCenterY: (stageArea.height - lightbox.hdrBottomReserve) * 0.5
     readonly property real availW: Math.max(120, stageArea.width - inspectorReserve - 32)
     readonly property real availH: Math.max(120, stageArea.height - (lightbox.filmstripOpen ? 168 : (lightbox.useHdrGpuPipeline ? 132 : 124)))
-    readonly property real aspect: (naturalW > 0 && naturalH > 0) ? (naturalW / naturalH) : 1.0
+    readonly property int effectiveNaturalW: {
+        if (lightbox.naturalW > 0) return lightbox.naturalW
+        const d = OrganizeController.activeDetail
+        if (d && String(d.id || "") === lightbox.currentAssetId && Number(d.naturalWidth || 0) > 0) {
+            return Number(d.naturalWidth)
+        }
+        if (previewImg.readyForCurrent && previewImg.implicitWidth > 0) return previewImg.implicitWidth
+        return 0
+    }
+    readonly property int effectiveNaturalH: {
+        if (lightbox.naturalH > 0) return lightbox.naturalH
+        const d = OrganizeController.activeDetail
+        if (d && String(d.id || "") === lightbox.currentAssetId && Number(d.naturalHeight || 0) > 0) {
+            return Number(d.naturalHeight)
+        }
+        if (previewImg.readyForCurrent && previewImg.implicitHeight > 0) return previewImg.implicitHeight
+        return 0
+    }
+    readonly property int naturalMaxEdge: Math.max(lightbox.effectiveNaturalW, lightbox.effectiveNaturalH)
+    readonly property real aspect: (effectiveNaturalW > 0 && effectiveNaturalH > 0) ? (effectiveNaturalW / effectiveNaturalH) : 1.0
     readonly property real fittedW: (availW / availH > aspect) ? (availH * aspect) : availW
     readonly property real fittedH: (availW / availH > aspect) ? availH : (availW / aspect)
-    readonly property real actualZoomScale: (naturalW > 0 && fittedW > 1) ? Math.max(1.0, naturalW / fittedW) : 1.0
-    readonly property real maxZoomScale: Math.max(12.0, Math.min(64.0, lightbox.actualZoomScale * 2.0))
-    readonly property int displayZoomPercent: Math.round((naturalW > 0 && fittedW > 1) ? ((fittedW * zoomScale / naturalW) * 100) : (zoomScale * 100))
+    // 100% 严格映射为 1:1 显示器物理像素（targetFrame * stageDpr == effectiveNatural），
+    // 按长边计算消除极端长图精度损失，并修复 HiDPI 被放大 dpr 倍、小图被卡死在 1.0x 与超长图上限不足的问题
+    readonly property real actualZoomScale: (effectiveNaturalW > 0 && effectiveNaturalH > 0 && fittedW > 0.01 && fittedH > 0.01)
+        ? ((effectiveNaturalW >= effectiveNaturalH)
+            ? ((effectiveNaturalW / lightbox.stageDpr) / fittedW)
+            : ((effectiveNaturalH / lightbox.stageDpr) / fittedH))
+        : 1.0
+    readonly property real minZoomScale: Math.max(0.02, Math.min(0.25, lightbox.actualZoomScale * 0.5))
+    readonly property real maxZoomScale: Math.max(12.0, Math.min(256.0, Math.max(lightbox.actualZoomScale, lightbox.actualZoomScale * 8.0)))
+    readonly property int displayZoomPercent: Math.round((effectiveNaturalW > 0 && effectiveNaturalH > 0 && fittedW > 0.01 && fittedH > 0.01)
+        ? ((effectiveNaturalW >= effectiveNaturalH)
+            ? (((fittedW * zoomScale * lightbox.stageDpr) / effectiveNaturalW) * 100)
+            : (((fittedH * zoomScale * lightbox.stageDpr) / effectiveNaturalH) * 100))
+        : (zoomScale * 100))
     readonly property bool isFitMode: Math.abs(lightbox.zoomScale - 1.0) < 0.03
+    readonly property int desiredPhysMaxEdge: Math.ceil(Math.max(lightbox.targetFrameW, lightbox.targetFrameH) * lightbox.stageDpr)
+    readonly property int sdrHiResTargetEdge: lightbox.naturalMaxEdge > 2560
+        ? Math.min(8192, lightbox.naturalMaxEdge)
+        : 0
+    readonly property int hdrHiResTargetEdge: {
+        if (lightbox.naturalMaxEdge <= 2560) return 0
+        const maxEdge = Math.min(8192, lightbox.naturalMaxEdge)
+        const pixels = lightbox.effectiveNaturalW * lightbox.effectiveNaturalH
+        // RGBA16F 单纹理限制在 36MP（~288MB）以内，8K 16:9 / 24MP RAW / 1400×6020 长图均可 100% 原分辨率直出
+        const maxHdrPixels = 36000000
+        if (pixels > maxHdrPixels && pixels > 0) {
+            return Math.max(2560, Math.min(maxEdge, Math.floor(lightbox.naturalMaxEdge * Math.sqrt(maxHdrPixels / pixels))))
+        }
+        return maxEdge
+    }
+    readonly property int targetHiResEdgeForPipeline: (lightbox.useHdrGpuPipeline && !lightbox.hdrPipelineFailed)
+        ? lightbox.hdrHiResTargetEdge
+        : lightbox.sdrHiResTargetEdge
+    readonly property bool needHiResDecode: lightbox.open && !lightbox.closing && !lightbox.isOffline
+        && !lightbox.useTiledPipeline && !lightbox.animActiveShowing
+        && lightbox.targetHiResEdgeForPipeline > 2560
+        && lightbox.desiredPhysMaxEdge > 2560
+    readonly property bool preferHiResDisplay: lightbox.desiredPhysMaxEdge > 2560
+    readonly property string effectiveHiResPreviewSource: {
+        if (!lightbox.usePreviewImgPipeline || lightbox.animActiveShowing) return ""
+        if (lightbox.hiResActiveEdge <= 2560 || lightbox.debouncedPreviewUrl.length === 0) return ""
+        let url = lightbox.debouncedPreviewUrl
+        url += (url.indexOf("?") >= 0 ? "&" : "?") + "edge=" + lightbox.hiResActiveEdge
+        if (lightbox.hiResRetryCount > 0) url += "&retry=" + lightbox.hiResRetryCount
+        return url
+    }
+    readonly property int hdrEffectiveMaxEdge: (lightbox.useHdrGpuPipeline && lightbox.hiResActiveEdge > 2560)
+        ? Math.min(lightbox.hdrHiResTargetEdge > 2560 ? lightbox.hdrHiResTargetEdge : 8192, lightbox.hiResActiveEdge)
+        : 2560
     readonly property bool hasHeroRect: lightbox.heroRect !== null && lightbox.heroRect !== undefined
         && Number(lightbox.heroRect.w) > 8 && Number(lightbox.heroRect.h) > 8
     readonly property real targetFrameW: lightbox.fittedW * lightbox.zoomScale
@@ -174,12 +249,17 @@ Item {
         lightbox.revealProgress = 0.0
         lightbox.heroRect = null
         previewRetryTimer.stop()
+        hiResUpgradeTimer.stop()
+        hiResRetryTimer.stop()
         lightbox.previewRetryCount = 0
+        lightbox.hiResRetryCount = 0
         hdrStageItem.prepareForSwitch()
         tiledStageItem.prepareForSwitch()
         animStageItem.prepareForSwitch()
+        lightbox.hiResActiveEdge = 0
         thumbImg.loadedSource = ""
         previewImg.loadedSource = ""
+        hiResPreviewImg.loadedSource = ""
         lightbox.debouncedPreviewUrl = ""
         lightbox.currentIndex = -1
         lightbox.standaloneMeta = null
@@ -191,8 +271,36 @@ Item {
         if (lightbox.firstFrameReady && lightbox.pendingOpenReveal) lightbox.startOpenReveal()
     }
 
+    function syncHiResUpgrade(immediate: bool): void {
+        if (!lightbox.needHiResDecode) {
+            hiResUpgradeTimer.stop()
+            return
+        }
+        const target = lightbox.targetHiResEdgeForPipeline
+        if (target <= 2560 || lightbox.hiResActiveEdge >= target) {
+            hiResUpgradeTimer.stop()
+            return
+        }
+        if (immediate) {
+            hiResUpgradeTimer.stop()
+            lightbox.hiResRetryCount = 0
+            lightbox.hiResActiveEdge = target
+        } else if (!hiResUpgradeTimer.running) {
+            hiResUpgradeTimer.restart()
+        }
+    }
+
+    onNeedHiResDecodeChanged: lightbox.syncHiResUpgrade(false)
+    onTargetHiResEdgeForPipelineChanged: lightbox.syncHiResUpgrade(false)
+    onDebouncedPreviewUrlChanged: if (lightbox.debouncedPreviewUrl.length > 0) lightbox.syncHiResUpgrade(false)
+
     function resetFit(): void { lightbox.zoomScale = 1.0; lightbox.panX = 0.0; lightbox.panY = 0.0 }
-    function setActualSize(): void { lightbox.zoomScale = Math.max(0.25, Math.min(lightbox.maxZoomScale, lightbox.actualZoomScale)); lightbox.panX = 0.0; lightbox.panY = 0.0 }
+    function setActualSize(): void {
+        lightbox.zoomScale = Math.max(lightbox.minZoomScale, Math.min(lightbox.maxZoomScale, lightbox.actualZoomScale))
+        lightbox.panX = 0.0
+        lightbox.panY = 0.0
+        lightbox.syncHiResUpgrade(true)
+    }
     function toggleFitAndActual(): void { lightbox.isFitMode ? lightbox.setActualSize() : lightbox.resetFit() }
     function cycleBg(): void { lightbox.bgMode = (lightbox.bgMode + 1) % 4 }
     function prev(): void { goTo(lightbox.currentIndex - 1) }
@@ -224,16 +332,20 @@ Item {
 
     function resetSessionForOpen(targetIndex: int, standalone: var, sourceRect: var, clearStage: bool, preloadNeighbors: bool): void {
         openAnim.stop(); closeAnim.stop(); revealFallbackTimer.stop(); previewRetryTimer.stop()
+        hiResUpgradeTimer.stop(); hiResRetryTimer.stop()
         lightbox.closing = false
         lightbox.heroRect = (sourceRect !== undefined && sourceRect !== null) ? sourceRect : null
         lightbox.revealProgress = 0.0
         lightbox.previewRetryCount = 0
+        lightbox.hiResRetryCount = 0
         if (clearStage) {
             hdrStageItem.prepareForSwitch()
             tiledStageItem.prepareForSwitch()
             animStageItem.prepareForSwitch()
+            lightbox.hiResActiveEdge = 0
             thumbImg.loadedSource = ""
             previewImg.loadedSource = ""
+            hiResPreviewImg.loadedSource = ""
             lightbox.debouncedPreviewUrl = ""
             lightbox.currentIndex = targetIndex
         }
@@ -274,6 +386,7 @@ Item {
     function close(targetRect: var): void {
         if (!lightbox.open) return
         openAnim.stop(); revealFallbackTimer.stop(); previewRetryTimer.stop()
+        hiResUpgradeTimer.stop(); hiResRetryTimer.stop()
         previewDebounceTimer.stop(); preloadTimer.stop(); barIdleTimer.stop(); slideshowTimer.stop()
         lightbox.pendingOpenReveal = false
         lightbox.slideshowActive = false; lightbox.eyedropperMode = false; lightbox.annotateMode = false; lightbox.gridMode = 0
@@ -295,7 +408,10 @@ Item {
         const clamped = Math.max(0, Math.min(lightbox.totalCount - 1, index))
         if (clamped === lightbox.currentIndex) return
         previewRetryTimer.stop()
+        hiResUpgradeTimer.stop()
+        hiResRetryTimer.stop()
         lightbox.previewRetryCount = 0
+        lightbox.hiResRetryCount = 0
         if (lightbox.pendingOpenReveal || openAnim.running) {
             lightbox.pendingOpenReveal = false
             revealFallbackTimer.stop()
@@ -309,8 +425,10 @@ Item {
             tiledStageItem.prepareForSwitch()
             animStageItem.prepareForSwitch()
         }
+        lightbox.hiResActiveEdge = 0
         thumbImg.loadedSource = ""
         previewImg.loadedSource = ""
+        hiResPreviewImg.loadedSource = ""
         lightbox.debouncedPreviewUrl = ""
         lightbox.currentIndex = clamped
         lightbox.trackedAssetId = lightbox.currentAssetId
@@ -327,7 +445,7 @@ Item {
     }
 
     function zoomAt(cursorX: real, cursorY: real, factor: real): void {
-        const oldScale = lightbox.zoomScale, nextScale = Math.max(0.25, Math.min(lightbox.maxZoomScale, oldScale * factor))
+        const oldScale = lightbox.zoomScale, nextScale = Math.max(lightbox.minZoomScale, Math.min(lightbox.maxZoomScale, oldScale * factor))
         if (Math.abs(nextScale - oldScale) < 0.0005) return
         const r = nextScale / oldScale - 1.0
         lightbox.panX -= (cursorX - (stageArea.width - lightbox.inspectorReserve) * 0.5 - lightbox.panX) * r
@@ -338,6 +456,11 @@ Item {
 
     Connections {
         target: LibraryController
+        function onSingleCardDataChanged(cardIndex: int): void {
+            if (lightbox.open && !lightbox.standaloneMode && cardIndex === lightbox.currentIndex) {
+                lightbox.snapshotRev += 1
+            }
+        }
         function onSnapshotChanged(): void {
             lightbox.snapshotRev += 1
             if (!lightbox.open) return
@@ -431,6 +554,25 @@ Item {
         interval: 40
         repeat: false
         onTriggered: if (lightbox.open && lightbox.usePreviewImgPipeline && previewImg.status === Image.Error && lightbox.previewRetryCount < 2) lightbox.previewRetryCount += 1
+    }
+    Timer {
+        id: hiResUpgradeTimer
+        interval: 90
+        repeat: false
+        onTriggered: {
+            if (!lightbox.needHiResDecode) return
+            const target = lightbox.targetHiResEdgeForPipeline
+            if (target > 2560 && lightbox.hiResActiveEdge < target) {
+                lightbox.hiResRetryCount = 0
+                lightbox.hiResActiveEdge = target
+            }
+        }
+    }
+    Timer {
+        id: hiResRetryTimer
+        interval: 80
+        repeat: false
+        onTriggered: if (lightbox.open && lightbox.usePreviewImgPipeline && lightbox.hiResActiveEdge > 2560 && hiResPreviewImg.status === Image.Error && lightbox.hiResRetryCount < 1) lightbox.hiResRetryCount += 1
     }
 
     Timer { id: previewDebounceTimer; interval: 55; repeat: false; onTriggered: if (lightbox.open) lightbox.debouncedPreviewUrl = lightbox.currentPreviewUrl }
@@ -535,7 +677,7 @@ Item {
                     && !hdrStageItem.nativeHdrWindowActive && !(lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready")
                     && !(lightbox.useTiledPipeline && tiledStageItem.status === "ready")
                     && !lightbox.animActiveShowing
-                    && !(lightbox.usePreviewImgPipeline && previewImg.readyForCurrent)
+                    && !(lightbox.usePreviewImgPipeline && (previewImg.readyForCurrent || hiResPreviewImg.showingOverBase))
                     && !lightbox.grayscaleMode
                 source: lightbox.activeDisplay ? lightbox.currentThumbPlaceholderUrl : ""
                 onSourceChanged: if (source.toString() !== loadedSource) loadedSource = ""
@@ -544,15 +686,18 @@ Item {
 
             Image {
                 id: previewImg
+                objectName: "lightboxPreviewImg"
                 property string loadedSource: ""
                 readonly property bool readyForCurrent: lightbox.effectivePreviewSource.length > 0
                     && previewImg.status === Image.Ready
                     && previewImg.source.toString().length > 0
                     && previewImg.loadedSource === previewImg.source.toString()
                 anchors.fill: parent; asynchronous: true; cache: false; smooth: true; fillMode: Image.PreserveAspectFit
-                // 高清预览就绪后直接整帧无隙接管缩略图，避免旧的 90ms opacity 淡入导致 1-2 帧空洞闪烁
+                // 高清预览就绪后直接整帧无隙接管缩略图；当全分辨率升级层就绪且处于放大态时让位给 hiResPreviewImg
                 visible: lightbox.usePreviewImgPipeline && !lightbox.animActiveShowing
-                    && previewImg.readyForCurrent && !lightbox.grayscaleMode
+                    && previewImg.readyForCurrent
+                    && !hiResPreviewImg.showingOverBase
+                    && !lightbox.grayscaleMode
                 source: lightbox.effectivePreviewSource
                 onSourceChanged: if (source.toString() !== loadedSource) loadedSource = ""
                 onStatusChanged: {
@@ -563,6 +708,36 @@ Item {
                         loadedSource = ""
                         if (status === Image.Error && lightbox.open && lightbox.usePreviewImgPipeline && lightbox.previewRetryCount < 2) {
                             previewRetryTimer.restart()
+                        }
+                    }
+                }
+            }
+
+            // 缩放需求超过 2560px 时无缝解码原图分辨率（<= 8192px），解码期间底层 2560px 预览持续可见零闪烁
+            Image {
+                id: hiResPreviewImg
+                objectName: "lightboxHiResPreviewImg"
+                property string loadedSource: ""
+                readonly property bool readyForCurrent: lightbox.effectiveHiResPreviewSource.length > 0
+                    && hiResPreviewImg.status === Image.Ready
+                    && hiResPreviewImg.source.toString().length > 0
+                    && hiResPreviewImg.loadedSource === hiResPreviewImg.source.toString()
+                readonly property bool showingOverBase: lightbox.usePreviewImgPipeline && !lightbox.animActiveShowing
+                    && hiResPreviewImg.readyForCurrent && lightbox.preferHiResDisplay
+                anchors.fill: parent; asynchronous: true; cache: false; smooth: true; fillMode: Image.PreserveAspectFit
+                // 分辨率上限已通过 URL `?edge=` 精确按物理像素传递，避免 Qt 6 `sourceSize` 在 HiDPI 下折算隐式尺寸
+                visible: hiResPreviewImg.showingOverBase && !lightbox.grayscaleMode
+                source: lightbox.effectiveHiResPreviewSource
+                onSourceChanged: if (source.toString() !== loadedSource) loadedSource = ""
+                onStatusChanged: {
+                    if (status === Image.Ready) {
+                        loadedSource = source.toString()
+                        hiResRetryTimer.stop()
+                    } else {
+                        loadedSource = ""
+                        if (status === Image.Error && lightbox.open && lightbox.usePreviewImgPipeline
+                            && lightbox.hiResActiveEdge > 2560 && lightbox.hiResRetryCount < 1) {
+                            hiResRetryTimer.restart()
                         }
                     }
                 }
@@ -624,6 +799,7 @@ Item {
                     if (lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready") return null
                     if (lightbox.useTiledPipeline && tiledStageItem.status === "ready") return null
                     if (lightbox.animActiveShowing) return null
+                    if (hiResPreviewImg.showingOverBase) return hiResPreviewImg
                     if (lightbox.usePreviewImgPipeline && previewImg.readyForCurrent) return previewImg
                     if (lightbox.activeDisplay && thumbImg.readyForCurrent && !hdrStageItem.nativeHdrWindowActive) return thumbImg
                     return null
@@ -636,9 +812,11 @@ Item {
 
             HdrImageItem {
                 id: hdrStageItem
+                objectName: "lightboxHdrStageItem"
                 anchors.fill: parent
                 active: lightbox.useHdrGpuPipeline
                 sourcePath: lightbox.useHdrGpuPipeline ? lightbox.currentAbsPath : ""
+                maxEdge: lightbox.hdrEffectiveMaxEdge
                 exposureEv: lightbox.hdrExposureEv; toneMapMode: lightbox.hdrToneMapMode
                 hdrHeadroom: HdrDisplayMonitor.hdrHeadroom; sdrScale: HdrDisplayMonitor.sdrScale
                 rawLinearDevelop: lightbox.rawLinearDevelop; bgMode: lightbox.bgMode

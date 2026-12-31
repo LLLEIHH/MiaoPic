@@ -53,6 +53,9 @@ public:
     [[nodiscard]] bool hasExposedFrameForCurrent() const noexcept {
         return !m_rhiFailed && m_pixelGen != 0 && m_exposedPresentedGen == m_pixelGen;
     }
+    [[nodiscard]] bool hasAnyExposedFrame() const noexcept {
+        return !m_rhiFailed && m_exposedPresentedGen != 0;
+    }
 
 signals:
     void wheelZoomRequested(double localX, double localY, double angleDeltaY);
