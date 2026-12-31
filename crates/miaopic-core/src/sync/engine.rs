@@ -28,7 +28,7 @@ use crate::sync::{SyncRunReport, SyncScanPolicy};
 
 const MAX_SYNC_THUMB_PROBES: u32 = 64;
 const MAX_SYNC_THUMB_UPLOADS_PER_CYCLE: usize = 256;
-const CHECKPOINT_KEY: &str = "snapshots/checkpoint.json";
+pub(crate) const CHECKPOINT_KEY: &str = "snapshots/checkpoint.json";
 const CHECKPOINT_VERSION: u32 = 2;
 const SNAPSHOT_COMPACT_MIN_SEGS: usize = 32;
 const SNAPSHOT_COMPACT_DELTA_SEGS: usize = 16;
@@ -263,6 +263,24 @@ pub fn compact_snapshot_checkpoint(
         Ok(())
     });
     Ok(checkpoint.ops.len())
+}
+
+/// 序列化从本地索引库 `library.db` 继承生成的初始 NAS 检查点快照（v2）。
+pub(crate) fn encode_seed_checkpoint_bytes(
+    ops: Vec<OpEntry>,
+    created_at: i64,
+) -> MiaoResult<Vec<u8>> {
+    let checkpoint = SnapshotCheckpoint {
+        version: CHECKPOINT_VERSION,
+        created_at: created_at.max(0),
+        covered_segments: Vec::new(),
+        ops,
+        field_hlcs: Vec::new(),
+        tombstones: Vec::new(),
+        id_aliases: Vec::new(),
+    };
+    serde_json::to_vec(&checkpoint)
+        .map_err(|e| MiaoError::Unknown(format!("序列化初始 NAS 检查点快照失败: {e}")))
 }
 
 /// 执行一次完整的统一双向增量同步。

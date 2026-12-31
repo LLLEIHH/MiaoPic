@@ -966,3 +966,301 @@ fn disk_scan_fast_modes_and_merge_anti_clobber_for_skeleton_assets() {
     nas_sess.close().unwrap();
 }
 
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn first_nas_connect_seeds_folder_order_multi_refs_and_metadata_from_converted_indexed_db() {
+    use crate::library_convert::{
+        convert_external_library, LibraryConvertOptions, TargetLibraryKind,
+    };
+    use crate::sync::{sync_now_with_policy, SyncScanPolicy};
+
+    // 1. 构造含自定义非字典序层级 + 一图多文件夹引用 + 标签/评分/注释/链接/颜色的 Eagle 库
+    let eagle_root = TempDir::new().unwrap();
+    let eagle_lib = eagle_root.path().join("StudioRef.library");
+    fs::create_dir_all(eagle_lib.join("images").join("ITEM1.info")).unwrap();
+    let metadata_json = serde_json::json!({
+        "applicationVersion": "4.0.0",
+        "folders": [
+            {
+                "id": "F_Z",
+                "name": "Z_重点参考",
+                "iconColor": "#FF5733",
+                "children": [
+                    { "id": "F_Z_99", "name": "99_终稿", "children": [] },
+                    { "id": "F_Z_00", "name": "00_线稿", "children": [] }
+                ]
+            },
+            { "id": "F_A", "name": "A_角色设定", "children": [] },
+            { "id": "F_01", "name": "01_草图", "children": [] }
+        ]
+    });
+    fs::write(
+        eagle_lib.join("metadata.json"),
+        serde_json::to_vec_pretty(&metadata_json).unwrap(),
+    )
+    .unwrap();
+    let item_dir = eagle_lib.join("images").join("ITEM1.info");
+    fs::write(item_dir.join("hero.png"), tiny_png_bytes(220, 90, 40)).unwrap();
+    let item_meta = serde_json::json!({
+        "id": "ITEM1",
+        "name": "hero",
+        "ext": "png",
+        "size": 128,
+        "width": 4,
+        "height": 4,
+        "star": 5,
+        "annotation": "主视觉设定",
+        "url": "https://example.com/hero",
+        "tags": ["赛博", "主角"],
+        "folders": ["F_Z_99", "F_A", "F_01"],
+        "isDeleted": false
+    });
+    fs::write(
+        item_dir.join("metadata.json"),
+        serde_json::to_vec_pretty(&item_meta).unwrap(),
+    )
+    .unwrap();
+
+    // 2. 先转换为本地索引库，再整体拷贝到另一个路径模拟“从本地拷到 NAS 目录”
+    let converted_tmp = TempDir::new().unwrap();
+    let out = convert_external_library(
+        &LibraryConvertOptions {
+            source_dir: eagle_lib,
+            output_parent_dir: converted_tmp.path().to_path_buf(),
+            target_kind: TargetLibraryKind::Indexed,
+            library_name: Some("StudioConverted".into()),
+            include_deleted: false,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.folders_created, 5);
+    assert_eq!(out.assets_converted, 1);
+    assert_eq!(out.multi_folder_assets, 1);
+    let converted_dir = std::path::PathBuf::from(&out.output_dir);
+
+    let nas_tmp = TempDir::new().unwrap();
+    let nas_dir = nas_tmp.path().join("NAS_Studio");
+    copy_dir_recursive(&converted_dir, &nas_dir);
+    let orig_nas_db_bytes = fs::read(nas_dir.join("library.db")).unwrap();
+
+    // 3. 设备 A 首次作为 NAS 共享库接入：先 MetadataOnly（阶段 1）再 WithDiskScan（阶段 2）
+    let alice_local = TempDir::new().unwrap();
+    let alice_cache = TempDir::new().unwrap();
+    let mut alice_sess = LibrarySession::open(OpenOptions::new(alice_local.path())).unwrap();
+    let alice_db = alice_sess.db_path().to_path_buf();
+
+    let init_a = init_nas_shared_library(&alice_db, &nas_dir, Some("NAS_Studio")).unwrap();
+    assert!(init_a.seeded_from_local_db, "首次接入含本地索引库 library.db 的目录应自动生成初始快照");
+    assert!(nas_dir.join(NAS_SYNC_DIR_NAME).join("snapshots/checkpoint.json").is_file());
+    assert_eq!(
+        fs::read(nas_dir.join("library.db")).unwrap(),
+        orig_nas_db_bytes,
+        "不得修改 NAS 原目录的 library.db"
+    );
+    assert!(!nas_dir.join("library.db-wal").exists(), "不得在 NAS 目录残留 WAL 文件");
+    assert!(!nas_dir.join("library.db-shm").exists(), "不得在 NAS 目录残留 SHM 文件");
+
+    let backend = FsSyncBackend::new(&init_a.sync_dir_path).unwrap();
+    let rep_p1 = sync_now_with_policy(
+        &alice_db,
+        alice_cache.path(),
+        &backend,
+        "dev-alice",
+        false,
+        SyncScanPolicy::MetadataOnly,
+    )
+    .unwrap();
+    assert!(rep_p1.applied_ops >= 8, "阶段 1 应直接从初始 checkpoint 拉取全部目录、素材与多文件夹关联");
+    assert!(!rep_p1.disk_scanned);
+
+    // 阶段 2 完整扫盘对账：不得覆盖顺序、不得重复建目录或重复入库
+    let rep_p2 = sync_nas_indexed_now(&alice_db, alice_cache.path(), &backend, "dev-alice").unwrap();
+    assert_eq!(rep_p2.disk_folders_added, 0, "已有目录应全部复用，不重复新建");
+    assert_eq!(rep_p2.disk_added, 0, "已有素材应全部复用，不重复入库");
+
+    let assert_library_matches_eagle = |sess: &LibrarySession| {
+        let top = folders::list_children(sess.db().conn(), None).unwrap();
+        let top_names: Vec<&str> = top.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            top_names,
+            vec!["Z_重点参考", "A_角色设定", "01_草图"],
+            "顶层文件夹必须严格保持 Eagle 原始顺序而非字典序"
+        );
+        assert_eq!(top[0].color.as_deref(), Some("#FF5733"), "文件夹颜色应完整保留");
+
+        let sub = folders::list_children(sess.db().conn(), Some(&top[0].id)).unwrap();
+        let sub_names: Vec<&str> = sub.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(sub_names, vec!["99_终稿", "00_线稿"], "子文件夹顺序同样必须保持 Eagle 顺序");
+
+        let asset_cnt: i64 = sess
+            .db()
+            .conn()
+            .query_row("SELECT COUNT(*) FROM assets WHERE is_trashed = 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(asset_cnt, 1);
+
+        let (aid, rating, note, url): (String, i64, String, String) = sess
+            .db()
+            .conn()
+            .query_row(
+                "SELECT id, rating, note, source_url FROM assets WHERE file_name = 'hero.png'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(rating, 5);
+        assert_eq!(note, "主视觉设定");
+        assert_eq!(url, "https://example.com/hero");
+
+        let folder_ref_cnt: i64 = sess
+            .db()
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM asset_folders WHERE asset_id = ?1",
+                params![&aid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(folder_ref_cnt, 3, "一张图在 3 个文件夹的引用关系必须全部保留");
+
+        let mut tag_names: Vec<String> = tags::tags_of_asset(sess.db().conn(), &aid)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        tag_names.sort();
+        assert_eq!(tag_names, vec!["主角".to_string(), "赛博".to_string()]);
+    };
+
+    assert_library_matches_eagle(&alice_sess);
+
+    // 4. 设备 B 加入同一 NAS 共享库：不得重复 seed，且应直接拿到完全一致的顺序与元数据
+    let bob_local = TempDir::new().unwrap();
+    let bob_cache = TempDir::new().unwrap();
+    let bob_sess = LibrarySession::open(OpenOptions::new(bob_local.path())).unwrap();
+    let bob_db = bob_sess.db_path().to_path_buf();
+
+    let init_b = init_nas_shared_library(&bob_db, &nas_dir, None).unwrap();
+    assert!(!init_b.seeded_from_local_db, "已有 checkpoint 时第二台设备不得覆盖重导");
+    assert_eq!(init_b.library_id, init_a.library_id);
+
+    let rep_b = sync_nas_indexed_now(&bob_db, bob_cache.path(), &backend, "dev-bob").unwrap();
+    assert_eq!(rep_b.disk_folders_added, 0);
+    assert_eq!(rep_b.disk_added, 0);
+    assert_library_matches_eagle(&bob_sess);
+
+    // 5. Alice 在 NAS 共享库中手动调整文件夹顺序（把 01_草图 拖到最前），同步后 Bob 必须收敛到新顺序
+    let alice_top = folders::list_children(alice_sess.db().conn(), None).unwrap();
+    folders::reorder(
+        alice_sess.db_mut().conn_mut(),
+        &alice_top[2].id,
+        Some(&alice_top[0].id),
+    )
+    .unwrap();
+    let rep_a_move = sync_nas_indexed_now(&alice_db, alice_cache.path(), &backend, "dev-alice").unwrap();
+    assert!(rep_a_move.pushed_ops >= 1);
+    let rep_b_move = sync_nas_indexed_now(&bob_db, bob_cache.path(), &backend, "dev-bob").unwrap();
+    assert!(rep_b_move.applied_ops >= 1);
+
+    let bob_top_after: Vec<String> = folders::list_children(bob_sess.db().conn(), None)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(
+        bob_top_after,
+        vec!["01_草图".to_string(), "Z_重点参考".to_string(), "A_角色设定".to_string()],
+        "初始 seed 之后的手动排序变更必须以更新 HLC 胜出并同步到其他设备"
+    );
+
+    alice_sess.close().unwrap();
+    bob_sess.close().unwrap();
+}
+
+#[test]
+fn nas_seed_skips_managed_library_and_existing_oplogs() {
+    // 1) 同目录存在托管库 library.db 时不得误当作 NAS 索引库继承
+    let managed_dir = TempDir::new().unwrap();
+    {
+        let sess = LibrarySession::open(OpenOptions::new(managed_dir.path())).unwrap();
+        let root_str = managed_dir.path().to_string_lossy().replace('\\', "/");
+        let _root = crate::db::roots::create(
+            sess.db().conn(),
+            crate::db::roots::NewLibraryRoot {
+                name: "ManagedLib",
+                root_path: &root_str,
+                volume_id: None,
+                mode: crate::db::roots::RootMode::Managed,
+            },
+        )
+        .unwrap();
+        crate::db::indexed_fs::persist_library_kind(
+            sess.db().conn(),
+            crate::db::indexed_fs::LibraryKind::Managed,
+            None,
+        )
+        .unwrap();
+        folders::create(sess.db().conn(), None, "虚拟目录").unwrap();
+        sess.close().unwrap();
+    }
+    let work1 = TempDir::new().unwrap();
+    let work1_sess = LibrarySession::open(OpenOptions::new(work1.path())).unwrap();
+    let init1 =
+        init_nas_shared_library(work1_sess.db_path(), managed_dir.path(), Some("Managed")).unwrap();
+    assert!(!init1.seeded_from_local_db, "托管库 library.db 不得被 NAS 索引库继承");
+    assert!(!managed_dir.path().join(NAS_SYNC_DIR_NAME).join("snapshots/checkpoint.json").exists());
+    work1_sess.close().unwrap();
+
+    // 2) 若 .miaopic-sync/oplogs 已有历史同步分片，不得从同目录旧 library.db 覆盖生成 checkpoint
+    let existing_nas = TempDir::new().unwrap();
+    {
+        let sess = LibrarySession::open(OpenOptions::new(existing_nas.path())).unwrap();
+        let root_str = existing_nas.path().to_string_lossy().replace('\\', "/");
+        let r = crate::db::roots::create(
+            sess.db().conn(),
+            crate::db::roots::NewLibraryRoot {
+                name: "OldLocal",
+                root_path: &root_str,
+                volume_id: None,
+                mode: crate::db::roots::RootMode::Indexed,
+            },
+        )
+        .unwrap();
+        crate::db::indexed_fs::persist_library_kind(
+            sess.db().conn(),
+            crate::db::indexed_fs::LibraryKind::LocalIndexed,
+            Some(&r.id),
+        )
+        .unwrap();
+        folders::create(sess.db().conn(), None, "Z_旧目录").unwrap();
+        sess.close().unwrap();
+    }
+    let oplog_dir = existing_nas.path().join(NAS_SYNC_DIR_NAME).join("oplogs").join("dev-old");
+    fs::create_dir_all(&oplog_dir).unwrap();
+    fs::write(oplog_dir.join("0000000000001-0001.jsonl"), "").unwrap();
+
+    let work2 = TempDir::new().unwrap();
+    let work2_sess = LibrarySession::open(OpenOptions::new(work2.path())).unwrap();
+    let init2 =
+        init_nas_shared_library(work2_sess.db_path(), existing_nas.path(), Some("Existing")).unwrap();
+    assert!(!init2.seeded_from_local_db, "已有 oplogs 的共享库严禁再用旧 library.db 生成初始快照");
+    assert!(!existing_nas.path().join(NAS_SYNC_DIR_NAME).join("snapshots/checkpoint.json").exists());
+    work2_sess.close().unwrap();
+}
+
+

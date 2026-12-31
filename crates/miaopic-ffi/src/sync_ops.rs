@@ -232,6 +232,7 @@ pub(crate) fn init_nas_shared_sync(db_path: &Path, nas_dir: &Path, name_hint: Op
         "nasRootPath": init.nas_root_path,
         "syncDirPath": init.sync_dir_path,
         "rootId": init.root_id,
+        "seededFromLocalDb": init.seeded_from_local_db,
         "status": st,
     }))
 }

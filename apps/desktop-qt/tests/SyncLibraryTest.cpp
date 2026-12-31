@@ -443,6 +443,85 @@ private slots:
         engineA.shutdown();
         engineB.shutdown();
     }
+
+    void nasSharedSeedsLocalIndexedOrderAndReconnectsAfterReset() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString nasDir = tmp.filePath(QStringLiteral("nas-seeded-lib"));
+        const QString otherDir = tmp.filePath(QStringLiteral("other-lib"));
+        const QString cfgDir = tmp.filePath(QStringLiteral("cfg-seed"));
+        QVERIFY(QDir().mkpath(nasDir));
+        QVERIFY(QDir().mkpath(otherDir));
+        QVERIFY(QDir().mkpath(cfgDir));
+
+        miaopic::AppShellController shell(nullptr);
+        shell.initialize(cfgDir);
+        miaopic::EngineController engine(nullptr);
+        QVERIFY(engine.initialize());
+        miaopic::MediaRegistry reg(nullptr);
+        reg.setCacheRoot(tmp.filePath(QStringLiteral("cache-seed")));
+        miaopic::LibraryController lib(nullptr);
+        lib.initialize(&engine, &reg, &shell, cfgDir, false);
+        miaopic::OrganizeController org(nullptr);
+        org.initialize(&engine, &lib, &shell);
+        miaopic::BoardController board(nullptr);
+        board.initialize(&engine, &lib, &reg, &shell);
+        miaopic::SyncController sync(nullptr);
+        sync.initialize(&engine, &lib, &board, &reg, &shell, cfgDir);
+
+        // 1. 先创建本地索引库，并按非字典序建立三个文件夹：Z_最后 -> M_中间 -> A_最前
+        sync.createIndexedLibrary(nasDir);
+        QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen() && lib.libraryKind() == QStringLiteral("indexed"), 8000);
+
+        org.createFolder(QString(), QStringLiteral("Z_最后"));
+        QTRY_COMPARE_WITH_TIMEOUT(lib.flatFolders().size(), 1, 5000);
+        org.createFolder(QString(), QStringLiteral("M_中间"));
+        QTRY_COMPARE_WITH_TIMEOUT(lib.flatFolders().size(), 2, 5000);
+        org.createFolder(QString(), QStringLiteral("A_最前"));
+        QTRY_COMPARE_WITH_TIMEOUT(lib.flatFolders().size(), 3, 5000);
+
+        auto folderNames = [&lib]() {
+            QStringList names;
+            for (const QVariant& fv : lib.flatFolders()) {
+                names.append(fv.toMap().value(QStringLiteral("name")).toString());
+            }
+            return names;
+        };
+        const QStringList expectedOrder{QStringLiteral("Z_最后"), QStringLiteral("M_中间"),
+                                        QStringLiteral("A_最前")};
+        QCOMPARE(folderNames(), expectedOrder);
+
+        // 切换到另一个库释放本地索引库句柄，再将该目录作为 NAS 共享库接入
+        sync.createManagedLibrary(otherDir, QStringLiteral("Other"));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            lib.libraryOpen() && lib.libraryKind() == QStringLiteral("managed"), 8000);
+
+        // 2. 首次作为 NAS 共享库接入：应自动从 library.db 继承顺序，而非退化为字典序
+        sync.joinOrCreateNasSharedLibrary(nasDir);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            sync.isNasShared() && !sync.syncing() && lib.flatFolders().size() == 3, 15000);
+        QCOMPARE(folderNames(), expectedOrder);
+        QVERIFY(QFileInfo::exists(
+            QDir(nasDir).filePath(QStringLiteral(".miaopic-sync/snapshots/checkpoint.json"))));
+        const QString firstLocalWorkDb = lib.currentDbPath();
+
+        // 3. 模拟用户删除 .miaopic-sync 后重新连接同一 NAS 目录（不得撞上残留本地工作库报错）
+        sync.openLibraryFromDir(QDir(otherDir).filePath(QStringLiteral("Other")));
+        QTRY_VERIFY_WITH_TIMEOUT(
+            lib.libraryOpen() && lib.libraryKind() == QStringLiteral("managed"), 8000);
+        QVERIFY(QDir(QDir(nasDir).filePath(QStringLiteral(".miaopic-sync"))).removeRecursively());
+
+        sync.joinOrCreateNasSharedLibrary(nasDir);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            sync.isNasShared() && !sync.syncing() && lib.flatFolders().size() == 3, 15000);
+        QVERIFY2(sync.lastError().isEmpty(), qPrintable(sync.lastError()));
+        QVERIFY(lib.currentDbPath() != firstLocalWorkDb);
+        QCOMPARE(folderNames(), expectedOrder);
+
+        sync.stopTimers();
+        lib.shutdown();
+        engine.shutdown();
+    }
 };
 
 QTEST_MAIN(SyncLibraryTest)

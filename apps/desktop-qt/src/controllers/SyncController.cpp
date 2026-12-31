@@ -524,18 +524,29 @@ void SyncController::finishJoinNasSharedLibrary(const QString& nasDir,
             if (slug.size() >= 20) break;
         }
         if (slug.isEmpty()) slug = QStringLiteral("nas");
-        const QString suffix = !manifestLibId.isEmpty()
-                                   ? manifestLibId.left(10)
-                                   : QString::fromLatin1(
-                                         QCryptographicHash::hash(
-                                             AppPaths::canonicalPathKey(nasDir).toUtf8(),
-                                             QCryptographicHash::Sha256)
-                                             .toHex()
-                                             .left(10));
-        const QString localWorkDir = QDir(baseDir).filePath(
+        const QString baseSuffix = !manifestLibId.isEmpty()
+                                       ? manifestLibId.left(10)
+                                       : QString::fromLatin1(
+                                             QCryptographicHash::hash(
+                                                 AppPaths::canonicalPathKey(nasDir).toUtf8(),
+                                                 QCryptographicHash::Sha256)
+                                                 .toHex()
+                                                 .left(10));
+        QString suffix = baseSuffix;
+        QString localWorkDir = QDir(baseDir).filePath(
             QStringLiteral("shared-libraries/%1-%2").arg(slug, suffix));
-        QDir().mkpath(localWorkDir);
         localDbPath = QDir(localWorkDir).filePath(QStringLiteral("library.db"));
+        // 若 NAS 目录尚无 manifest（首次建库或删除 .miaopic-sync 后重连），避免复用曾绑定旧 libraryId 的残留本地工作库
+        if (manifestLibId.isEmpty() && QFileInfo::exists(localDbPath)) {
+            for (int n = 2; n <= 9999; ++n) {
+                suffix = QStringLiteral("%1-%2").arg(baseSuffix).arg(n);
+                localWorkDir = QDir(baseDir).filePath(
+                    QStringLiteral("shared-libraries/%1-%2").arg(slug, suffix));
+                localDbPath = QDir(localWorkDir).filePath(QStringLiteral("library.db"));
+                if (!QFileInfo::exists(localDbPath)) break;
+            }
+        }
+        QDir().mkpath(localWorkDir);
     }
 
     m_pending = {};
