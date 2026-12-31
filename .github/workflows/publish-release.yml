@@ -1,0 +1,94 @@
+name: Publish GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to publish (e.g. v1.0.2)"
+        required: true
+        type: string
+      build_run_id:
+        description: "Workflow run ID of Build Windows x64 Installer"
+        required: true
+        type: string
+      title:
+        description: "Release title (defaults to 'MiaoPic <tag>')"
+        required: false
+        default: ""
+        type: string
+      browser_ext_source_tag:
+        description: "Optional existing release tag to copy unchanged browser extension zips from"
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Keep release as draft after uploading assets"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish-release:
+    name: Upload Verified Assets to GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Download Windows build artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh run download "${{ inputs.build_run_id }}" \
+            -R "${{ github.repository }}" \
+            -n MiaoPic-Setup-win-x64 \
+            -D release-assets
+          gh run download "${{ inputs.build_run_id }}" \
+            -R "${{ github.repository }}" \
+            -n MiaoPic-Plugin-Library-Converter-win-x64 \
+            -D release-assets
+          if [ -n "${{ inputs.browser_ext_source_tag }}" ]; then
+            gh release download "${{ inputs.browser_ext_source_tag }}" \
+              -R "${{ github.repository }}" \
+              -p "miaopic-browser-capture-*.zip" \
+              -D release-assets
+          fi
+          ls -la release-assets
+
+      - name: Verify SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c MiaoPic-Setup-win-x64.exe.sha256
+          for f in miaopic.library-converter-*.mplugin.sha256; do
+            sha256sum -c "$f"
+          done
+          sha256sum *
+
+      - name: Create Release and upload assets
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          TITLE="${{ inputs.title }}"
+          if [ -z "$TITLE" ]; then
+            TITLE="MiaoPic ${TAG}"
+          fi
+          DRAFT_FLAG=""
+          LATEST_FLAG="--latest"
+          if [ "${{ inputs.draft }}" = "true" ]; then
+            DRAFT_FLAG="--draft"
+            LATEST_FLAG=""
+          fi
+          gh release create "$TAG" \
+            -R "${{ github.repository }}" \
+            --verify-tag \
+            --title "$TITLE" \
+            --notes "Release ${TAG} assets uploaded from workflow run #${{ inputs.build_run_id }}." \
+            $DRAFT_FLAG \
+            $LATEST_FLAG \
+            release-assets/*
