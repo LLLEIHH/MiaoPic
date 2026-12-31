@@ -913,13 +913,13 @@ private slots:
     void updateControllerMetadataAndPersistenceRoundTrip() {
         QTemporaryDir cfgDir;
         QVERIFY(cfgDir.isValid());
-        QCoreApplication::setApplicationVersion(QStringLiteral("1.0.1"));
+        QCoreApplication::setApplicationVersion(QStringLiteral("1.0.2"));
 
         {
             miaopic::UpdateController ctrl(nullptr);
             ctrl.initialize(nullptr, nullptr, cfgDir.path());
-            QCOMPARE(ctrl.appVersion(), QStringLiteral("1.0.1"));
-            QCOMPARE(ctrl.ffiVersion(), QStringLiteral("1.0.1"));
+            QCOMPARE(ctrl.appVersion(), QStringLiteral("1.0.2"));
+            QCOMPARE(ctrl.ffiVersion(), QStringLiteral("1.0.2"));
             QCOMPARE(ctrl.repoUrl(), QStringLiteral("https://github.com/LLLEIHH/MiaoPic"));
             QVERIFY(ctrl.licenseName().contains(QStringLiteral("GPL-3.0")));
             QVERIFY(ctrl.autoCheckEnabled());
