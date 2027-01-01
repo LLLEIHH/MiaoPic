@@ -10,6 +10,7 @@ use crate::library_api::dispatch_blocking_async;
 use crate::ping::MiaoFfiAsyncCallback;
 use crate::plugin_mgmt_ops;
 use crate::plugin_ops;
+use crate::plugin_store_ops;
 use crate::runtime::{MiaoEngineHandle, MiaoFfiEventCallback};
 
 #[no_mangle]
@@ -150,4 +151,52 @@ pub unsafe extern "C" fn miaopic_plugin_cleanup_data_async(
     callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
 ) -> MiaoFfiResult {
     dispatch_db_str(handle, request_id, db_path, plugin_id, "plugin_id", callback, user_data, plugin_ops::plugin_cleanup_data_sync)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_plugin_store_register_progress_listener(
+    event_cb: MiaoFfiEventCallback,
+    event_user_data: *mut c_void,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        plugin_store_ops::set_progress_listener(event_cb, event_user_data as usize);
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn miaopic_plugin_store_cancel_download() -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(plugin_store_ops::cancel_download))
+        .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_plugin_store_fetch_catalog_async(
+    handle: *const MiaoEngineHandle,
+    request_id: u64,
+    request_json: *const c_char,
+    callback: MiaoFfiAsyncCallback,
+    user_data: *mut c_void,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let req = req_cstr(request_json, "request_json")?;
+        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
+            plugin_store_ops::plugin_store_fetch_catalog_sync(&req)
+        }))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_plugin_store_install_async(
+    handle: *const MiaoEngineHandle,
+    request_id: u64,
+    request_json: *const c_char,
+    callback: MiaoFfiAsyncCallback,
+    user_data: *mut c_void,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let req = req_cstr(request_json, "request_json")?;
+        Ok(dispatch_blocking_async(handle, request_id, callback, user_data, move || {
+            plugin_store_ops::plugin_store_install_sync(&req)
+        }))
+    })
 }

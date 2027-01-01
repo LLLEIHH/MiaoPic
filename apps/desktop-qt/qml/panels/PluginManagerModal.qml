@@ -14,14 +14,16 @@ MGlassSplitModal {
     property var pendingImportPreview: null
     property bool hasPendingPreview: false
 
-    property string activeSection: "all"      // "all" | "enabled" | "sidecar" | "l3"
-    property string activeCategory: "all"     // "all" | "official" | "thirdparty" | "meta" | "l3"
+    property string activeSection: "all"      // "all" | "enabled" | "sidecar" | "l3" | "store"
+    property string activeCategory: "all"     // local: "all"|"official"|"thirdparty"|"meta"|"l3" · store: "all"|"official"|"import-export"|"meta"|"updates"
     property string searchQuery: ""
     property string viewMode: "list"          // "list" | "grid"
     property int currentPage: 0
     readonly property int pageSize: viewMode === "grid" ? 6 : 5
+    readonly property bool isStoreView: modalRoot.activeSection === "store"
     // 按插件 ID 持久保存展开态与未保存草稿，避免启停开关触发模型刷新后销毁卡片展开状态
     property var expandedDetailsMap: ({})
+    property var expandedStoreDetailsMap: ({})
     property var expandedSettingsMap: ({})
     property var draftSettingsByPlugin: ({})
 
@@ -104,11 +106,48 @@ MGlassSplitModal {
         return out
     }
 
-    readonly property int totalPages: Math.max(1, Math.ceil(modalRoot.filteredItems.length / modalRoot.pageSize))
+    readonly property var storeItems: PluginStoreController.items ? PluginStoreController.items : []
+
+    readonly property var filteredStoreItems: {
+        const q = modalRoot.searchQuery.trim().toLowerCase()
+        const out = []
+        for (let i = 0; i < modalRoot.storeItems.length; ++i) {
+            const item = modalRoot.storeItems[i]
+            const cat = String(item.category || "").toLowerCase()
+
+            if (modalRoot.activeCategory === "official" && item.official !== true) continue
+            if (modalRoot.activeCategory === "import-export" && cat !== "import-export") continue
+            if (modalRoot.activeCategory === "meta" && cat !== "ai" && cat !== "metadata") continue
+            if (modalRoot.activeCategory === "updates" && item.isUpdateAvailable !== true) continue
+
+            if (q.length > 0) {
+                const hay = (
+                    String(item.name || "") + " " +
+                    String(item.id || "") + " " +
+                    String(item.author || "") + " " +
+                    String(item.summary || "") + " " +
+                    String(item.description || "") + " " +
+                    (item.tags ? item.tags.join(" ") : "")
+                ).toLowerCase()
+                if (hay.indexOf(q) < 0) continue
+            }
+            out.push(item)
+        }
+        return out
+    }
+
+    readonly property int activeFilteredCount: modalRoot.isStoreView
+        ? modalRoot.filteredStoreItems.length
+        : modalRoot.filteredItems.length
+    readonly property int totalPages: Math.max(1, Math.ceil(modalRoot.activeFilteredCount / modalRoot.pageSize))
     readonly property int safePage: Math.max(0, Math.min(modalRoot.currentPage, modalRoot.totalPages - 1))
     readonly property var pagedItems: {
         const start = modalRoot.safePage * modalRoot.pageSize
         return modalRoot.filteredItems.slice(start, start + modalRoot.pageSize)
+    }
+    readonly property var pagedStoreItems: {
+        const start = modalRoot.safePage * modalRoot.pageSize
+        return modalRoot.filteredStoreItems.slice(start, start + modalRoot.pageSize)
     }
 
     function syncFromController(): void { PluginController.refreshPlugins() }
@@ -129,6 +168,14 @@ MGlassSplitModal {
         if (on) next[pid] = true
         else delete next[pid]
         modalRoot.expandedDetailsMap = next
+    }
+
+    function setStoreCardDetailsExpanded(pid: string, on: bool): void {
+        if (!pid || pid.length === 0) return
+        const next = Object.assign({}, modalRoot.expandedStoreDetailsMap)
+        if (on) next[pid] = true
+        else delete next[pid]
+        modalRoot.expandedStoreDetailsMap = next
     }
 
     function setCardSettingsExpanded(pid: string, on: bool): void {
@@ -159,13 +206,20 @@ MGlassSplitModal {
             if (searchInput.text !== "") searchInput.text = ""
             resetPage()
             syncFromController()
+            if (modalRoot.isStoreView) PluginStoreController.ensureCatalogLoaded()
         } else {
             modalRoot.expandedDetailsMap = ({})
+            modalRoot.expandedStoreDetailsMap = ({})
             modalRoot.expandedSettingsMap = ({})
             modalRoot.draftSettingsByPlugin = ({})
         }
     }
-    onActiveSectionChanged: resetPage()
+    onActiveSectionChanged: {
+        resetPage()
+        if (modalRoot.open && modalRoot.isStoreView) {
+            PluginStoreController.ensureCatalogLoaded()
+        }
+    }
     onActiveCategoryChanged: resetPage()
     onSearchQueryChanged: resetPage()
     onViewModeChanged: resetPage()
@@ -174,6 +228,7 @@ MGlassSplitModal {
         target: PluginController
         function onPluginInspectCompleted(ok: bool, preview: var, error: string): void {
             if (ok) {
+                if (modalRoot.isStoreView) modalRoot.activeSection = "all"
                 modalRoot.pendingImportPreview = preview
                 modalRoot.hasPendingPreview = true
                 cardsFlick.contentY = 0
@@ -218,7 +273,8 @@ MGlassSplitModal {
                 { id: "all",     icon: "puzzle",  label: "全部插件",  count: modalRoot.allItems.length },
                 { id: "enabled", icon: "check",   label: "已启用",    count: modalRoot.enabledCount },
                 { id: "sidecar", icon: "package", label: "功能扩展",  count: modalRoot.sidecarPlugins.length },
-                { id: "l3",      icon: "cpu",     label: "格式编解码", count: modalRoot.l3Codecs.length }
+                { id: "l3",      icon: "cpu",     label: "格式编解码", count: modalRoot.l3Codecs.length },
+                { id: "store",   icon: "globe",   label: "插件商店",  count: PluginStoreController.totalCount, dot: PluginStoreController.updateCount > 0 }
             ]
             onTriggered: (secId) => {
                 modalRoot.activeSection = secId
@@ -319,7 +375,7 @@ MGlassSplitModal {
                         radius: 16
                         leadingIconName: "search"
                         clearable: true
-                        placeholder: "搜索插件…"
+                        placeholder: modalRoot.isStoreView ? "搜索商店插件…" : "搜索插件…"
                         bgColor: Theme.bgInput
                         focusBgColor: Theme.bgInputFocus
                         borderColor: Theme.borderSubtle
@@ -389,11 +445,14 @@ MGlassSplitModal {
 
                 MIconButton {
                     iconName: "refresh"
-                    tooltipText: "刷新"
+                    tooltipText: modalRoot.isStoreView ? "刷新插件商店" : "刷新"
                     buttonSize: 30
                     iconSize: 15
                     circular: true
-                    onClicked: PluginController.refreshPlugins()
+                    enabled: modalRoot.isStoreView ? !PluginStoreController.loading : true
+                    onClicked: modalRoot.isStoreView
+                        ? PluginStoreController.refreshCatalog(true)
+                        : PluginController.refreshPlugins()
                 }
 
                 MIconButton {
@@ -419,13 +478,23 @@ MGlassSplitModal {
             spacing: 8
 
             Repeater {
-                model: [
-                    { id: "all",        label: "全部" },
-                    { id: "official",   label: "官方内置" },
-                    { id: "thirdparty", label: "第三方" },
-                    { id: "meta",       label: "元信息 / AI" },
-                    { id: "l3",         label: "格式编解码" }
-                ]
+                model: modalRoot.isStoreView
+                    ? [
+                        { id: "all",           label: "全部" },
+                        { id: "official",      label: "官方精选" },
+                        { id: "import-export", label: "导入迁移" },
+                        { id: "meta",          label: "元信息 / AI" },
+                        { id: "updates",       label: PluginStoreController.updateCount > 0
+                            ? ("可更新 (" + PluginStoreController.updateCount + ")")
+                            : "可更新" }
+                    ]
+                    : [
+                        { id: "all",        label: "全部" },
+                        { id: "official",   label: "官方内置" },
+                        { id: "thirdparty", label: "第三方" },
+                        { id: "meta",       label: "元信息 / AI" },
+                        { id: "l3",         label: "格式编解码" }
+                    ]
                 delegate: Rectangle {
                     id: catPill
                     required property var modelData
@@ -464,8 +533,38 @@ MGlassSplitModal {
             Item { Layout.fillWidth: true }
 
             MPill {
-                visible: modalRoot.l3Rejected.length > 0
+                visible: !modalRoot.isStoreView && modalRoot.l3Rejected.length > 0
                 label: "已拦截 " + modalRoot.l3Rejected.length + " 个不合规库"
+            }
+
+            Rectangle {
+                visible: modalRoot.isStoreView
+                implicitWidth: repoRow.implicitWidth + 16
+                implicitHeight: 24
+                radius: 12
+                color: repoMouse.containsMouse ? Theme.bgHover : Theme.bgChip
+
+                RowLayout {
+                    id: repoRow
+                    anchors.centerIn: parent
+                    spacing: 5
+                    MIcon { name: "globe"; size: 12; color: Theme.textMuted }
+                    MText {
+                        text: PluginStoreController.repoSlug
+                        color: Theme.textSecondary
+                        fontSize: Theme.fontSize2xs
+                        fontFamily: Theme.fontMono
+                    }
+                    MIcon { name: "external"; size: 11; color: Theme.textMuted }
+                }
+
+                MouseArea {
+                    id: repoMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: PluginStoreController.openStoreRepo()
+                }
             }
         }
 
@@ -488,21 +587,177 @@ MGlassSplitModal {
                 spacing: 12
 
                 PluginImportPreviewCard {
-                    visible: modalRoot.hasPendingPreview
+                    visible: !modalRoot.isStoreView && modalRoot.hasPendingPreview
                     previewData: modalRoot.pendingImportPreview ? modalRoot.pendingImportPreview : ({})
                     busy: PluginController.importing
                     onConfirmImport: (srcPath, overwrite) => PluginController.importPlugin(srcPath, overwrite)
                     onCancelled: modalRoot.clearPendingPreview()
                 }
 
-                // 列表视图
+                // ══════════════ 插件商店：离线缓存提示条 ══════════════
+                Rectangle {
+                    Layout.fillWidth: true
+                    visible: modalRoot.isStoreView && PluginStoreController.staleWarning.length > 0
+                    implicitHeight: staleRow.implicitHeight + 14
+                    radius: Theme.radiusSm
+                    color: Theme.statusBusySoft
+                    border.width: 1
+                    border.color: Theme.statusBusyRing
+
+                    RowLayout {
+                        id: staleRow
+                        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 12; rightMargin: 10 }
+                        spacing: 8
+                        MIcon { name: "info"; size: 14; color: Theme.statusBusy }
+                        MText {
+                            Layout.fillWidth: true
+                            text: PluginStoreController.staleWarning
+                            color: Theme.textPrimary
+                            fontSize: Theme.fontSizeXs
+                            wrap: true
+                        }
+                        MButton {
+                            text: "重试"
+                            compact: true
+                            variant: "ghost"
+                            enabled: !PluginStoreController.loading
+                            onClicked: PluginStoreController.refreshCatalog(true)
+                        }
+                    }
+                }
+
+                // ══════════════ 插件商店：列表视图 ══════════════
                 ColumnLayout {
                     Layout.fillWidth: true
-                    visible: modalRoot.viewMode === "list" && modalRoot.pagedItems.length > 0
+                    visible: modalRoot.isStoreView && modalRoot.viewMode === "list" && modalRoot.pagedStoreItems.length > 0
                     spacing: 12
 
                     Repeater {
-                        model: modalRoot.viewMode === "list" ? modalRoot.pagedItems : []
+                        model: (modalRoot.isStoreView && modalRoot.viewMode === "list") ? modalRoot.pagedStoreItems : []
+                        delegate: PluginStoreCardItem {
+                            id: storeListCard
+                            required property var modelData
+                            readonly property string cardPid: String(storeListCard.modelData.id || "")
+                            storeData: storeListCard.modelData
+                            compactGrid: false
+                            managedState: true
+                            detailsExpanded: Boolean(modalRoot.expandedStoreDetailsMap[storeListCard.cardPid])
+                            onDetailsToggled: (pid, on) => modalRoot.setStoreCardDetailsExpanded(pid, on)
+                        }
+                    }
+                }
+
+                // ══════════════ 插件商店：2 列网格视图 ══════════════
+                GridLayout {
+                    Layout.fillWidth: true
+                    visible: modalRoot.isStoreView && modalRoot.viewMode === "grid" && modalRoot.pagedStoreItems.length > 0
+                    columns: 2
+                    columnSpacing: 12
+                    rowSpacing: 12
+
+                    Repeater {
+                        model: (modalRoot.isStoreView && modalRoot.viewMode === "grid") ? modalRoot.pagedStoreItems : []
+                        delegate: PluginStoreCardItem {
+                            id: storeGridCard
+                            required property var modelData
+                            readonly property string cardPid: String(storeGridCard.modelData.id || "")
+                            storeData: storeGridCard.modelData
+                            compactGrid: true
+                            managedState: true
+                            detailsExpanded: Boolean(modalRoot.expandedStoreDetailsMap[storeGridCard.cardPid])
+                            onDetailsToggled: (pid, on) => modalRoot.setStoreCardDetailsExpanded(pid, on)
+                        }
+                    }
+                }
+
+                // ══════════════ 插件商店：加载 / 错误 / 空状态 ══════════════
+                Item {
+                    Layout.fillWidth: true
+                    visible: modalRoot.isStoreView && modalRoot.pagedStoreItems.length === 0
+                    implicitHeight: storeStateCol.implicitHeight + 64
+
+                    ColumnLayout {
+                        id: storeStateCol
+                        anchors.centerIn: parent
+                        width: Math.min(parent.width - 32, 400)
+                        spacing: 8
+
+                        MIcon {
+                            Layout.alignment: Qt.AlignHCenter
+                            name: PluginStoreController.loading
+                                ? "refresh"
+                                : (PluginStoreController.errorMessage.length > 0 ? "info" : "globe")
+                            size: 28
+                            color: PluginStoreController.errorMessage.length > 0 ? Theme.statusBusy : Theme.textMuted
+                        }
+                        MText {
+                            Layout.alignment: Qt.AlignHCenter
+                            Layout.fillWidth: true
+                            horizontalAlignment: Qt.AlignHCenter
+                            text: {
+                                if (PluginStoreController.loading) return "正在拉取插件商店目录…"
+                                if (PluginStoreController.errorMessage.length > 0) return "无法加载插件商店"
+                                if (modalRoot.searchQuery.trim().length > 0 || modalRoot.activeCategory !== "all") return "未找到匹配的商店插件"
+                                return "插件商店暂无可用插件"
+                            }
+                            color: Theme.textEmphasis
+                            fontSize: Theme.fontSizeMd
+                            fontWeight: Theme.weightEmphasis
+                        }
+                        MText {
+                            Layout.alignment: Qt.AlignHCenter
+                            Layout.fillWidth: true
+                            horizontalAlignment: Qt.AlignHCenter
+                            text: {
+                                if (PluginStoreController.loading) return "来源：" + PluginStoreController.repoSlug + "（自动匹配当前更新源）"
+                                if (PluginStoreController.errorMessage.length > 0) return PluginStoreController.errorMessage
+                                if (modalRoot.searchQuery.trim().length > 0 || modalRoot.activeCategory !== "all") return "尝试清空搜索词或切换分类查看全部官方商店插件"
+                                return "所有商店插件仅从 " + PluginStoreController.repoSlug + " 下载并强校验 SHA-256"
+                            }
+                            color: Theme.textMuted
+                            fontSize: Theme.fontSizeXs
+                            wrap: true
+                        }
+                        RowLayout {
+                            Layout.alignment: Qt.AlignHCenter
+                            Layout.topMargin: 4
+                            spacing: 8
+                            visible: !PluginStoreController.loading
+
+                            MButton {
+                                visible: modalRoot.searchQuery.trim().length > 0 || modalRoot.activeCategory !== "all"
+                                text: "查看全部"
+                                compact: true
+                                onClicked: {
+                                    modalRoot.activeCategory = "all"
+                                    modalRoot.searchQuery = ""
+                                    searchInput.text = ""
+                                }
+                            }
+                            MButton {
+                                text: "刷新商店"
+                                compact: true
+                                variant: "primary"
+                                onClicked: PluginStoreController.refreshCatalog(true)
+                            }
+                            MButton {
+                                text: "打开仓库"
+                                compact: true
+                                variant: "ghost"
+                                onClicked: PluginStoreController.openStoreRepo()
+                            }
+                        }
+                    }
+                }
+
+                // 列表视图（本地插件）
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: !modalRoot.isStoreView && modalRoot.viewMode === "list" && modalRoot.pagedItems.length > 0
+                    spacing: 12
+
+                    Repeater {
+                        model: (!modalRoot.isStoreView && modalRoot.viewMode === "list") ? modalRoot.pagedItems : []
                         delegate: PluginCardItem {
                             id: listCard
                             required property var modelData
@@ -522,16 +777,16 @@ MGlassSplitModal {
                     }
                 }
 
-                // 2 列网格视图
+                // 2 列网格视图（本地插件）
                 GridLayout {
                     Layout.fillWidth: true
-                    visible: modalRoot.viewMode === "grid" && modalRoot.pagedItems.length > 0
+                    visible: !modalRoot.isStoreView && modalRoot.viewMode === "grid" && modalRoot.pagedItems.length > 0
                     columns: 2
                     columnSpacing: 12
                     rowSpacing: 12
 
                     Repeater {
-                        model: modalRoot.viewMode === "grid" ? modalRoot.pagedItems : []
+                        model: (!modalRoot.isStoreView && modalRoot.viewMode === "grid") ? modalRoot.pagedItems : []
                         delegate: PluginCardItem {
                             id: gridCard
                             required property var modelData
@@ -554,7 +809,7 @@ MGlassSplitModal {
                 // 空状态引导（无框居中排版）
                 Item {
                     Layout.fillWidth: true
-                    visible: modalRoot.pagedItems.length === 0 && !modalRoot.hasPendingPreview
+                    visible: !modalRoot.isStoreView && modalRoot.pagedItems.length === 0 && !modalRoot.hasPendingPreview
                     implicitHeight: emptyCol.implicitHeight + 64
 
                     ColumnLayout {
@@ -637,7 +892,13 @@ MGlassSplitModal {
 
             MText {
                 anchors { left: parent.left; leftMargin: 16; verticalCenter: parent.verticalCenter }
-                text: modalRoot.filteredItems.length + " 项"
+                text: {
+                    const base = modalRoot.activeFilteredCount + " 项"
+                    if (!modalRoot.isStoreView) return base
+                    if (PluginStoreController.loading && modalRoot.activeFilteredCount > 0) return base + " · 正在刷新…"
+                    if (PluginStoreController.fromCache && modalRoot.activeFilteredCount > 0) return base + " · 本地缓存"
+                    return base
+                }
                 color: Theme.textMuted
                 fontFamily: Theme.fontMono
                 fontSize: Theme.fontSizeXs

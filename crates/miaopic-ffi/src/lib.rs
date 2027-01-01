@@ -46,6 +46,7 @@ pub mod ping;
 pub mod plugin_api;
 pub mod plugin_mgmt_ops;
 pub mod plugin_ops;
+pub mod plugin_store_ops;
 pub mod runtime;
 pub mod search_api;
 pub mod search_ops;

@@ -34,6 +34,7 @@ AppCoordinator::AppCoordinator(QObject* parent)
       m_transferController(nullptr),
       m_boardController(nullptr),
       m_pluginController(nullptr),
+      m_pluginStoreController(nullptr),
       m_aiMcpController(nullptr),
       m_syncController(nullptr),
       m_assetContextController(nullptr),
@@ -85,6 +86,7 @@ void AppCoordinator::bindSingletons(bool active) {
     set(m_transferController);
     set(m_boardController);
     set(m_pluginController);
+    set(m_pluginStoreController);
     set(m_aiMcpController);
     set(m_syncController);
     set(m_assetContextController);
@@ -132,6 +134,9 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
     m_colorController.initialize(&m_hdrDisplayMonitor, &m_mediaLabController, &m_libraryController,
                                  &m_appShellController, opts.customConfigDir);
     m_updateController.initialize(&m_engineController, &m_appShellController, opts.customConfigDir);
+    m_pluginStoreController.initialize(&m_engineController, &m_pluginController,
+                                       &m_updateController, &m_appShellController,
+                                       opts.customConfigDir);
 
     bindSingletons(true);
     if (!opts.disableAutoUpdateCheck) {
@@ -417,6 +422,7 @@ void AppCoordinator::teardown() {
     // 4. 主动取消全部在途生产者（导入、插件 Sidecar、预览解码/预热、目录监听、缩略图预热/预生成）
     m_importController.cancelImport();
     m_pluginController.cancelRunningAction();
+    m_pluginStoreController.shutdown();
     m_aiMcpController.shutdown();
     m_updateController.shutdown();
     m_transferController.cancelPendingPreloads();

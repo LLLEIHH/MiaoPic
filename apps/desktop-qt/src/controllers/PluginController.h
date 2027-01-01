@@ -107,6 +107,10 @@ public:
     [[nodiscard]] bool importing() const noexcept { return m_importing; }
     [[nodiscard]] QString lastSummary() const { return m_lastSummary; }
     [[nodiscard]] QString officialPluginsDir() const { return m_officialPluginsDir; }
+    [[nodiscard]] QString userPluginsDir() const { return m_userPluginsDir; }
+    [[nodiscard]] QStringList officialDirs() const { return m_officialDirs; }
+    [[nodiscard]] QStringList binDirs() const { return m_binDirs; }
+    void onStorePluginInstalled(const QString& pluginId);
 
 signals:
     void pluginsChanged();

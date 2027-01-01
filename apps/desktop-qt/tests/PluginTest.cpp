@@ -13,6 +13,8 @@
 #include "controllers/LibraryController.h"
 #include "controllers/OrganizeController.h"
 #include "controllers/PluginController.h"
+#include "controllers/PluginStoreController.h"
+#include "controllers/UpdateController.h"
 #include "providers/MediaRegistry.h"
 
 namespace {
@@ -571,6 +573,150 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(uninstSpy.count(), 1, 5000);
         QCOMPARE(uninstSpy.at(0).at(1).toBool(), true);
 
+        library.shutdown();
+        engine.shutdown();
+    }
+
+    void pluginStoreMergesLocalStateAndDetectsUpdates() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+
+        const QString officialRoot = QDir(tmp.path()).filePath(QStringLiteral("official"));
+        const QString userRoot = QDir(tmp.path()).filePath(QStringLiteral("user"));
+        const QString configDir = QDir(tmp.path()).filePath(QStringLiteral("cfg"));
+        QVERIFY(QDir().mkpath(QDir(officialRoot).filePath(QStringLiteral("miaopic.builtin-demo"))));
+        QVERIFY(QDir().mkpath(QDir(userRoot).filePath(QStringLiteral("miaopic.library-converter"))));
+        QVERIFY(QDir().mkpath(QDir(userRoot).filePath(QStringLiteral("demo.uptodate"))));
+
+        auto writeManifest = [](const QString& dir, const QByteArray& manifestJson) {
+            QFile mf(QDir(dir).filePath(QStringLiteral("manifest.json")));
+            QVERIFY(mf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            mf.write(manifestJson);
+            QFile pf(QDir(dir).filePath(QStringLiteral("plugin.py")));
+            QVERIFY(pf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            pf.write("print('ok')\n");
+        };
+
+        writeManifest(
+            QDir(officialRoot).filePath(QStringLiteral("miaopic.builtin-demo")),
+            R"({"id":"miaopic.builtin-demo","name":"官方内置","version":"1.0.0","apiVersion":"1.0","minAppVersion":">=1.0.0","runtime":"python","main":"plugin.py","permissions":["library:read"],"activationEvents":["onAction:a"],"contributes":{"actions":[{"id":"a","title":"A","placements":["commandPalette"]}]}})");
+        writeManifest(
+            QDir(userRoot).filePath(QStringLiteral("miaopic.library-converter")),
+            R"({"id":"miaopic.library-converter","name":"素材库转换器","version":"1.0.0","apiVersion":"1.0","minAppVersion":">=1.0.0","runtime":"python","main":"plugin.py","permissions":["fs:read","fs:write","library:write"],"activationEvents":["onAction:a"],"contributes":{"actions":[{"id":"a","title":"A","placements":["commandPalette"]}]}})");
+        writeManifest(
+            QDir(userRoot).filePath(QStringLiteral("demo.uptodate")),
+            R"({"id":"demo.uptodate","name":"最新插件","version":"2.1.0","apiVersion":"1.0","minAppVersion":">=1.0.0","runtime":"python","main":"plugin.py","permissions":["library:read"],"activationEvents":["onAction:a"],"contributes":{"actions":[{"id":"a","title":"A","placements":["commandPalette"]}]}})");
+
+        miaopic::EngineController engine(nullptr);
+        miaopic::AppShellController shell(nullptr);
+        miaopic::LibraryController library(nullptr);
+        miaopic::OrganizeController organize(nullptr);
+        miaopic::PluginController plugins(nullptr);
+        miaopic::UpdateController updater(nullptr);
+        miaopic::PluginStoreController store(nullptr);
+        miaopic::MediaRegistry registry;
+
+        shell.setSystemTrayDisabled(true);
+        shell.initialize(configDir);
+        engine.initialize();
+        QVERIFY(engine.ready());
+        library.initialize(&engine, &registry, &shell, configDir);
+        organize.initialize(&engine, &library, &shell);
+        plugins.initialize(&engine, &library, &organize, &shell, configDir);
+        plugins.setSearchDirs({officialRoot}, {userRoot}, {});
+        plugins.refreshPlugins();
+        QTRY_COMPARE_WITH_TIMEOUT(plugins.plugins().size(), 3, 5000);
+
+        updater.initialize(&engine, &shell, configDir);
+        store.initialize(&engine, &plugins, &updater, &shell, configDir);
+
+        QCOMPARE(store.repoSlug(), QStringLiteral("LLLEIHH/MiaoPic-Plugins"));
+        QCOMPARE(store.repoUrl(), QStringLiteral("https://github.com/LLLEIHH/MiaoPic-Plugins"));
+
+        const QString fakeSha = QString(64, QLatin1Char('a'));
+        const QVariantList rawCatalog = {
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("miaopic.library-converter")},
+                {QStringLiteral("name"), QStringLiteral("素材库转换器")},
+                {QStringLiteral("version"), QStringLiteral("1.1.0")},
+                {QStringLiteral("compatible"), true},
+                {QStringLiteral("permissions"), QStringList{QStringLiteral("fs:read"), QStringLiteral("fs:write"), QStringLiteral("library:write")}},
+                {QStringLiteral("packageUrl"), QStringLiteral("https://github.com/LLLEIHH/MiaoPic-Plugins/releases/download/v1.1.0/miaopic.library-converter-v1.1.0-win-x64.mplugin")},
+                {QStringLiteral("packageSha256"), fakeSha},
+                {QStringLiteral("packageSize"), 1024},
+            },
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("demo.uptodate")},
+                {QStringLiteral("name"), QStringLiteral("最新插件")},
+                {QStringLiteral("version"), QStringLiteral("2.1.0")},
+                {QStringLiteral("compatible"), true},
+                {QStringLiteral("permissions"), QStringList{QStringLiteral("library:read")}},
+                {QStringLiteral("packageUrl"), QStringLiteral("https://github.com/LLLEIHH/MiaoPic-Plugins/releases/download/v2.1.0/demo.uptodate-v2.1.0.mplugin")},
+                {QStringLiteral("packageSha256"), fakeSha},
+                {QStringLiteral("packageSize"), 512},
+            },
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("demo.brand-new")},
+                {QStringLiteral("name"), QStringLiteral("全新插件")},
+                {QStringLiteral("version"), QStringLiteral("1.0.0")},
+                {QStringLiteral("compatible"), true},
+                {QStringLiteral("permissions"), QStringList{QStringLiteral("library:read")}},
+                {QStringLiteral("packageUrl"), QStringLiteral("https://github.com/LLLEIHH/MiaoPic-Plugins/releases/download/v1.0.0/demo.brand-new-v1.0.0.mplugin")},
+                {QStringLiteral("packageSha256"), fakeSha},
+                {QStringLiteral("packageSize"), 256},
+            },
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("miaopic.builtin-demo")},
+                {QStringLiteral("name"), QStringLiteral("官方内置")},
+                {QStringLiteral("version"), QStringLiteral("2.0.0")},
+                {QStringLiteral("compatible"), true},
+                {QStringLiteral("permissions"), QStringList{QStringLiteral("library:read")}},
+                {QStringLiteral("packageUrl"), QStringLiteral("https://github.com/LLLEIHH/MiaoPic-Plugins/releases/download/v2.0.0/miaopic.builtin-demo-v2.0.0.mplugin")},
+                {QStringLiteral("packageSha256"), fakeSha},
+                {QStringLiteral("packageSize"), 256},
+            },
+            QVariantMap{
+                {QStringLiteral("id"), QStringLiteral("demo.future")},
+                {QStringLiteral("name"), QStringLiteral("高版本插件")},
+                {QStringLiteral("version"), QStringLiteral("1.0.0")},
+                {QStringLiteral("compatible"), false},
+                {QStringLiteral("incompatibilityReason"), QStringLiteral("需要 MiaoPic v9.0.0 及以上")},
+                {QStringLiteral("permissions"), QStringList{QStringLiteral("library:read")}},
+                {QStringLiteral("packageUrl"), QStringLiteral("https://github.com/LLLEIHH/MiaoPic-Plugins/releases/download/v1.0.0/demo.future-v1.0.0.mplugin")},
+                {QStringLiteral("packageSha256"), fakeSha},
+                {QStringLiteral("packageSize"), 256},
+            },
+        };
+
+        store.applyRawCatalogForTest(rawCatalog, QStringLiteral("2027-01-01T08:00:00Z"), false);
+        QCOMPARE(store.totalCount(), 5);
+        QCOMPARE(store.updateCount(), 1);
+
+        QHash<QString, QVariantMap> byId;
+        for (const QVariant& iv : store.items()) {
+            const QVariantMap m = iv.toMap();
+            byId.insert(m.value(QStringLiteral("id")).toString(), m);
+        }
+
+        QCOMPARE(byId[QStringLiteral("miaopic.library-converter")].value(QStringLiteral("installState")).toString(),
+                 QStringLiteral("update_available"));
+        QCOMPARE(byId[QStringLiteral("miaopic.library-converter")].value(QStringLiteral("installedVersion")).toString(),
+                 QStringLiteral("1.0.0"));
+        QCOMPARE(byId[QStringLiteral("miaopic.library-converter")].value(QStringLiteral("hasHighRiskPerms")).toBool(),
+                 true);
+        QCOMPARE(byId[QStringLiteral("demo.uptodate")].value(QStringLiteral("installState")).toString(),
+                 QStringLiteral("installed"));
+        QCOMPARE(byId[QStringLiteral("demo.brand-new")].value(QStringLiteral("installState")).toString(),
+                 QStringLiteral("not_installed"));
+        QCOMPARE(byId[QStringLiteral("demo.brand-new")].value(QStringLiteral("hasHighRiskPerms")).toBool(),
+                 false);
+        QCOMPARE(byId[QStringLiteral("miaopic.builtin-demo")].value(QStringLiteral("installState")).toString(),
+                 QStringLiteral("official_builtin"));
+        QCOMPARE(byId[QStringLiteral("demo.future")].value(QStringLiteral("installState")).toString(),
+                 QStringLiteral("incompatible"));
+
+        store.shutdown();
+        updater.shutdown();
         library.shutdown();
         engine.shutdown();
     }

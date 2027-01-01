@@ -215,6 +215,7 @@ set(_qml_panels
     qml/panels/InspectorPluginPanel.qml
     qml/panels/PluginActionDialog.qml
     qml/panels/PluginCardItem.qml
+    qml/panels/PluginStoreCardItem.qml
     qml/panels/PluginSettingsForm.qml
     qml/panels/PluginImportPreviewCard.qml
     qml/panels/PluginManagerModal.qml
@@ -335,6 +336,8 @@ qt_add_qml_module(miaopic_controllers
         src/controllers/PluginController.cpp
         src/controllers/PluginControllerOps.cpp
         src/controllers/PluginControllerImport.cpp
+        src/controllers/PluginStoreController.h
+        src/controllers/PluginStoreController.cpp
         src/controllers/AiMcpController.h
         src/controllers/AiMcpController.cpp
         src/controllers/AiMcpControllerM2.cpp

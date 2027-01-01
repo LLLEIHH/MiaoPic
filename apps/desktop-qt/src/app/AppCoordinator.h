@@ -16,6 +16,7 @@
 #include "controllers/MediaLabController.h"
 #include "controllers/OrganizeController.h"
 #include "controllers/PluginController.h"
+#include "controllers/PluginStoreController.h"
 #include "controllers/SearchController.h"
 #include "controllers/StudioController.h"
 #include "controllers/SyncController.h"
@@ -80,6 +81,7 @@ public:
     [[nodiscard]] TransferController& transfer() noexcept { return m_transferController; }
     [[nodiscard]] BoardController& board() noexcept { return m_boardController; }
     [[nodiscard]] PluginController& plugin() noexcept { return m_pluginController; }
+    [[nodiscard]] PluginStoreController& pluginStore() noexcept { return m_pluginStoreController; }
     [[nodiscard]] AiMcpController& aiMcp() noexcept { return m_aiMcpController; }
     [[nodiscard]] SyncController& sync() noexcept { return m_syncController; }
     [[nodiscard]] AssetContextController& assetContext() noexcept {
@@ -106,6 +108,7 @@ private:
     TransferController m_transferController;
     BoardController m_boardController;
     PluginController m_pluginController;
+    PluginStoreController m_pluginStoreController;
     AiMcpController m_aiMcpController;
     SyncController m_syncController;
     AssetContextController m_assetContextController;

@@ -1364,6 +1364,23 @@ struct MiaoFfiResult miaopic_plugin_cleanup_data_async(const struct MiaoEngineHa
                                                        MiaoFfiAsyncCallback callback,
                                                        void *user_data);
 
+void miaopic_plugin_store_register_progress_listener(MiaoFfiEventCallback event_cb,
+                                                     void *event_user_data);
+
+bool miaopic_plugin_store_cancel_download(void);
+
+struct MiaoFfiResult miaopic_plugin_store_fetch_catalog_async(const struct MiaoEngineHandle *handle,
+                                                              uint64_t request_id,
+                                                              const char *request_json,
+                                                              MiaoFfiAsyncCallback callback,
+                                                              void *user_data);
+
+struct MiaoFfiResult miaopic_plugin_store_install_async(const struct MiaoEngineHandle *handle,
+                                                        uint64_t request_id,
+                                                        const char *request_json,
+                                                        MiaoFfiAsyncCallback callback,
+                                                        void *user_data);
+
 struct MiaoFfiResult miaopic_search_parse(const char *query_text);
 
 struct MiaoFfiResult miaopic_smart_folder_create_async(const struct MiaoEngineHandle *handle,

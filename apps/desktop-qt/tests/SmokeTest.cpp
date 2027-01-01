@@ -98,6 +98,8 @@ int main(int argc, char* argv[]) {
         engine.singletonInstance<miaopic::BoardController*>("MiaoPic", "BoardController");
     auto* qmlPluginCtrl =
         engine.singletonInstance<miaopic::PluginController*>("MiaoPic", "PluginController");
+    auto* qmlPluginStoreCtrl =
+        engine.singletonInstance<miaopic::PluginStoreController*>("MiaoPic", "PluginStoreController");
     auto* qmlAiMcpCtrl =
         engine.singletonInstance<miaopic::AiMcpController*>("MiaoPic", "AiMcpController");
     auto* qmlSyncCtrl =
@@ -114,7 +116,9 @@ int main(int argc, char* argv[]) {
         qmlLibraryCtrl != &coordinator.library() || qmlImportCtrl != &coordinator.importCtrl() ||
         qmlOrganizeCtrl != &coordinator.organize() || qmlSearchCtrl != &coordinator.search() ||
         qmlTransferCtrl != &coordinator.transfer() || qmlBoardCtrl != &coordinator.board() ||
-        qmlPluginCtrl != &coordinator.plugin() || qmlAiMcpCtrl != &coordinator.aiMcp() ||
+        qmlPluginCtrl != &coordinator.plugin() ||
+        qmlPluginStoreCtrl != &coordinator.pluginStore() ||
+        qmlAiMcpCtrl != &coordinator.aiMcp() ||
         qmlSyncCtrl != &coordinator.sync() || qmlAssetCtxCtrl != &coordinator.assetContext() ||
         qmlStudioCtrl != &coordinator.studio() || qmlUpdateCtrl != &coordinator.updater()) {
         qCritical() << "[Smoke] QML singleton identity mismatch!"

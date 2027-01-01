@@ -17,6 +17,16 @@ void PluginController::openUserPluginsDir() {
     QDesktopServices::openUrl(QUrl::fromLocalFile(m_userPluginsDir));
 }
 
+void PluginController::onStorePluginInstalled(const QString& pluginId) {
+    if (!pluginId.isEmpty() && m_disabledIds.remove(pluginId)) {
+        saveDisabledIds();
+    }
+    if (!m_userPluginsDir.isEmpty() && !m_userDirs.contains(m_userPluginsDir)) {
+        m_userDirs.append(m_userPluginsDir);
+    }
+    refreshPluginsInternal(false);
+}
+
 void PluginController::inspectPluginSource(const QString& pathOrUrl) {
     if (m_engine == nullptr || !m_engine->ready()) return;
     const QString localPath = AppPaths::toCleanLocalPath(pathOrUrl);
