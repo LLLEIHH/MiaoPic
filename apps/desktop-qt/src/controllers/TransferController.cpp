@@ -470,26 +470,55 @@ void TransferController::saveRawImageToFile(const QImage& img, const QString& lo
         showToast(QStringLiteral("保存图像失败：无效目标路径"), QStringLiteral("error"));
         return;
     }
-    QString finalPath = localPath.trimmed();
+    QString finalPath = AppPaths::toCleanLocalPath(localPath);
     if (!finalPath.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive)) {
         finalPath += QStringLiteral(".png");
     }
+    struct SaveResult {
+        bool ok = false;
+        QString errorText;
+    };
     UiAsync::runOnPool(
         m_pool, this,
-        [img, finalPath]() {
+        [img, finalPath]() -> SaveResult {
             const QByteArray pngBytes = encodeQImageToPngBytes(img);
-            if (pngBytes.isEmpty()) return false;
+            if (pngBytes.isEmpty()) {
+                return {false, QStringLiteral("PNG 编码失败")};
+            }
+            const QString parentDir = QFileInfo(finalPath).absolutePath();
+            if (!parentDir.isEmpty()) {
+                QDir().mkpath(parentDir);
+            }
             QSaveFile sf(finalPath);
-            if (!sf.open(QIODevice::WriteOnly)) return false;
-            if (sf.write(pngBytes) != pngBytes.size()) return false;
-            return sf.commit();
+            sf.setDirectWriteFallback(true);
+            if (sf.open(QIODevice::WriteOnly)) {
+                if (sf.write(pngBytes) == pngBytes.size() && sf.commit()) {
+                    return {true, {}};
+                }
+            }
+            const QString saveErr = sf.errorString();
+            // 某些 OneDrive / 杀软 / 桌面壳扩展会拦截 QSaveFile 临时文件原子重命名，回退到直接覆写目标文件
+            QFile directFile(finalPath);
+            if (directFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                const qint64 written = directFile.write(pngBytes);
+                directFile.flush();
+                directFile.close();
+                if (written == pngBytes.size()) {
+                    return {true, {}};
+                }
+            }
+            const QString directErr = directFile.errorString();
+            return {false, !directErr.isEmpty() ? directErr : saveErr};
         },
-        [this, finalPath](bool ok) {
-            if (ok) {
+        [this, finalPath](SaveResult res) {
+            if (res.ok) {
                 showToast(QStringLiteral("已保存当前帧：%1").arg(QFileInfo(finalPath).fileName()),
                           QStringLiteral("ok"));
             } else {
-                showToast(QStringLiteral("保存当前帧失败，请检查目标目录写权限"),
+                const QString detail = res.errorText.trimmed().isEmpty()
+                                           ? QStringLiteral("请检查目标目录写权限")
+                                           : res.errorText.trimmed();
+                showToast(QStringLiteral("保存当前帧失败（%1）").arg(detail),
                           QStringLiteral("error"));
             }
         });

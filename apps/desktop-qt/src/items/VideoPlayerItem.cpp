@@ -10,6 +10,7 @@
 #include <QQuickWindow>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
+#include <QStandardPaths>
 #include <rhi/qrhi.h>
 
 #include <algorithm>
@@ -593,9 +594,37 @@ void VideoPlayerItem::handleEngineState(const VideoPlaybackSnapshot& snap) {
 }
 
 QString VideoPlayerItem::suggestedFrameFileName(const QString& videoFileName) const {
-    QString stem = QFileInfo(videoFileName.isEmpty() ? m_sourcePath : videoFileName).completeBaseName();
-    if (stem.trimmed().isEmpty()) stem = QStringLiteral("video");
+    const QString rawStem =
+        QFileInfo(videoFileName.isEmpty() ? m_sourcePath : videoFileName).completeBaseName();
+    QString stem = AppPaths::sanitizeFileComponent(rawStem.trimmed());
+    if (stem.isEmpty()) stem = QStringLiteral("video");
     return QStringLiteral("%1_frame_%2.png").arg(stem, formatMsFileStamp(m_positionMs));
+}
+
+QUrl VideoPlayerItem::suggestedFrameSaveUrl(const QString& videoFileName,
+                                            const QUrl& preferredFolderUrl) const {
+    const QString fileName = suggestedFrameFileName(videoFileName);
+    QString baseDir;
+    if (preferredFolderUrl.isValid() && preferredFolderUrl.isLocalFile()) {
+        const QString cand = AppPaths::toCleanLocalPath(preferredFolderUrl.toString());
+        const QFileInfo fi(cand);
+        if (fi.exists() && fi.isDir() && !QDir(cand).isRoot()) {
+            baseDir = cand;
+        }
+    }
+    if (baseDir.isEmpty()) {
+        baseDir = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
+    }
+    if (baseDir.isEmpty()) {
+        baseDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    }
+    if (baseDir.isEmpty()) {
+        baseDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    }
+    if (baseDir.isEmpty()) {
+        baseDir = QDir::homePath();
+    }
+    return QUrl::fromLocalFile(QDir(baseDir).filePath(fileName));
 }
 
 QImage VideoPlayerItem::grabCurrentFrameImage(bool mirrorX, bool mirrorY,
@@ -734,9 +763,8 @@ void VideoPlayerItem::copyCurrentFrameToClipboard(bool mirrorX, bool mirrorY, in
 
 void VideoPlayerItem::saveCurrentFrameToFile(const QUrl& fileUrl, bool mirrorX, bool mirrorY,
                                              int userRotationDeg) {
-    const QString localPath =
-        fileUrl.isLocalFile() ? fileUrl.toLocalFile() : fileUrl.toString();
-    if (localPath.trimmed().isEmpty()) return;
+    const QString localPath = AppPaths::toCleanLocalPath(fileUrl.toString());
+    if (localPath.isEmpty()) return;
 
     std::shared_ptr<const DecodedVideoFrame> frame = m_engine ? m_engine->currentFrame() : nullptr;
     if (!frame) {

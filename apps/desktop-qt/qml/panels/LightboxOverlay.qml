@@ -381,7 +381,10 @@ Item {
         if (!lightbox.useVideoPipeline || !videoStageItem.hasFrame) return
         if (videoStageItem.playing) videoStageItem.pause()
         const fn = lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
-        saveFrameDialog.selectedFile = "file:///" + videoStageItem.suggestedFrameFileName(fn)
+        const suggested = videoStageItem.suggestedFrameSaveUrl(fn, saveFrameDialog.currentFolder)
+        if (suggested.toString().length > 0) {
+            saveFrameDialog.selectedFile = suggested
+        }
         saveFrameDialog.open()
     }
 

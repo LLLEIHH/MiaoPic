@@ -117,6 +117,10 @@ public:
     /// 生成推荐的截帧文件名：`{视频名}_frame_{HH-MM-SS-mmm}.png`
     Q_INVOKABLE QString suggestedFrameFileName(const QString& videoFileName) const;
 
+    /// 生成完整的合法本地保存 URL（自动清理非法文件名字符并锚定桌面/上次目录，避免无盘符 URL 指向 C:\ 根目录）。
+    Q_INVOKABLE QUrl suggestedFrameSaveUrl(const QString& videoFileName,
+                                           const QUrl& preferredFolderUrl = QUrl()) const;
+
     /// 截取当前帧并直接入库至指定文件夹（记录 `asset_lineage(relation_type = "video_frame")` 血缘）。
     Q_INVOKABLE void captureToLibrary(const QString& sourceAssetId, const QString& videoFileName,
                                       const QString& targetFolderId = QString(),

@@ -481,6 +481,33 @@ private slots:
                                 .arg(rgba[midOff + 1])
                                 .arg(rgba[midOff + 2])));
         miaopic_video_free_buffer(rgba);
+
+        // 3. 校验另存为默认 URL 始终包含真实可写父目录（无盘符 file:///xxx.png 会指向 C:\ 导致无权限）
+        miaopic::VideoPlayerItem saveCheckPlayer;
+        const QUrl suggestedUrl = saveCheckPlayer.suggestedFrameSaveUrl(
+            QStringLiteral("演示:片段#1?.mp4"), QUrl::fromLocalFile(m_tmp.path()));
+        QVERIFY(suggestedUrl.isValid() && suggestedUrl.isLocalFile());
+        const QString suggestedLocal = suggestedUrl.toLocalFile();
+        QVERIFY2(!suggestedLocal.startsWith(QLatin1Char('/')),
+                 qPrintable(QStringLiteral("Windows 路径不应是无盘符根路径: %1").arg(suggestedLocal)));
+        QCOMPARE(QFileInfo(suggestedLocal).absolutePath(), QFileInfo(m_tmp.path()).absoluteFilePath());
+        QVERIFY(suggestedLocal.endsWith(QStringLiteral(".png")));
+        QVERIFY(!QFileInfo(suggestedLocal).fileName().contains(QLatin1Char(':')));
+        QVERIFY(!QFileInfo(suggestedLocal).fileName().contains(QLatin1Char('?')));
+
+        // 实测通过 saveCurrentFrameToFile 异步保存 PNG 到临时目录可读可写
+        saveCheckPlayer.setAutoPlay(false);
+        saveCheckPlayer.setMuted(true);
+        saveCheckPlayer.setActive(true);
+        saveCheckPlayer.setSourcePath(redMp4);
+        QTRY_VERIFY_WITH_TIMEOUT(saveCheckPlayer.hasFrame(), 5000);
+        const QString outPng = m_tmp.filePath(QStringLiteral("saved_frame_check.png"));
+        saveCheckPlayer.saveCurrentFrameToFile(QUrl::fromLocalFile(outPng), false, false, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(outPng) && QFileInfo(outPng).size() > 100, 5000);
+        QImage reloaded(outPng);
+        QVERIFY(!reloaded.isNull());
+        QCOMPARE(reloaded.size(), QSize(320, 180));
+        saveCheckPlayer.prepareForSwitch();
     }
 
 private:
