@@ -41,6 +41,8 @@ struct AssetCardRecord {
     QString absPath;
     bool isOffline = false;
     QString hdrType = QStringLiteral("none");
+    QString mediaKind = QStringLiteral("image");
+    qint64 durationMs = 0;
     QString colorMode = QStringLiteral("RGB");
     int bitDepth = 8;
     QString iccProfile;

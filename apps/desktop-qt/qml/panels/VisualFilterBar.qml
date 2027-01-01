@@ -74,7 +74,8 @@ Item {
                     chipStyle: true; multiSelect: true; chipHeight: 26; chipPaddingX: 7; spacing: 2
                     model: [
                         { id: "png", label: "PNG" }, { id: "jpg", label: "JPG" }, { id: "webp", label: "WEBP" },
-                        { id: "psd", label: "PSD" }, { id: "svg", label: "SVG" }, { id: "hdr", label: ".HDR" }, { id: "raw", label: "RAW" }
+                        { id: "psd", label: "PSD" }, { id: "svg", label: "SVG" }, { id: "hdr", label: ".HDR" }, { id: "raw", label: "RAW" },
+                        { id: "video", label: "视频" }
                     ]
                     selectedValues: LibraryController.filterExtensions
                     onSelected: (v) => LibraryController.toggleExtensionFilter(String(v))

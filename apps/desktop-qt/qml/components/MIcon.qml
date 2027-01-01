@@ -152,6 +152,30 @@ Item {
             return "<path d='M7 5L19 12L7 19Z' " + s + "/>"
         case "pause":
             return "<path d='M8 5V19M16 5V19' " + s + "/>"
+        case "step-back":
+            return "<path d='M6 5V19' " + s + "/>"
+                + "<path d='M18 5L9.5 12L18 19Z' " + s + "/>"
+        case "step-forward":
+            return "<path d='M6 5L14.5 12L6 19Z' " + s + "/>"
+                + "<path d='M18 5V19' " + s + "/>"
+        case "volume":
+            return "<path d='M4 9.5H8L13 5.5V18.5L8 14.5H4Z' " + s + "/>"
+                + "<path d='M16.5 9A4.2 4.2 0 0 1 16.5 15' " + s + "/>"
+                + "<path d='M19 6.8A7.2 7.2 0 0 1 19 17.2' " + s + "/>"
+        case "volume-mute":
+            return "<path d='M4 9.5H8L13 5.5V18.5L8 14.5H4Z' " + s + "/>"
+                + "<path d='M16.5 9.5L21 14.5M21 9.5L16.5 14.5' " + s + "/>"
+        case "repeat":
+            return "<path d='M17 3.5L20 6.5L17 9.5' " + s + "/>"
+                + "<path d='M4 11V9.5A3 3 0 0 1 7 6.5H20' " + s + "/>"
+                + "<path d='M7 20.5L4 17.5L7 14.5' " + s + "/>"
+                + "<path d='M20 13V14.5A3 3 0 0 1 17 17.5H4' " + s + "/>"
+        case "camera":
+            return "<path d='M4 8.5A2 2 0 0 1 6 6.5H8.5L10 4.5H14L15.5 6.5H18A2 2 0 0 1 20 8.5V17.5A2 2 0 0 1 18 19.5H6A2 2 0 0 1 4 17.5Z' " + s + "/>"
+                + "<circle cx='12' cy='13' r='3.2' " + s + "/>"
+        case "video":
+            return "<rect x='3' y='5.5' width='13.5' height='13' rx='2' " + s + "/>"
+                + "<path d='M16.5 10L21 7.5V16.5L16.5 14Z' " + s + "/>"
         case "filmstrip":
             return "<rect x='3' y='5' width='18' height='14' rx='2' " + s + "/>"
                 + "<path d='M3 14H21M9 14V19M15 14V19' " + s + "/>"

@@ -217,6 +217,7 @@ Window {
         pageIndex: root.currentPageIndex
         boardCropActive: boardLoader.item !== null && Boolean(boardLoader.item.cropOverlayActive)
         lightboxOpen: lightbox.open
+        lightboxIsVideo: lightbox.currentIsVideo
         lightboxAssetId: lightbox.currentAssetId
         gallerySelectedIds: galleryView.selectedAssetIds
         lastFocusScope: root.lastFocusScope
@@ -786,6 +787,7 @@ Window {
             readonly property bool fullyOpaque: item ? (Boolean(item.open) && Number(item.revealProgress) >= 0.98) : false
             readonly property int currentIndex: item ? Number(item.currentIndex) : -1
             readonly property string currentAssetId: item ? String(item.currentAssetId) : ""
+            readonly property bool currentIsVideo: item ? Boolean(item.useVideoPipeline) : false
             readonly property string currentThumbUrl: item ? String(item.currentThumbUrl) : ""
 
             function openAt(idx: int): void {

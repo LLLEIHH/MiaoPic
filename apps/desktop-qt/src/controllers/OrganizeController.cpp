@@ -86,6 +86,28 @@ void OrganizeController::loadAssetDetail(const QString& assetId) {
                        formatTimestamp(o.value(QStringLiteral("mtimeMs")).toInteger()));
             map.insert(QStringLiteral("extUpper"),
                        o.value(QStringLiteral("ext")).toString().toUpper());
+            const QString mediaKind =
+                o.value(QStringLiteral("mediaKind")).toString(QStringLiteral("image"));
+            const qint64 durMs = o.value(QStringLiteral("durationMs")).toInteger(0);
+            map.insert(QStringLiteral("mediaKind"), mediaKind);
+            map.insert(QStringLiteral("isVideo"), mediaKind == QStringLiteral("video"));
+            map.insert(QStringLiteral("durationMs"), durMs);
+            if (durMs > 0) {
+                const qint64 totalSec = durMs / 1000;
+                const qint64 hrs = totalSec / 3600;
+                const qint64 mins = (totalSec % 3600) / 60;
+                const qint64 secs = totalSec % 60;
+                map.insert(QStringLiteral("durationText"),
+                           hrs > 0 ? QStringLiteral("%1:%2:%3")
+                                         .arg(hrs)
+                                         .arg(mins, 2, 10, QLatin1Char('0'))
+                                         .arg(secs, 2, 10, QLatin1Char('0'))
+                                   : QStringLiteral("%1:%2")
+                                         .arg(mins, 2, 10, QLatin1Char('0'))
+                                         .arg(secs, 2, 10, QLatin1Char('0')));
+            } else {
+                map.insert(QStringLiteral("durationText"), QStringLiteral("—"));
+            }
             const bool isOffline = o.value(QStringLiteral("isOffline")).toBool();
             map.insert(QStringLiteral("thumbUrl"),
                        isOffline ? QString()

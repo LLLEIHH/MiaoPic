@@ -367,6 +367,9 @@ pub(crate) fn decode_raw_with_icc(
             let (nw, nh) = (img.width, img.height);
             Ok((img, nw, nh, None))
         }
+        ImageFormat::Video => Err(MiaoError::DecodeFailed(
+            "视频素材须通过流式文件路径接口抽取代表帧".into(),
+        )),
         other => {
             let img = decode_with_image_crate(other, bytes)?;
             let (nw, nh) = (img.width, img.height);

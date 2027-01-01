@@ -21,6 +21,8 @@ struct MasonryCardSnapshot {
     bool offline = false;
     QString assetId;
     QString hdrType;
+    QString mediaKind;
+    qint64 durationMs = 0;
     QString colorBadge;
     int rating = 0;
     QString ext;
@@ -54,6 +56,8 @@ public:
     [[nodiscard]] virtual bool cardOfflineForIndex(uint32_t) const { return false; }
     [[nodiscard]] virtual QString cardAssetIdForIndex(uint32_t) const { return {}; }
     [[nodiscard]] virtual QString cardHdrTypeForIndex(uint32_t) const { return {}; }
+    [[nodiscard]] virtual QString cardMediaKindForIndex(uint32_t) const { return QStringLiteral("image"); }
+    [[nodiscard]] virtual qint64 cardDurationMsForIndex(uint32_t) const { return 0; }
     [[nodiscard]] virtual QString cardColorBadgeForIndex(uint32_t) const { return {}; }
     [[nodiscard]] virtual int cardRatingForIndex(uint32_t) const { return 0; }
     [[nodiscard]] virtual QString cardExtForIndex(uint32_t) const { return {}; }
@@ -73,6 +77,8 @@ public:
         out.offline = cardOfflineForIndex(itemIndex);
         out.assetId = cardAssetIdForIndex(itemIndex);
         out.hdrType = cardHdrTypeForIndex(itemIndex);
+        out.mediaKind = cardMediaKindForIndex(itemIndex);
+        out.durationMs = cardDurationMsForIndex(itemIndex);
         out.colorBadge = cardColorBadgeForIndex(itemIndex);
         out.rating = cardRatingForIndex(itemIndex);
         out.ext = cardExtForIndex(itemIndex);

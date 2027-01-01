@@ -37,6 +37,7 @@ pub mod sync_safety;
 pub mod tags;
 pub mod taxonomy;
 pub mod util;
+pub mod video_meta;
 pub mod watch_inboxes;
 
 pub use asset_detail::{

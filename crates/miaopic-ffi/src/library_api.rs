@@ -156,6 +156,20 @@ pub unsafe extern "C" fn miaopic_import_clipboard_async(
 }
 
 #[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn miaopic_import_video_frame_async(
+    handle: *const MiaoEngineHandle, request_id: u64, db_path: *const c_char, png_ptr: *const u8,
+    png_len: usize, file_name: *const c_char, target_folder_id: *const c_char,
+    source_asset_id: *const c_char, pts_ms: i64, frame_index: i64,
+    callback: MiaoFfiAsyncCallback, user_data: *mut c_void,
+) -> MiaoFfiResult {
+    clipboard_import::import_video_frame_async_impl(
+        handle, request_id, db_path, png_ptr, png_len, file_name, target_folder_id,
+        source_asset_id, pts_ms, frame_index, callback, user_data,
+    )
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn miaopic_watcher_start_all_indexed(
     handle: *const MiaoEngineHandle, db_path: *const c_char, debounce_ms: u32,
     event_cb: MiaoFfiEventCallback, event_user_data: *mut c_void,

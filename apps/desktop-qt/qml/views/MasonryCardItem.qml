@@ -17,6 +17,8 @@ Item {
     property bool cardOffline: false
     property string cardAssetId: ""
     property string cardHdrType: ""
+    property string cardMediaKind: "image"
+    property real cardDurationMs: 0
     property string cardColorBadge: ""
     property int cardRating: 0
     property string cardExt: ""
@@ -43,6 +45,18 @@ Item {
 
     readonly property bool shouldLoadThumb: card.galleryActive && card.visible && !card.cardHydrating && !card.cardOffline && card.cardImageUrl.length > 0 && (!card.cardFastScrolling || card.cardInViewport || thumbItem.ready)
     readonly property bool isHdrAsset: card.cardHdrType.length > 0 && card.cardHdrType !== "none"
+    readonly property bool isVideoAsset: card.cardMediaKind === "video"
+        || ["MP4", "M4V", "MOV", "MKV", "WEBM", "AVI", "WMV", "FLV", "TS", "M2TS", "MTS", "MPG", "MPEG", "OGV", "3GP"].indexOf(card.cardExt.toUpperCase()) >= 0
+    readonly property string formattedDuration: {
+        const ms = Math.max(0, Math.round(card.cardDurationMs))
+        if (ms <= 0) return ""
+        const totalSec = Math.floor(ms / 1000)
+        const hrs = Math.floor(totalSec / 3600)
+        const mins = Math.floor((totalSec % 3600) / 60)
+        const secs = totalSec % 60
+        const pad2 = (n) => (n < 10 ? ("0" + n) : String(n))
+        return hrs > 0 ? (hrs + ":" + pad2(mins) + ":" + pad2(secs)) : (pad2(mins) + ":" + pad2(secs))
+    }
     readonly property real physicalWidth: card.cardLodSettled
         ? (Math.max(1, mediaArea.width > 0 ? mediaArea.width : (card.width - 2)) * AppShellController.windowDpr)
         : 0
@@ -333,6 +347,39 @@ Item {
                             width: colorBadgeLbl.implicitWidth + 10; height: 18; radius: Math.round(height * 0.5)
                             color: Theme.glassBadge
                             MText { id: colorBadgeLbl; anchors.centerIn: parent; text: card.cardColorBadge; color: Theme.textBody; fontSize: Theme.fontSize2xs; fontWeight: Theme.weightEmphasis; fontFamily: Theme.fontMono }
+                        }
+                    }
+                }
+            }
+
+            // 右下角：视频时长微胶囊（按需实例化，静图零常驻节点）
+            Loader {
+                anchors { right: parent.right; bottom: parent.bottom; margins: 7 }
+                active: card.isVideoAsset && !card.cardOffline
+                sourceComponent: Component {
+                    Rectangle {
+                        width: vidBadgeRow.implicitWidth + 12
+                        height: 18
+                        radius: Math.round(height * 0.5)
+                        color: Theme.glassBadge
+                        Row {
+                            id: vidBadgeRow
+                            anchors.centerIn: parent
+                            spacing: 3
+                            MIcon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                name: "play"; size: 9; forceMonochrome: true
+                                color: Theme.textPrimary
+                            }
+                            MText {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: card.formattedDuration.length > 0 ? card.formattedDuration : "视频"
+                                color: Theme.textPrimary
+                                fontSize: Theme.fontSize2xs
+                                fontWeight: Theme.weightEmphasis
+                                fontFamily: Theme.fontMono
+                                tabularNums: true
+                            }
                         }
                     }
                 }

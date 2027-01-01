@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Dialogs
 import QtQuick.Effects
 import QtQuick.Layouts
 import MiaoPic
@@ -80,12 +81,14 @@ Item {
     readonly property string currentIccProfile: currentMeta && currentMeta.iccProfile ? String(currentMeta.iccProfile) : ""
     readonly property string currentColorBadge: currentMeta && currentMeta.colorBadge ? String(currentMeta.colorBadge) : ""
     readonly property bool currentIsRaw: ["DNG", "CR2", "CR3", "CRW", "NEF", "NRW", "ARW", "SRF", "SR2", "RAF", "ORF", "RW2", "PEF", "SRW", "3FR", "FFF", "IIQ", "RWL", "ERF", "DCR", "KDC", "MRW", "X3F", "RAW"].indexOf(currentExt) >= 0
-    readonly property bool currentIsHdr: (currentMeta && currentMeta.isHdr === true) || (currentHdrType.length > 0 && currentHdrType !== "none")
-    readonly property bool currentNeedsWidePipeline: currentIsHdr || currentIsRaw
+    readonly property bool currentIsVideo: (currentMeta && (currentMeta.isVideo === true || String(currentMeta.mediaKind || "") === "video"))
+        || ["MP4", "M4V", "MOV", "MKV", "WEBM", "AVI", "WMV", "FLV", "TS", "M2TS", "MTS", "MPG", "MPEG", "OGV", "3GP"].indexOf(currentExt) >= 0
+    readonly property bool currentIsHdr: !currentIsVideo && ((currentMeta && currentMeta.isHdr === true) || (currentHdrType.length > 0 && currentHdrType !== "none"))
+    readonly property bool currentNeedsWidePipeline: !currentIsVideo && (currentIsHdr || currentIsRaw
         || currentColorBadge.length > 0 || currentColorMode === "CMYK" || currentBitDepth > 8
         || (currentIccProfile.length > 0
             && currentIccProfile.toLowerCase().indexOf("srgb") < 0
-            && currentIccProfile.toLowerCase() !== "grayscale")
+            && currentIccProfile.toLowerCase() !== "grayscale"))
     readonly property bool isOffline: currentMeta && currentMeta.isOffline === true
     readonly property int naturalW: currentMeta && currentMeta.naturalWidth ? Number(currentMeta.naturalWidth) : 0
     readonly property int naturalH: currentMeta && currentMeta.naturalHeight ? Number(currentMeta.naturalHeight) : 0
@@ -97,13 +100,16 @@ Item {
         if (lightbox.annotateMode) { lightbox.annotateMode = false; return true }
         return false
     }
-    readonly property bool candidateAnimated: ["GIF", "PNG", "APNG", "WEBP"].indexOf(currentExt) >= 0
-    readonly property bool useTiledPipeline: lightbox.activeDisplay && !lightbox.isOffline && lightbox.currentAbsPath.length > 0 && lightbox.isOversizedImage
-    readonly property bool useHdrGpuPipeline: lightbox.activeDisplay && !lightbox.isOffline && lightbox.currentAbsPath.length > 0
+    readonly property bool candidateAnimated: !currentIsVideo && ["GIF", "PNG", "APNG", "WEBP"].indexOf(currentExt) >= 0
+    readonly property bool useVideoPipeline: lightbox.activeDisplay && !lightbox.isOffline
+        && lightbox.currentAbsPath.length > 0 && lightbox.currentIsVideo
+    readonly property bool videoActiveShowing: lightbox.useVideoPipeline && videoStageItem.hasFrame
+    readonly property bool useTiledPipeline: lightbox.activeDisplay && !lightbox.isOffline && !lightbox.useVideoPipeline && lightbox.currentAbsPath.length > 0 && lightbox.isOversizedImage
+    readonly property bool useHdrGpuPipeline: lightbox.activeDisplay && !lightbox.isOffline && !lightbox.useVideoPipeline && lightbox.currentAbsPath.length > 0
         && !lightbox.useTiledPipeline && (lightbox.currentNeedsWidePipeline || ColorController.softProofEnabled)
     readonly property bool hdrPipelineFailed: lightbox.useHdrGpuPipeline && hdrStageItem.status === "error"
     readonly property bool tiledPipelineFailed: lightbox.useTiledPipeline && tiledStageItem.status === "error"
-    readonly property bool usePreviewImgPipeline: lightbox.activeDisplay && !lightbox.isOffline
+    readonly property bool usePreviewImgPipeline: lightbox.activeDisplay && !lightbox.isOffline && !lightbox.useVideoPipeline
         && ((!lightbox.useHdrGpuPipeline && !lightbox.useTiledPipeline) || lightbox.hdrPipelineFailed || lightbox.tiledPipelineFailed)
     readonly property string effectivePreviewSource: {
         if (!lightbox.usePreviewImgPipeline || lightbox.debouncedPreviewUrl.length === 0) return ""
@@ -111,7 +117,7 @@ Item {
         const sep = lightbox.debouncedPreviewUrl.indexOf("?") >= 0 ? "&" : "?"
         return lightbox.debouncedPreviewUrl + sep + "retry=" + lightbox.previewRetryCount
     }
-    readonly property bool useAnimPipeline: lightbox.activeDisplay && !lightbox.isOffline && lightbox.currentAbsPath.length > 0
+    readonly property bool useAnimPipeline: lightbox.activeDisplay && !lightbox.isOffline && !lightbox.useVideoPipeline && lightbox.currentAbsPath.length > 0
         && !lightbox.useTiledPipeline && !lightbox.useHdrGpuPipeline && lightbox.candidateAnimated
     readonly property bool animActiveShowing: lightbox.useAnimPipeline && animStageItem.animated && animStageItem.hasFrame
     readonly property bool firstFrameReady: lightbox.isOffline
@@ -121,6 +127,7 @@ Item {
         || (lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready")
         || (lightbox.useTiledPipeline && tiledStageItem.status === "ready")
         || lightbox.animActiveShowing
+        || lightbox.videoActiveShowing
 
     readonly property var hostWindow: lightbox.Window.window
     readonly property real stageDpr: {
@@ -135,8 +142,11 @@ Item {
     readonly property real hdrBottomReserve: lightbox.useHdrGpuPipeline ? 116 : 0
     readonly property real stageCenterY: (stageArea.height - lightbox.hdrBottomReserve) * 0.5
     readonly property real availW: Math.max(120, stageArea.width - inspectorReserve - 32)
-    readonly property real availH: Math.max(120, stageArea.height - (lightbox.filmstripOpen ? 168 : (lightbox.useHdrGpuPipeline ? 132 : 124)))
+    readonly property real availH: Math.max(120, stageArea.height - (lightbox.useVideoPipeline
+        ? (lightbox.filmstripOpen ? 246 : 190)
+        : (lightbox.filmstripOpen ? 168 : (lightbox.useHdrGpuPipeline ? 132 : 124))))
     readonly property int effectiveNaturalW: {
+        if (lightbox.useVideoPipeline && videoStageItem.naturalWidth > 0) return videoStageItem.naturalWidth
         if (lightbox.naturalW > 0) return lightbox.naturalW
         const d = OrganizeController.activeDetail
         if (d && String(d.id || "") === lightbox.currentAssetId && Number(d.naturalWidth || 0) > 0) {
@@ -146,6 +156,7 @@ Item {
         return 0
     }
     readonly property int effectiveNaturalH: {
+        if (lightbox.useVideoPipeline && videoStageItem.naturalHeight > 0) return videoStageItem.naturalHeight
         if (lightbox.naturalH > 0) return lightbox.naturalH
         const d = OrganizeController.activeDetail
         if (d && String(d.id || "") === lightbox.currentAssetId && Number(d.naturalHeight || 0) > 0) {
@@ -192,7 +203,7 @@ Item {
         ? lightbox.hdrHiResTargetEdge
         : lightbox.sdrHiResTargetEdge
     readonly property bool needHiResDecode: lightbox.open && !lightbox.closing && !lightbox.isOffline
-        && !lightbox.useTiledPipeline && !lightbox.animActiveShowing
+        && !lightbox.useTiledPipeline && !lightbox.animActiveShowing && !lightbox.useVideoPipeline
         && lightbox.targetHiResEdgeForPipeline > 2560
         && lightbox.desiredPhysMaxEdge > 2560
     readonly property bool preferHiResDisplay: lightbox.desiredPhysMaxEdge > 2560
@@ -256,6 +267,7 @@ Item {
         hdrStageItem.prepareForSwitch()
         tiledStageItem.prepareForSwitch()
         animStageItem.prepareForSwitch()
+        videoStageItem.prepareForSwitch()
         lightbox.hiResActiveEdge = 0
         thumbImg.loadedSource = ""
         previewImg.loadedSource = ""
@@ -323,11 +335,54 @@ Item {
         if (lightbox.cropSearchMode) { lightbox.eyedropperMode = false; lightbox.annotateMode = false; lightbox.wakeChrome() }
     }
     function toggleSlideshow(): void {
+        if (lightbox.useVideoPipeline) return
         lightbox.slideshowActive = !lightbox.slideshowActive
         if (lightbox.slideshowActive) {
             slideshowTimer.restart()
             AppShellController.showToast("已开始幻灯片播放（" + AppShellController.slideshowIntervalSec + " 秒/张，按 P 暂停）", "info")
         } else slideshowTimer.stop()
+    }
+
+    function resolveCaptureTargetFolder(): string {
+        if (LibraryController.activeSection === "folder" && LibraryController.activeFolderId.length > 0) {
+            return LibraryController.activeFolderId
+        }
+        const d = OrganizeController.activeDetail
+        if (d && String(d.id || "") === lightbox.currentAssetId && d.folders && d.folders.length > 0) {
+            return String(d.folders[0].id || "")
+        }
+        return ""
+    }
+    function toggleVideoPlay(): void { if (lightbox.useVideoPipeline) { videoStageItem.togglePlay(); lightbox.wakeChrome() } }
+    function videoStepBackward(): void { if (lightbox.useVideoPipeline) { videoStageItem.stepBackward(); lightbox.wakeChrome() } }
+    function videoStepForward(): void { if (lightbox.useVideoPipeline) { videoStageItem.stepForward(); lightbox.wakeChrome() } }
+    function videoSeekBack5s(): void { if (lightbox.useVideoPipeline) { videoStageItem.seekRelativeMs(-5000); lightbox.wakeChrome() } }
+    function videoSeekForward5s(): void { if (lightbox.useVideoPipeline) { videoStageItem.seekRelativeMs(5000); lightbox.wakeChrome() } }
+    function videoSpeedDown(): void { if (lightbox.useVideoPipeline) { videoStageItem.stepSpeed(-1); lightbox.wakeChrome() } }
+    function videoSpeedUp(): void { if (lightbox.useVideoPipeline) { videoStageItem.stepSpeed(1); lightbox.wakeChrome() } }
+    function videoToggleMute(): void { if (lightbox.useVideoPipeline) { videoStageItem.toggleMute(); lightbox.wakeChrome() } }
+    function captureVideoFrameToLibrary(): void {
+        if (!lightbox.useVideoPipeline || !videoStageItem.hasFrame) return
+        const fn = lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
+        videoStageItem.captureToLibrary(
+            lightbox.currentAssetId, fn, lightbox.resolveCaptureTargetFolder(),
+            lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg)
+        lightbox.wakeChrome()
+    }
+    function copyCurrentLightboxBitmap(): void {
+        if (lightbox.isOffline || lightbox.currentAssetId.length === 0) return
+        if (lightbox.useVideoPipeline && videoStageItem.hasFrame) {
+            videoStageItem.copyCurrentFrameToClipboard(lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg)
+        } else {
+            TransferController.copyBitmapToClipboard(lightbox.currentAssetId)
+        }
+    }
+    function openSaveVideoFrameDialog(): void {
+        if (!lightbox.useVideoPipeline || !videoStageItem.hasFrame) return
+        if (videoStageItem.playing) videoStageItem.pause()
+        const fn = lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
+        saveFrameDialog.selectedFile = "file:///" + videoStageItem.suggestedFrameFileName(fn)
+        saveFrameDialog.open()
     }
 
     function resetSessionForOpen(targetIndex: int, standalone: var, sourceRect: var, clearStage: bool, preloadNeighbors: bool): void {
@@ -342,6 +397,7 @@ Item {
             hdrStageItem.prepareForSwitch()
             tiledStageItem.prepareForSwitch()
             animStageItem.prepareForSwitch()
+            videoStageItem.prepareForSwitch()
             lightbox.hiResActiveEdge = 0
             thumbImg.loadedSource = ""
             previewImg.loadedSource = ""
@@ -424,6 +480,7 @@ Item {
             hdrStageItem.prepareForSwitch()
             tiledStageItem.prepareForSwitch()
             animStageItem.prepareForSwitch()
+            videoStageItem.prepareForSwitch()
         }
         lightbox.hiResActiveEdge = 0
         thumbImg.loadedSource = ""
@@ -469,6 +526,7 @@ Item {
                 hdrStageItem.prepareForSwitch()
                 tiledStageItem.prepareForSwitch()
                 animStageItem.prepareForSwitch()
+                videoStageItem.prepareForSwitch()
                 lightbox.close(null)
                 return
             }
@@ -484,6 +542,7 @@ Item {
                 hdrStageItem.prepareForSwitch()
                 tiledStageItem.prepareForSwitch()
                 animStageItem.prepareForSwitch()
+                videoStageItem.prepareForSwitch()
                 lightbox.close(null)
                 return
             }
@@ -514,6 +573,9 @@ Item {
                 dimensions: String(d.dimensions || prev.dimensions || ((nw > 0 && nh > 0) ? (nw + "×" + nh + " px") : "—")),
                 hdrType: String(d.hdrType || prev.hdrType || "none"),
                 isHdr: Boolean(d.isHdr === true || prev.isHdr === true),
+                mediaKind: String(d.mediaKind || prev.mediaKind || "image"),
+                isVideo: Boolean(d.isVideo === true || prev.isVideo === true),
+                durationMs: Number(d.durationMs || prev.durationMs || 0),
                 colorMode: String(d.colorMode || prev.colorMode || "RGB"),
                 bitDepth: Number(d.bitDepth || prev.bitDepth || 8),
                 iccProfile: String(d.iccProfile || prev.iccProfile || ""),
@@ -593,7 +655,20 @@ Item {
     }
     Timer {
         id: barIdleTimer; interval: 1800; repeat: false
-        onTriggered: if (lightbox.open && !bottomBar.hovered && !filmstrip.hovered && !hdrControlBar.hovered && !lightbox.annotateMode && !lightbox.eyedropperMode && !lightbox.cropSearchMode) lightbox.barVisible = false
+        onTriggered: if (lightbox.open && !bottomBar.hovered && !filmstrip.hovered && !hdrControlBar.hovered && !videoControlBar.hovered && !videoStageItem.scrubbing && !lightbox.annotateMode && !lightbox.eyedropperMode && !lightbox.cropSearchMode) lightbox.barVisible = false
+    }
+
+    FileDialog {
+        id: saveFrameDialog
+        title: "保存当前视频帧"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["PNG 图像 (*.png)"]
+        defaultSuffix: "png"
+        onAccepted: {
+            videoStageItem.saveCurrentFrameToFile(
+                saveFrameDialog.selectedFile,
+                lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg)
+        }
     }
     Timer {
         id: slideshowTimer; interval: Math.max(1, AppShellController.slideshowIntervalSec) * 1000; repeat: true
@@ -677,6 +752,7 @@ Item {
                     && !hdrStageItem.nativeHdrWindowActive && !(lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready")
                     && !(lightbox.useTiledPipeline && tiledStageItem.status === "ready")
                     && !lightbox.animActiveShowing
+                    && !lightbox.videoActiveShowing
                     && !(lightbox.usePreviewImgPipeline && (previewImg.readyForCurrent || hiResPreviewImg.showingOverBase))
                     && !lightbox.grayscaleMode
                 source: lightbox.activeDisplay ? lightbox.currentThumbPlaceholderUrl : ""
@@ -752,6 +828,16 @@ Item {
                 visible: lightbox.animActiveShowing
             }
 
+            VideoPlayerItem {
+                id: videoStageItem
+                objectName: "lightboxVideoStageItem"
+                anchors.fill: parent
+                active: lightbox.useVideoPipeline
+                sourcePath: lightbox.useVideoPipeline ? lightbox.currentAbsPath : ""
+                grayscale: lightbox.grayscaleMode
+                visible: lightbox.videoActiveShowing
+            }
+
             TiledImageItem {
                 id: tiledStageItem
                 anchors.fill: parent
@@ -799,6 +885,7 @@ Item {
                     if (lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready") return null
                     if (lightbox.useTiledPipeline && tiledStageItem.status === "ready") return null
                     if (lightbox.animActiveShowing) return null
+                    if (lightbox.videoActiveShowing) return null
                     if (hiResPreviewImg.showingOverBase) return hiResPreviewImg
                     if (lightbox.usePreviewImgPipeline && previewImg.readyForCurrent) return previewImg
                     if (lightbox.activeDisplay && thumbImg.readyForCurrent && !hdrStageItem.nativeHdrWindowActive) return thumbImg
@@ -896,6 +983,28 @@ Item {
                 spacing: 8
                 MIcon { Layout.alignment: Qt.AlignVCenter; name: "info"; size: 16; color: Theme.statusBusy }
                 MText { Layout.alignment: Qt.AlignVCenter; text: "所在磁盘已离线，无法预览原图"; color: Theme.statusBusy; fontSize: Theme.fontSizeMd; fontWeight: Theme.weightEmphasis }
+            }
+        }
+
+        Rectangle {
+            anchors.centerIn: parent
+            visible: lightbox.useVideoPipeline && videoStageItem.status === "error"
+            implicitWidth: videoErrRow.implicitWidth + 24
+            implicitHeight: 38
+            radius: Math.round(implicitHeight * 0.5)
+            color: Theme.glassBadge
+            border.width: 1
+            border.color: Theme.dangerRing
+            RowLayout {
+                id: videoErrRow
+                anchors.centerIn: parent
+                spacing: 8
+                MIcon { Layout.alignment: Qt.AlignVCenter; name: "info"; size: 16; color: Theme.statusError }
+                MText {
+                    Layout.alignment: Qt.AlignVCenter
+                    text: videoStageItem.errorMessage.length > 0 ? videoStageItem.errorMessage : "视频解码失败"
+                    color: Theme.statusError; fontSize: Theme.fontSizeSm; fontWeight: Theme.weightEmphasis
+                }
             }
         }
 
@@ -1017,6 +1126,40 @@ Item {
             onCycleSoftProofIntentClicked: { ColorController.cycleSoftProofIntent(); lightbox.wakeChrome() }
         }
 
+        LightboxVideoBar {
+            id: videoControlBar
+            Layout.alignment: Qt.AlignHCenter
+            visibleBar: lightbox.barVisible && lightbox.useVideoPipeline && videoStageItem.status !== "error"
+            maxAvailableWidth: Math.max(420, lightbox.width - parent.inspectorPad - 28)
+            playing: videoStageItem.playing
+            scrubbing: videoStageItem.scrubbing
+            hasAudio: videoStageItem.hasAudio
+            muted: videoStageItem.muted
+            volume: videoStageItem.volume
+            speed: videoStageItem.speed
+            loop: videoStageItem.loop
+            positionMs: videoStageItem.positionMs
+            durationMs: videoStageItem.durationMs
+            currentFrame: videoStageItem.currentFrame
+            frameCount: videoStageItem.frameCount
+            fps: videoStageItem.fps
+            status: videoStageItem.status
+            readOnly: LibraryController.readOnly
+            onTogglePlayClicked: { videoStageItem.togglePlay(); lightbox.wakeChrome() }
+            onStepBackwardClicked: { videoStageItem.stepBackward(); lightbox.wakeChrome() }
+            onStepForwardClicked: { videoStageItem.stepForward(); lightbox.wakeChrome() }
+            onBeginScrubRequested: { videoStageItem.beginScrub(); lightbox.wakeChrome() }
+            onScrubToMsRequested: (ms) => { videoStageItem.scrubToMs(ms); lightbox.wakeChrome() }
+            onEndScrubRequested: (ms) => { videoStageItem.endScrub(ms); lightbox.wakeChrome() }
+            onSpeedSelected: (rate) => { videoStageItem.speed = rate; lightbox.wakeChrome() }
+            onToggleLoopClicked: { videoStageItem.loop = !videoStageItem.loop; lightbox.wakeChrome() }
+            onToggleMuteClicked: { videoStageItem.toggleMute(); lightbox.wakeChrome() }
+            onVolumeEdited: (vol) => { videoStageItem.volume = vol; lightbox.wakeChrome() }
+            onCaptureToLibraryClicked: lightbox.captureVideoFrameToLibrary()
+            onCopyFrameClicked: lightbox.copyCurrentLightboxBitmap()
+            onSaveFrameAsClicked: lightbox.openSaveVideoFrameDialog()
+        }
+
         LightboxBottomBar {
             id: bottomBar
             Layout.alignment: Qt.AlignHCenter; visibleBar: lightbox.barVisible
@@ -1024,13 +1167,16 @@ Item {
             currentIndex: lightbox.standaloneMode ? 0 : lightbox.currentIndex; totalCount: lightbox.totalCount; assetId: lightbox.currentAssetId
             assetExt: lightbox.currentMeta && lightbox.currentMeta.ext ? String(lightbox.currentMeta.ext) : ""
             fileName: lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
-            dimensions: lightbox.currentMeta && lightbox.currentMeta.dimensions ? String(lightbox.currentMeta.dimensions) : "—"
+            dimensions: (lightbox.effectiveNaturalW > 0 && lightbox.effectiveNaturalH > 0)
+                ? (lightbox.effectiveNaturalW + "×" + lightbox.effectiveNaturalH + " px")
+                : (lightbox.currentMeta && lightbox.currentMeta.dimensions ? String(lightbox.currentMeta.dimensions) : "—")
             zoomPercent: lightbox.displayZoomPercent; isFitMode: lightbox.isFitMode; lockZoom: lightbox.lockZoom
             bgMode: lightbox.bgMode; mirrorX: lightbox.mirrorX; grayscaleMode: lightbox.grayscaleMode
             gridMode: lightbox.gridMode; eyedropperMode: lightbox.eyedropperMode; annotateMode: lightbox.annotateMode
             cropSearchMode: lightbox.cropSearchMode
             pinCount: StudioController.annotations.length; slideshowActive: lightbox.slideshowActive
             filmstripOpen: lightbox.filmstripOpen; isOffline: lightbox.isOffline
+            isVideo: lightbox.useVideoPipeline
             onPrevClicked: lightbox.prev(); onNextClicked: lightbox.next()
             onFitClicked: lightbox.resetFit(); onActualSizeClicked: lightbox.setActualSize()
             onToggleLockZoom: lightbox.lockZoom = !lightbox.lockZoom; onCycleBg: lightbox.cycleBg()
@@ -1039,6 +1185,7 @@ Item {
             onToggleEyedropper: lightbox.toggleEyedropper(); onToggleAnnotate: lightbox.toggleAnnotate()
             onToggleCropSearch: lightbox.toggleCropSearch()
             onToggleSlideshow: lightbox.toggleSlideshow(); onToggleFilmstrip: lightbox.filmstripOpen = !lightbox.filmstripOpen
+            onCopyClicked: lightbox.copyCurrentLightboxBitmap()
             onCloseClicked: lightbox.requestClose()
         }
     }

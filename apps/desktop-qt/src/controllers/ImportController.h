@@ -69,6 +69,10 @@ public:
     Q_INVOKABLE void importMiaoPack(const QString& packFileOrUrl,
                                     const QString& parentFolderId = QString());
     Q_INVOKABLE void pasteFromClipboard(const QString& targetFolderId = QString());
+    /// 将视频当前帧（全分辨率 QImage）异步编码 PNG 入库至目标文件夹，并自动写入 `asset_lineage(relation_type = "video_frame")` 血缘。
+    void importVideoFrameImage(const QImage& frameImage, const QString& fileName,
+                               const QString& sourceAssetId, qint64 ptsMs, qint64 frameIndex,
+                               const QString& targetFolderId = QString());
     Q_INVOKABLE void confirmPendingIndexedImport(const QString& strategy);
     Q_INVOKABLE void cancelPendingIndexedImport();
     Q_INVOKABLE void rescanIndexedLibrary(bool silent = false);

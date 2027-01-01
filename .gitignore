@@ -1,6 +1,7 @@
 # MiaoPic v3 构建产物与本地运行缓存（不入库）
 build/
 target/
+third_party/ffmpeg-win64/
 *.db
 *.db-wal
 *.db-shm

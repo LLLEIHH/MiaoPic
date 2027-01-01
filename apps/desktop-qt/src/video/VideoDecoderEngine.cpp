@@ -1,0 +1,1318 @@
+#include "video/VideoDecoderEngine.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+#include "video/MiaopicVideoInternal.h"
+#include "video/WasapiAudioOutput.h"
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4244 4267 4996)
+#endif
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
+#include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
+}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+namespace miaopic {
+
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+
+constexpr size_t kMaxHistoryFrames = 48;
+constexpr size_t kMaxHistoryBytes = 128u * 1024u * 1024u;
+constexpr int64_t kMaxAudioBufferAheadMs = 260;
+
+double rationalToFps(int32_t num, int32_t den) noexcept {
+    if (num <= 0 || den <= 0) return 30.0;
+    const double v = static_cast<double>(num) / static_cast<double>(den);
+    return (v > 0.1 && v <= 240.0) ? v : 30.0;
+}
+
+int64_t ptsToMs(int64_t ts, AVRational tb) noexcept {
+    if (ts == AV_NOPTS_VALUE || tb.den <= 0) return 0;
+    return av_rescale_q(ts, tb, AVRational{1, 1000});
+}
+
+int64_t msToPts(int64_t ms, AVRational tb) noexcept {
+    if (tb.num <= 0 || tb.den <= 0) return 0;
+    return av_rescale_q(ms, AVRational{1, 1000}, tb);
+}
+
+void premultiplyRgba8InPlace(std::vector<uint8_t>& rgba) noexcept {
+    const size_t n = rgba.size() / 4;
+    uint8_t* p = rgba.data();
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t a = p[3];
+        if (a == 0) {
+            p[0] = p[1] = p[2] = 0;
+        } else if (a < 255) {
+            p[0] = static_cast<uint8_t>((static_cast<uint32_t>(p[0]) * a + 127u) / 255u);
+            p[1] = static_cast<uint8_t>((static_cast<uint32_t>(p[1]) * a + 127u) / 255u);
+            p[2] = static_cast<uint8_t>((static_cast<uint32_t>(p[2]) * a + 127u) / 255u);
+        }
+        p += 4;
+    }
+}
+
+void unpremultiplyRgba8InPlace(std::vector<uint8_t>& rgba) noexcept {
+    const size_t n = rgba.size() / 4;
+    uint8_t* p = rgba.data();
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t a = p[3];
+        if (a > 0 && a < 255) {
+            p[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, (p[0] * 255u + a / 2u) / a));
+            p[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, (p[1] * 255u + a / 2u) / a));
+            p[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, (p[2] * 255u + a / 2u) / a));
+        }
+        p += 4;
+    }
+}
+
+void mirrorRgba8(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, bool mx, bool my) {
+    if (!mx && !my) return;
+    if (mx) {
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t* row = rgba.data() + static_cast<size_t>(y) * w * 4;
+            for (uint32_t x = 0; x < w / 2; ++x) {
+                uint8_t* a = row + static_cast<size_t>(x) * 4;
+                uint8_t* b = row + static_cast<size_t>(w - 1 - x) * 4;
+                for (int c = 0; c < 4; ++c) std::swap(a[c], b[c]);
+            }
+        }
+    }
+    if (my) {
+        const size_t rowBytes = static_cast<size_t>(w) * 4;
+        std::vector<uint8_t> tmp(rowBytes);
+        for (uint32_t y = 0; y < h / 2; ++y) {
+            uint8_t* a = rgba.data() + static_cast<size_t>(y) * rowBytes;
+            uint8_t* b = rgba.data() + static_cast<size_t>(h - 1 - y) * rowBytes;
+            std::memcpy(tmp.data(), a, rowBytes);
+            std::memcpy(a, b, rowBytes);
+            std::memcpy(b, tmp.data(), rowBytes);
+        }
+    }
+}
+
+enum class CmdType : uint8_t {
+    Open,
+    Close,
+    Play,
+    Pause,
+    TogglePlay,
+    BeginScrub,
+    EndScrub,
+    SeekAccurate,
+    StepForward,
+    StepBackward,
+};
+
+struct EngineCmd {
+    CmdType type = CmdType::Close;
+    std::string path;
+    int64_t targetMs = 0;
+    bool flag = false;
+};
+
+}  // namespace
+
+struct VideoDecoderEngine::Impl {
+    explicit Impl(VideoEngineCallbacks cbs) : callbacks(std::move(cbs)) {
+        worker = std::thread([this]() { runLoop(); });
+    }
+
+    ~Impl() {
+        {
+            std::lock_guard<std::mutex> lk(cmdMu);
+            shuttingDown = true;
+            cmdQueue.clear();
+            hasPendingScrub = false;
+        }
+        cmdCv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void enqueue(EngineCmd cmd) {
+        {
+            std::lock_guard<std::mutex> lk(cmdMu);
+            if (shuttingDown) return;
+            if (cmd.type == CmdType::Open || cmd.type == CmdType::Close) {
+                cmdQueue.clear();
+                hasPendingScrub = false;
+            } else if (cmd.type == CmdType::EndScrub || cmd.type == CmdType::SeekAccurate) {
+                hasPendingScrub = false;
+            }
+            cmdQueue.push_back(std::move(cmd));
+        }
+        cmdCv.notify_one();
+    }
+
+    void requestScrubPreview(int64_t ms) {
+        {
+            std::lock_guard<std::mutex> lk(cmdMu);
+            if (shuttingDown) return;
+            pendingScrubMs = std::max<int64_t>(0, ms);
+            hasPendingScrub = true;
+        }
+        cmdCv.notify_one();
+    }
+
+    std::shared_ptr<const DecodedVideoFrame> getCurrentFrame() const {
+        std::lock_guard<std::mutex> lk(frameMu);
+        return publishedFrame;
+    }
+
+    // ---- FFmpeg 资源（仅 worker 线程访问） ----
+    void closeMediaOnWorker() {
+        audioOut.close();
+        if (swsCtx != nullptr) {
+            sws_freeContext(swsCtx);
+            swsCtx = nullptr;
+            swsSrcW = swsSrcH = 0;
+            swsSrcFmt = AV_PIX_FMT_NONE;
+            swsDstFmt = AV_PIX_FMT_NONE;
+        }
+        if (swrCtx != nullptr) {
+            swr_free(&swrCtx);
+        }
+        if (audioDecCtx != nullptr) {
+            avcodec_free_context(&audioDecCtx);
+        }
+        if (videoDecCtx != nullptr) {
+            avcodec_free_context(&videoDecCtx);
+        }
+        if (hwDevCtx != nullptr) {
+            av_buffer_unref(&hwDevCtx);
+        }
+        if (fmtCtx != nullptr) {
+            avformat_close_input(&fmtCtx);
+        }
+        videoStreamIdx = -1;
+        audioStreamIdx = -1;
+        hwPixFmt = AV_PIX_FMT_NONE;
+        isOpen = false;
+        isPlaying = false;
+        isEof = false;
+        isScrubbing = false;
+        resumeAfterScrub = false;
+        decoderDesynced = false;
+        demuxEof = false;
+        history.clear();
+        historyBytes = 0;
+        historyCursor = 0;
+        lookahead.clear();
+        pendingAudioPkts.clear();
+        probeInfo = {};
+        {
+            std::lock_guard<std::mutex> lk(frameMu);
+            publishedFrame.reset();
+        }
+    }
+
+    bool openVideoDecoderOnWorker(bool allowHw) {
+        if (videoDecCtx != nullptr) {
+            avcodec_free_context(&videoDecCtx);
+        }
+        if (hwDevCtx != nullptr) {
+            av_buffer_unref(&hwDevCtx);
+        }
+        hwPixFmt = AV_PIX_FMT_NONE;
+
+        const AVStream* vst = fmtCtx->streams[videoStreamIdx];
+        const AVCodec* dec = avcodec_find_decoder(vst->codecpar->codec_id);
+        if (dec == nullptr) return false;
+
+        videoDecCtx = avcodec_alloc_context3(dec);
+        if (videoDecCtx == nullptr) return false;
+        if (avcodec_parameters_to_context(videoDecCtx, vst->codecpar) < 0) {
+            avcodec_free_context(&videoDecCtx);
+            return false;
+        }
+
+        const bool wantHw = allowHw && (probeInfo.has_alpha == 0);
+        if (wantHw) {
+            for (int i = 0;; ++i) {
+                const AVCodecHWConfig* cfg = avcodec_get_hw_config(dec, i);
+                if (cfg == nullptr) break;
+                if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 &&
+                    cfg->device_type == AV_HWDEVICE_TYPE_D3D11VA) {
+                    if (av_hwdevice_ctx_create(&hwDevCtx, AV_HWDEVICE_TYPE_D3D11VA, nullptr,
+                                               nullptr, 0) >= 0 &&
+                        hwDevCtx != nullptr) {
+                        videoDecCtx->hw_device_ctx = av_buffer_ref(hwDevCtx);
+                        hwPixFmt = cfg->pix_fmt;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if (hwDevCtx == nullptr) {
+            const unsigned cores = std::max(2u, std::min(8u, std::thread::hardware_concurrency()));
+            videoDecCtx->thread_count = static_cast<int>(cores);
+        } else {
+            videoDecCtx->thread_count = 1;
+        }
+
+        if (avcodec_open2(videoDecCtx, dec, nullptr) < 0) {
+            avcodec_free_context(&videoDecCtx);
+            if (hwDevCtx != nullptr) av_buffer_unref(&hwDevCtx);
+            hwPixFmt = AV_PIX_FMT_NONE;
+            return false;
+        }
+        return true;
+    }
+
+    bool openMediaOnWorker(const std::string& pathUtf8, bool autoPlay) {
+        closeMediaOnWorker();
+        if (pathUtf8.empty()) {
+            emitState();
+            return false;
+        }
+
+        av_log_set_level(AV_LOG_QUIET);
+
+        if (avformat_open_input(&fmtCtx, pathUtf8.c_str(), nullptr, nullptr) < 0 ||
+            fmtCtx == nullptr) {
+            emitError("无法打开视频文件（可能文件已移动或封装损坏）");
+            return false;
+        }
+        if (avformat_find_stream_info(fmtCtx, nullptr) < 0) {
+            closeMediaOnWorker();
+            emitError("无法读取视频流信息");
+            return false;
+        }
+
+        videoStreamIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+        if (videoStreamIdx >= 0 &&
+            (fmtCtx->streams[videoStreamIdx]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
+            videoStreamIdx = -1;
+            for (unsigned i = 0; i < fmtCtx->nb_streams; ++i) {
+                if (fmtCtx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                    (fmtCtx->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0) {
+                    videoStreamIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (videoStreamIdx < 0) {
+            closeMediaOnWorker();
+            emitError("文件中未找到有效的视频轨道");
+            return false;
+        }
+
+        audioStreamIdx = av_find_best_stream(fmtCtx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+        if (!video_internal::fillProbeInfoFromFormat(fmtCtx, videoStreamIdx, audioStreamIdx,
+                                                     &probeInfo)) {
+            closeMediaOnWorker();
+            emitError("无法解析视频尺寸或参数");
+            return false;
+        }
+
+        if (!openVideoDecoderOnWorker(/*allowHw=*/true)) {
+            if (!openVideoDecoderOnWorker(/*allowHw=*/false)) {
+                closeMediaOnWorker();
+                emitError(std::string("未找到视频解码器：") + probeInfo.video_codec);
+                return false;
+            }
+        }
+
+        // 打开音频解码器与 WASAPI 输出（无声卡环境自动降级静默时钟，不影响播放）
+        if (audioStreamIdx >= 0) {
+            const AVStream* ast = fmtCtx->streams[audioStreamIdx];
+            const AVCodec* adec = avcodec_find_decoder(ast->codecpar->codec_id);
+            if (adec != nullptr) {
+                audioDecCtx = avcodec_alloc_context3(adec);
+                if (audioDecCtx != nullptr &&
+                    avcodec_parameters_to_context(audioDecCtx, ast->codecpar) >= 0 &&
+                    avcodec_open2(audioDecCtx, adec, nullptr) >= 0) {
+                    if (audioOut.open(48000, 2)) {
+                        audioOut.setVolume(volume);
+                        audioOut.setMuted(muted);
+                        audioOut.setSpeed(speed);
+
+                        AVChannelLayout outLayout{};
+                        av_channel_layout_default(&outLayout, audioOut.channels());
+                        AVChannelLayout inLayout = audioDecCtx->ch_layout;
+                        if (inLayout.nb_channels <= 0) {
+                            av_channel_layout_default(&inLayout, 2);
+                        }
+                        if (swr_alloc_set_opts2(&swrCtx, &outLayout, AV_SAMPLE_FMT_FLT,
+                                                audioOut.sampleRate(), &inLayout,
+                                                audioDecCtx->sample_fmt,
+                                                audioDecCtx->sample_rate > 0
+                                                    ? audioDecCtx->sample_rate
+                                                    : 48000,
+                                                0, nullptr) < 0 ||
+                            swr_init(swrCtx) < 0) {
+                            swr_free(&swrCtx);
+                            audioOut.close();
+                        }
+                        av_channel_layout_uninit(&outLayout);
+                    }
+                } else {
+                    avcodec_free_context(&audioDecCtx);
+                }
+            }
+        }
+
+        isOpen = true;
+        fps = rationalToFps(probeInfo.fps_num, probeInfo.fps_den);
+        defaultFrameDurMs = std::max<int64_t>(4, static_cast<int64_t>(std::llround(1000.0 / fps)));
+
+        // 解码并呈现首帧（若硬解首帧异常则自动无缝回退软解）
+        auto firstFrame = decodeNextVideoFrame(/*decodeAudio=*/autoPlay);
+        if (!firstFrame && hwDevCtx != nullptr) {
+            av_seek_frame(fmtCtx, videoStreamIdx, 0, AVSEEK_FLAG_BACKWARD);
+            if (openVideoDecoderOnWorker(/*allowHw=*/false)) {
+                demuxEof = false;
+                firstFrame = decodeNextVideoFrame(/*decodeAudio=*/autoPlay);
+            }
+        }
+        if (!firstFrame) {
+            closeMediaOnWorker();
+            emitError("视频首帧解码失败");
+            return false;
+        }
+
+        pushToHistory(firstFrame);
+        historyCursor = history.size() - 1;
+        publishFrame(firstFrame);
+        anchorClock(firstFrame->ptsMs);
+
+        isPlaying = autoPlay;
+        isEof = false;
+        if (audioOut.isOpen()) {
+            audioOut.setPlaying(isPlaying);
+        }
+        emitState();
+        return true;
+    }
+
+    std::shared_ptr<DecodedVideoFrame> convertAvFrame(AVFrame* srcFrame) {
+        if (srcFrame == nullptr || srcFrame->width <= 0 || srcFrame->height <= 0) return nullptr;
+
+        AVFrame* workFrame = srcFrame;
+        AVFrame* swTransfer = nullptr;
+        if (hwPixFmt != AV_PIX_FMT_NONE && srcFrame->format == hwPixFmt) {
+            swTransfer = av_frame_alloc();
+            if (swTransfer == nullptr) return nullptr;
+            if (av_hwframe_transfer_data(swTransfer, srcFrame, 0) < 0) {
+                av_frame_free(&swTransfer);
+                return nullptr;
+            }
+            swTransfer->pts = srcFrame->pts;
+            swTransfer->best_effort_timestamp = srcFrame->best_effort_timestamp;
+            swTransfer->duration = srcFrame->duration;
+            swTransfer->colorspace = srcFrame->colorspace;
+            swTransfer->color_range = srcFrame->color_range;
+            workFrame = swTransfer;
+        }
+
+        const auto srcFmt = static_cast<AVPixelFormat>(workFrame->format);
+        const int w = workFrame->width;
+        const int h = workFrame->height;
+        const bool hasAlpha = (probeInfo.has_alpha != 0) || video_internal::pixFmtHasAlpha(srcFmt);
+
+        auto out = std::make_shared<DecodedVideoFrame>();
+        out->width = static_cast<uint32_t>(w);
+        out->height = static_cast<uint32_t>(h);
+        out->displayRotationDeg = probeInfo.rotation_deg;
+        out->colorMatrix =
+            video_internal::classifyColorMatrix(workFrame->colorspace, w, h);
+        out->colorFullRange = (workFrame->color_range == AVCOL_RANGE_JPEG) ||
+                              (probeInfo.color_full_range != 0);
+
+        const AVStream* vst = fmtCtx->streams[videoStreamIdx];
+        int64_t rawTs = workFrame->best_effort_timestamp;
+        if (rawTs == AV_NOPTS_VALUE) rawTs = workFrame->pts;
+        out->ptsMs = std::max<int64_t>(0, ptsToMs(rawTs, vst->time_base));
+        if (workFrame->duration > 0) {
+            out->durationMs =
+                std::max<int64_t>(4, ptsToMs(workFrame->duration, vst->time_base));
+        } else {
+            out->durationMs = defaultFrameDurMs;
+        }
+        out->frameIndex = std::max<int64_t>(
+            0, static_cast<int64_t>(std::llround((static_cast<double>(out->ptsMs) / 1000.0) * fps)));
+
+        // 偶数维度采用 NV12 双平面 GPU 直渲（零 CPU YUV->RGB 转换），透明通道或奇数尺寸走 RGBA8 预乘
+        const bool useNv12 = !hasAlpha && (w >= 2) && (h >= 2) && ((w & 1) == 0) && ((h & 1) == 0);
+        if (useNv12) {
+            out->format = VideoFrameFormat::Nv12;
+            const uint32_t yStride = static_cast<uint32_t>(w);
+            const uint32_t uvStride = static_cast<uint32_t>(w);
+            const uint32_t uvH = static_cast<uint32_t>(h / 2);
+            out->stride0 = yStride;
+            out->stride1 = uvStride;
+            out->plane0.resize(static_cast<size_t>(yStride) * static_cast<size_t>(h));
+            out->plane1.resize(static_cast<size_t>(uvStride) * static_cast<size_t>(uvH));
+
+            if (srcFmt == AV_PIX_FMT_NV12) {
+                for (int row = 0; row < h; ++row) {
+                    std::memcpy(out->plane0.data() + static_cast<size_t>(row) * yStride,
+                                workFrame->data[0] +
+                                    static_cast<size_t>(row) * workFrame->linesize[0],
+                                yStride);
+                }
+                for (uint32_t row = 0; row < uvH; ++row) {
+                    std::memcpy(out->plane1.data() + static_cast<size_t>(row) * uvStride,
+                                workFrame->data[1] +
+                                    static_cast<size_t>(row) * workFrame->linesize[1],
+                                uvStride);
+                }
+            } else {
+                ensureSws(w, h, srcFmt, AV_PIX_FMT_NV12, workFrame->colorspace,
+                          workFrame->color_range);
+                if (swsCtx == nullptr) {
+                    av_frame_free(&swTransfer);
+                    return nullptr;
+                }
+                uint8_t* dstData[4] = {out->plane0.data(), out->plane1.data(), nullptr, nullptr};
+                int dstLinesize[4] = {static_cast<int>(yStride), static_cast<int>(uvStride), 0, 0};
+                sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData, dstLinesize);
+            }
+        } else {
+            out->format = VideoFrameFormat::Rgba8Premul;
+            const uint32_t rgbaStride = static_cast<uint32_t>(w) * 4u;
+            out->stride0 = rgbaStride;
+            out->plane0.resize(static_cast<size_t>(rgbaStride) * static_cast<size_t>(h));
+            ensureSws(w, h, srcFmt, AV_PIX_FMT_RGBA, workFrame->colorspace, workFrame->color_range);
+            if (swsCtx == nullptr) {
+                av_frame_free(&swTransfer);
+                return nullptr;
+            }
+            uint8_t* dstData[4] = {out->plane0.data(), nullptr, nullptr, nullptr};
+            int dstLinesize[4] = {static_cast<int>(rgbaStride), 0, 0, 0};
+            sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData, dstLinesize);
+            if (hasAlpha) {
+                premultiplyRgba8InPlace(out->plane0);
+            }
+        }
+
+        av_frame_free(&swTransfer);
+        return out;
+    }
+
+    void ensureSws(int w, int h, AVPixelFormat srcFmt, AVPixelFormat dstFmt, AVColorSpace cs,
+                   AVColorRange cr) {
+        if (swsCtx != nullptr && swsSrcW == w && swsSrcH == h && swsSrcFmt == srcFmt &&
+            swsDstFmt == dstFmt) {
+            return;
+        }
+        if (swsCtx != nullptr) {
+            sws_freeContext(swsCtx);
+            swsCtx = nullptr;
+        }
+        swsCtx = sws_getContext(w, h, srcFmt, w, h, dstFmt, SWS_BILINEAR, nullptr, nullptr,
+                                nullptr);
+        if (swsCtx != nullptr && dstFmt == AV_PIX_FMT_RGBA) {
+            const int swsCs = (cs == AVCOL_SPC_BT470BG || cs == AVCOL_SPC_SMPTE170M)
+                                  ? SWS_CS_ITU601
+                                  : (cs == AVCOL_SPC_BT2020_NCL || cs == AVCOL_SPC_BT2020_CL)
+                                        ? SWS_CS_BT2020
+                                        : SWS_CS_ITU709;
+            const int srcRange = (cr == AVCOL_RANGE_JPEG) ? 1 : 0;
+            sws_setColorspaceDetails(swsCtx, sws_getCoefficients(swsCs), srcRange,
+                                     sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16, 1 << 16);
+        }
+        swsSrcW = w;
+        swsSrcH = h;
+        swsSrcFmt = srcFmt;
+        swsDstFmt = dstFmt;
+    }
+
+    void feedAudioPacket(AVPacket* pkt) {
+        if (audioDecCtx == nullptr || swrCtx == nullptr || !audioOut.isOpen()) return;
+        if (avcodec_send_packet(audioDecCtx, pkt) < 0) return;
+
+        AVFrame* af = av_frame_alloc();
+        if (af == nullptr) return;
+        const AVStream* ast = fmtCtx->streams[audioStreamIdx];
+        while (avcodec_receive_frame(audioDecCtx, af) == 0) {
+            const int64_t ptsMs = std::max<int64_t>(
+                0, ptsToMs(af->best_effort_timestamp != AV_NOPTS_VALUE ? af->best_effort_timestamp
+                                                                       : af->pts,
+                           ast->time_base));
+            const int dstSamplesEst = static_cast<int>(av_rescale_rnd(
+                swr_get_delay(swrCtx, audioDecCtx->sample_rate > 0 ? audioDecCtx->sample_rate : 48000) +
+                    af->nb_samples,
+                audioOut.sampleRate(),
+                audioDecCtx->sample_rate > 0 ? audioDecCtx->sample_rate : 48000, AV_ROUND_UP));
+            if (dstSamplesEst <= 0) continue;
+
+            std::vector<float> outPcm(static_cast<size_t>(dstSamplesEst) *
+                                      static_cast<size_t>(audioOut.channels()));
+            uint8_t* outPtrs[1] = {reinterpret_cast<uint8_t*>(outPcm.data())};
+            const int converted = swr_convert(swrCtx, outPtrs, dstSamplesEst,
+                                              const_cast<const uint8_t**>(af->extended_data),
+                                              af->nb_samples);
+            if (converted > 0) {
+                outPcm.resize(static_cast<size_t>(converted) *
+                              static_cast<size_t>(audioOut.channels()));
+                audioOut.pushPcm(ptsMs, std::move(outPcm));
+            }
+        }
+        av_frame_free(&af);
+    }
+
+    std::shared_ptr<DecodedVideoFrame> decodeNextVideoFrame(bool decodeAudio) {
+        if (!isOpen || fmtCtx == nullptr || videoDecCtx == nullptr) return nullptr;
+
+        AVFrame* frame = av_frame_alloc();
+        AVPacket* pkt = av_packet_alloc();
+        if (frame == nullptr || pkt == nullptr) {
+            av_frame_free(&frame);
+            av_packet_free(&pkt);
+            return nullptr;
+        }
+
+        std::shared_ptr<DecodedVideoFrame> result;
+
+        while (true) {
+            const int rr = avcodec_receive_frame(videoDecCtx, frame);
+            if (rr == 0) {
+                result = convertAvFrame(frame);
+                break;
+            }
+            if (rr == AVERROR_EOF) {
+                break;
+            }
+            if (rr != AVERROR(EAGAIN)) {
+                break;
+            }
+            if (demuxEof) {
+                break;
+            }
+
+            const int rd = av_read_frame(fmtCtx, pkt);
+            if (rd < 0) {
+                demuxEof = true;
+                avcodec_send_packet(videoDecCtx, nullptr);
+                continue;
+            }
+            if (pkt->stream_index == videoStreamIdx) {
+                avcodec_send_packet(videoDecCtx, pkt);
+            } else if (decodeAudio && pkt->stream_index == audioStreamIdx) {
+                feedAudioPacket(pkt);
+            }
+            av_packet_unref(pkt);
+        }
+
+        av_packet_free(&pkt);
+        av_frame_free(&frame);
+        return result;
+    }
+
+    void pushToHistory(const std::shared_ptr<const DecodedVideoFrame>& f) {
+        if (!f) return;
+        history.push_back(f);
+        historyBytes += f->memoryBytes();
+        while (history.size() > 1 &&
+               (history.size() > kMaxHistoryFrames || historyBytes > kMaxHistoryBytes)) {
+            historyBytes -= history.front()->memoryBytes();
+            history.pop_front();
+            if (historyCursor > 0) --historyCursor;
+        }
+    }
+
+    void clearHistory() {
+        history.clear();
+        historyBytes = 0;
+        historyCursor = 0;
+    }
+
+    void flushDecodersForSeek() {
+        if (videoDecCtx != nullptr) avcodec_flush_buffers(videoDecCtx);
+        if (audioDecCtx != nullptr) avcodec_flush_buffers(audioDecCtx);
+        if (audioOut.isOpen()) audioOut.flush();
+        lookahead.clear();
+        demuxEof = false;
+        decoderDesynced = false;
+    }
+
+    void performFastPreviewSeek(int64_t targetMs) {
+        if (!isOpen) return;
+        const int64_t clamped =
+            (probeInfo.duration_ms > 0) ? std::clamp<int64_t>(targetMs, 0, probeInfo.duration_ms)
+                                        : std::max<int64_t>(0, targetMs);
+        const AVStream* vst = fmtCtx->streams[videoStreamIdx];
+        av_seek_frame(fmtCtx, videoStreamIdx, msToPts(clamped, vst->time_base),
+                      AVSEEK_FLAG_BACKWARD);
+        flushDecodersForSeek();
+
+        auto frame = decodeNextVideoFrame(/*decodeAudio=*/false);
+        if (frame) {
+            clearHistory();
+            pushToHistory(frame);
+            historyCursor = 0;
+            publishFrame(frame);
+            anchorClock(frame->ptsMs);
+            isEof = false;
+            emitState();
+        }
+    }
+
+    void performAccurateSeek(int64_t targetMs, bool preservePlayState) {
+        if (!isOpen) return;
+        const int64_t clamped =
+            (probeInfo.duration_ms > 0) ? std::clamp<int64_t>(targetMs, 0, probeInfo.duration_ms)
+                                        : std::max<int64_t>(0, targetMs);
+        const AVStream* vst = fmtCtx->streams[videoStreamIdx];
+        av_seek_frame(fmtCtx, videoStreamIdx, msToPts(clamped, vst->time_base),
+                      AVSEEK_FLAG_BACKWARD);
+        flushDecodersForSeek();
+
+        clearHistory();
+        std::shared_ptr<const DecodedVideoFrame> best;
+        int decodedCount = 0;
+        constexpr int kMaxSeekForwardFrames = 600;
+
+        while (decodedCount < kMaxSeekForwardFrames) {
+            auto f = decodeNextVideoFrame(/*decodeAudio=*/false);
+            if (!f) break;
+            ++decodedCount;
+            pushToHistory(f);
+            best = f;
+            if (f->ptsMs + (defaultFrameDurMs / 2) >= clamped) {
+                break;
+            }
+        }
+
+        if (!best) {
+            // 越过尾帧时回退到开头附近或保持最后帧
+            if (!history.empty()) best = history.back();
+        }
+
+        if (best) {
+            historyCursor = history.size() - 1;
+            publishFrame(best);
+            anchorClock(best->ptsMs);
+            isEof = false;
+        }
+        if (!preservePlayState) {
+            isPlaying = false;
+        }
+        if (audioOut.isOpen()) {
+            audioOut.setPlaying(isPlaying);
+        }
+        emitState();
+    }
+
+    void performStepForward() {
+        if (!isOpen) return;
+        isPlaying = false;
+        if (audioOut.isOpen()) {
+            audioOut.setPlaying(false);
+            audioOut.flush();
+        }
+
+        if (!history.empty() && historyCursor + 1 < history.size()) {
+            ++historyCursor;
+            auto f = history[historyCursor];
+            publishFrame(f);
+            anchorClock(f->ptsMs);
+            decoderDesynced = (historyCursor + 1 < history.size());
+            isEof = false;
+            emitState();
+            return;
+        }
+
+        if (decoderDesynced && !history.empty()) {
+            performAccurateSeek(history[historyCursor]->ptsMs, /*preservePlayState=*/false);
+        }
+
+        auto next = decodeNextVideoFrame(/*decodeAudio=*/false);
+        if (next) {
+            pushToHistory(next);
+            historyCursor = history.size() - 1;
+            publishFrame(next);
+            anchorClock(next->ptsMs);
+            isEof = false;
+        } else {
+            isEof = true;
+        }
+        emitState();
+    }
+
+    void performStepBackward() {
+        if (!isOpen || history.empty()) return;
+        isPlaying = false;
+        if (audioOut.isOpen()) {
+            audioOut.setPlaying(false);
+            audioOut.flush();
+        }
+
+        // 1. 环形缓存命中：0ms 瞬时回退上一帧
+        if (historyCursor > 0) {
+            --historyCursor;
+            auto f = history[historyCursor];
+            publishFrame(f);
+            anchorClock(f->ptsMs);
+            decoderDesynced = true;
+            isEof = false;
+            emitState();
+            return;
+        }
+
+        // 2. 越过环形缓存起点：向前回退至前一个关键帧，重解码该 GOP 填满新缓存并精准停在当前帧前一帧
+        auto curFrame = history.front();
+        const int64_t targetExclusivePts = curFrame->ptsMs;
+        if (targetExclusivePts <= 0) {
+            emitState();
+            return;
+        }
+
+        const AVStream* vst = fmtCtx->streams[videoStreamIdx];
+        const int64_t backWindows[] = {1500, 4000, 10000, 25000, targetExclusivePts};
+        std::deque<std::shared_ptr<const DecodedVideoFrame>> prevWindow;
+        size_t prevBytes = 0;
+
+        for (int64_t winMs : backWindows) {
+            const int64_t seekMs = std::max<int64_t>(0, targetExclusivePts - winMs);
+            av_seek_frame(fmtCtx, videoStreamIdx, msToPts(seekMs, vst->time_base),
+                          AVSEEK_FLAG_BACKWARD);
+            flushDecodersForSeek();
+
+            prevWindow.clear();
+            prevBytes = 0;
+            int guard = 0;
+            constexpr int kMaxBacktrackFrames = 900;
+
+            while (guard < kMaxBacktrackFrames) {
+                auto f = decodeNextVideoFrame(/*decodeAudio=*/false);
+                if (!f) break;
+                ++guard;
+                if (f->ptsMs >= targetExclusivePts - 1) {
+                    break;
+                }
+                prevWindow.push_back(f);
+                prevBytes += f->memoryBytes();
+                while (prevWindow.size() > 1 &&
+                       (prevWindow.size() > kMaxHistoryFrames - 1 ||
+                        prevBytes > kMaxHistoryBytes)) {
+                    prevBytes -= prevWindow.front()->memoryBytes();
+                    prevWindow.pop_front();
+                }
+            }
+
+            if (!prevWindow.empty() || seekMs == 0) {
+                break;
+            }
+        }
+
+        if (!prevWindow.empty()) {
+            // 将原当前帧附在末尾，确保紧接着按「+1 帧」同样 0ms 瞬回
+            prevWindow.push_back(curFrame);
+            prevBytes += curFrame->memoryBytes();
+            history = std::move(prevWindow);
+            historyBytes = prevBytes;
+            historyCursor = history.size() - 2;
+            auto prev = history[historyCursor];
+            publishFrame(prev);
+            anchorClock(prev->ptsMs);
+            decoderDesynced = true;
+            isEof = false;
+        }
+        emitState();
+    }
+
+    void anchorClock(int64_t mediaMs) {
+        clockAnchorPtsMs = mediaMs;
+        clockAnchorWall = SteadyClock::now();
+    }
+
+    int64_t currentMasterClockMs() const {
+        if (audioOut.isOpen()) {
+            int64_t audioMs = 0;
+            if (audioOut.clockMs(audioMs)) {
+                return audioMs;
+            }
+        }
+        const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                   SteadyClock::now() - clockAnchorWall)
+                                   .count();
+        return clockAnchorPtsMs +
+               static_cast<int64_t>(std::llround((static_cast<double>(elapsedUs) / 1000.0) * speed));
+    }
+
+    void publishFrame(const std::shared_ptr<const DecodedVideoFrame>& f) {
+        if (!f) return;
+        {
+            std::lock_guard<std::mutex> lk(frameMu);
+            publishedFrame = f;
+        }
+        if (callbacks.onFrameReady) {
+            callbacks.onFrameReady(f);
+        }
+    }
+
+    void emitState() {
+        if (!callbacks.onStateChanged) return;
+        VideoPlaybackSnapshot snap;
+        snap.open = isOpen;
+        snap.playing = isPlaying;
+        snap.eof = isEof;
+        snap.scrubbing = isScrubbing;
+        snap.muted = muted;
+        snap.volume = volume;
+        snap.speed = speed;
+        snap.loop = loop;
+        snap.durationMs = probeInfo.duration_ms;
+        snap.frameCount = probeInfo.frame_count;
+        snap.fps = fps;
+        snap.info = probeInfo;
+        if (!history.empty() && historyCursor < history.size()) {
+            snap.positionMs = history[historyCursor]->ptsMs;
+            snap.currentFrame = history[historyCursor]->frameIndex;
+        }
+        callbacks.onStateChanged(snap);
+    }
+
+    void emitError(const std::string& msg) {
+        if (callbacks.onError) callbacks.onError(msg);
+        if (callbacks.onStateChanged) {
+            VideoPlaybackSnapshot snap;
+            snap.open = false;
+            snap.errorMessage = msg;
+            callbacks.onStateChanged(snap);
+        }
+    }
+
+    void handleCommands() {
+        std::deque<EngineCmd> localCmds;
+        bool runScrub = false;
+        int64_t scrubTarget = 0;
+
+        {
+            std::lock_guard<std::mutex> lk(cmdMu);
+            localCmds.swap(cmdQueue);
+            if (hasPendingScrub) {
+                runScrub = true;
+                scrubTarget = pendingScrubMs;
+                hasPendingScrub = false;
+            }
+        }
+
+        for (auto& cmd : localCmds) {
+            switch (cmd.type) {
+                case CmdType::Open:
+                    openMediaOnWorker(cmd.path, cmd.flag);
+                    break;
+                case CmdType::Close:
+                    closeMediaOnWorker();
+                    emitState();
+                    break;
+                case CmdType::Play:
+                    if (isOpen) {
+                        if (isEof) {
+                            performAccurateSeek(0, /*preservePlayState=*/true);
+                        } else if (decoderDesynced && !history.empty()) {
+                            performAccurateSeek(history[historyCursor]->ptsMs,
+                                                /*preservePlayState=*/true);
+                        }
+                        isPlaying = true;
+                        isEof = false;
+                        if (!history.empty()) anchorClock(history[historyCursor]->ptsMs);
+                        if (audioOut.isOpen()) audioOut.setPlaying(true);
+                        emitState();
+                    }
+                    break;
+                case CmdType::Pause:
+                    if (isOpen) {
+                        isPlaying = false;
+                        if (audioOut.isOpen()) audioOut.setPlaying(false);
+                        emitState();
+                    }
+                    break;
+                case CmdType::TogglePlay:
+                    if (isOpen) {
+                        if (isPlaying) {
+                            isPlaying = false;
+                            if (audioOut.isOpen()) audioOut.setPlaying(false);
+                            emitState();
+                        } else {
+                            if (isEof) {
+                                performAccurateSeek(0, /*preservePlayState=*/true);
+                            } else if (decoderDesynced && !history.empty()) {
+                                performAccurateSeek(history[historyCursor]->ptsMs,
+                                                    /*preservePlayState=*/true);
+                            }
+                            isPlaying = true;
+                            isEof = false;
+                            if (!history.empty()) anchorClock(history[historyCursor]->ptsMs);
+                            if (audioOut.isOpen()) audioOut.setPlaying(true);
+                            emitState();
+                        }
+                    }
+                    break;
+                case CmdType::BeginScrub:
+                    if (isOpen) {
+                        resumeAfterScrub = isPlaying;
+                        isScrubbing = true;
+                        isPlaying = false;
+                        if (audioOut.isOpen()) {
+                            audioOut.setPlaying(false);
+                            audioOut.flush();
+                        }
+                        emitState();
+                    }
+                    break;
+                case CmdType::EndScrub:
+                    if (isOpen) {
+                        isScrubbing = false;
+                        const bool resume = resumeAfterScrub;
+                        resumeAfterScrub = false;
+                        performAccurateSeek(cmd.targetMs, /*preservePlayState=*/false);
+                        if (resume) {
+                            isPlaying = true;
+                            if (!history.empty()) anchorClock(history[historyCursor]->ptsMs);
+                            if (audioOut.isOpen()) audioOut.setPlaying(true);
+                            emitState();
+                        }
+                    }
+                    break;
+                case CmdType::SeekAccurate:
+                    if (isOpen) {
+                        const bool wasPlaying = isPlaying;
+                        performAccurateSeek(cmd.targetMs, /*preservePlayState=*/false);
+                        if (wasPlaying) {
+                            isPlaying = true;
+                            if (!history.empty()) anchorClock(history[historyCursor]->ptsMs);
+                            if (audioOut.isOpen()) audioOut.setPlaying(true);
+                            emitState();
+                        }
+                    }
+                    break;
+                case CmdType::StepForward:
+                    performStepForward();
+                    break;
+                case CmdType::StepBackward:
+                    performStepBackward();
+                    break;
+            }
+        }
+
+        if (runScrub && isOpen && isScrubbing) {
+            performFastPreviewSeek(scrubTarget);
+        }
+    }
+
+    void runLoop() {
+        auto lastStateEmit = SteadyClock::now();
+
+        while (true) {
+            handleCommands();
+
+            // 无论播放还是暂停，始终即时响应倍速/音量/静音/循环变更并回传状态
+            bool paramChanged = false;
+            const double reqSpeed = desiredSpeed.load(std::memory_order_acquire);
+            if (std::abs(reqSpeed - speed) > 0.001) {
+                if (isOpen && isPlaying) anchorClock(currentMasterClockMs());
+                speed = reqSpeed;
+                if (audioOut.isOpen()) audioOut.setSpeed(speed);
+                paramChanged = true;
+            }
+            const double reqVol = desiredVolume.load(std::memory_order_acquire);
+            if (std::abs(reqVol - volume) > 0.001) {
+                volume = reqVol;
+                if (audioOut.isOpen()) audioOut.setVolume(volume);
+                paramChanged = true;
+            }
+            const bool reqMute = desiredMuted.load(std::memory_order_acquire);
+            if (reqMute != muted) {
+                muted = reqMute;
+                if (audioOut.isOpen()) audioOut.setMuted(muted);
+                paramChanged = true;
+            }
+            const bool reqLoop = desiredLoop.load(std::memory_order_acquire);
+            if (reqLoop != loop) {
+                loop = reqLoop;
+                paramChanged = true;
+            }
+            if (paramChanged) {
+                emitState();
+            }
+
+            {
+                std::unique_lock<std::mutex> lk(cmdMu);
+                if (shuttingDown) break;
+                if (!isOpen || !isPlaying || isScrubbing) {
+                    if (cmdQueue.empty() && !hasPendingScrub) {
+                        cmdCv.wait(lk);
+                    }
+                    continue;
+                }
+            }
+
+            // 预解码少量视频帧 + 喂入音频流保持低延迟平滑
+            while (lookahead.size() < 4 && !demuxEof) {
+                if (audioOut.isOpen() && audioOut.queuedInputMs() > kMaxAudioBufferAheadMs &&
+                    !lookahead.empty()) {
+                    break;
+                }
+                auto f = decodeNextVideoFrame(/*decodeAudio=*/true);
+                if (!f) break;
+                lookahead.push_back(std::move(f));
+            }
+
+            if (lookahead.empty()) {
+                if (loop) {
+                    performAccurateSeek(0, /*preservePlayState=*/false);
+                    isPlaying = true;
+                    if (!history.empty()) anchorClock(history[historyCursor]->ptsMs);
+                    if (audioOut.isOpen()) audioOut.setPlaying(true);
+                    emitState();
+                } else {
+                    isPlaying = false;
+                    isEof = true;
+                    if (audioOut.isOpen()) audioOut.setPlaying(false);
+                    emitState();
+                }
+                continue;
+            }
+
+            const int64_t masterMs = currentMasterClockMs();
+            auto nextFrame = lookahead.front();
+            const int64_t deltaMs = nextFrame->ptsMs - masterMs;
+
+            if (deltaMs > 3) {
+                // 等待至呈现时刻（可被外部命令即时唤醒）
+                const int64_t waitWallMs = std::clamp<int64_t>(
+                    static_cast<int64_t>(std::llround(static_cast<double>(deltaMs) / speed)), 1,
+                    20);
+                std::unique_lock<std::mutex> lk(cmdMu);
+                if (!shuttingDown && cmdQueue.empty() && !hasPendingScrub) {
+                    cmdCv.wait_for(lk, std::chrono::milliseconds(waitWallMs));
+                }
+                continue;
+            }
+
+            // 若严重落后（例如 2x/3x 高码率 4K），适度跳过中间陈旧帧追赶时钟，仍写入历史供逐帧使用
+            while (lookahead.size() > 1 && (lookahead[1]->ptsMs - masterMs) <= -40) {
+                pushToHistory(lookahead.front());
+                lookahead.pop_front();
+            }
+
+            auto showFrame = lookahead.front();
+            lookahead.pop_front();
+            pushToHistory(showFrame);
+            historyCursor = history.size() - 1;
+            publishFrame(showFrame);
+
+            const auto now = SteadyClock::now();
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStateEmit).count() >=
+                40) {
+                lastStateEmit = now;
+                emitState();
+            }
+        }
+
+        closeMediaOnWorker();
+    }
+
+    VideoEngineCallbacks callbacks;
+
+    mutable std::mutex cmdMu;
+    std::condition_variable cmdCv;
+    std::deque<EngineCmd> cmdQueue;
+    bool shuttingDown = false;
+    bool hasPendingScrub = false;
+    int64_t pendingScrubMs = 0;
+
+    std::atomic<double> desiredSpeed{1.0};
+    std::atomic<double> desiredVolume{1.0};
+    std::atomic_bool desiredMuted{false};
+    std::atomic_bool desiredLoop{false};
+
+    mutable std::mutex frameMu;
+    std::shared_ptr<const DecodedVideoFrame> publishedFrame;
+
+    // worker 独享状态
+    AVFormatContext* fmtCtx = nullptr;
+    AVCodecContext* videoDecCtx = nullptr;
+    AVCodecContext* audioDecCtx = nullptr;
+    AVBufferRef* hwDevCtx = nullptr;
+    AVPixelFormat hwPixFmt = AV_PIX_FMT_NONE;
+    SwsContext* swsCtx = nullptr;
+    int swsSrcW = 0;
+    int swsSrcH = 0;
+    AVPixelFormat swsSrcFmt = AV_PIX_FMT_NONE;
+    AVPixelFormat swsDstFmt = AV_PIX_FMT_NONE;
+    SwrContext* swrCtx = nullptr;
+    int videoStreamIdx = -1;
+    int audioStreamIdx = -1;
+
+    WasapiAudioOutput audioOut;
+    MiaoVideoProbeInfo probeInfo{};
+    double fps = 30.0;
+    int64_t defaultFrameDurMs = 33;
+
+    bool isOpen = false;
+    bool isPlaying = false;
+    bool isEof = false;
+    bool isScrubbing = false;
+    bool resumeAfterScrub = false;
+    bool decoderDesynced = false;
+    bool demuxEof = false;
+
+    double speed = 1.0;
+    double volume = 1.0;
+    bool muted = false;
+    bool loop = false;
+
+    int64_t clockAnchorPtsMs = 0;
+    SteadyClock::time_point clockAnchorWall = SteadyClock::now();
+
+    std::deque<std::shared_ptr<const DecodedVideoFrame>> history;
+    size_t historyBytes = 0;
+    size_t historyCursor = 0;
+    std::deque<std::shared_ptr<const DecodedVideoFrame>> lookahead;
+    std::deque<AVPacket*> pendingAudioPkts;
+
+    std::thread worker;
+};
+
+VideoDecoderEngine::VideoDecoderEngine(VideoEngineCallbacks callbacks)
+    : m_impl(std::make_unique<Impl>(std::move(callbacks))) {}
+
+VideoDecoderEngine::~VideoDecoderEngine() = default;
+
+void VideoDecoderEngine::open(const std::string& pathUtf8, bool autoPlay) {
+    m_impl->enqueue(EngineCmd{CmdType::Open, pathUtf8, 0, autoPlay});
+}
+
+void VideoDecoderEngine::close() {
+    m_impl->enqueue(EngineCmd{CmdType::Close, {}, 0, false});
+}
+
+void VideoDecoderEngine::play() {
+    m_impl->enqueue(EngineCmd{CmdType::Play, {}, 0, false});
+}
+
+void VideoDecoderEngine::pause() {
+    m_impl->enqueue(EngineCmd{CmdType::Pause, {}, 0, false});
+}
+
+void VideoDecoderEngine::togglePlay() {
+    m_impl->enqueue(EngineCmd{CmdType::TogglePlay, {}, 0, false});
+}
+
+void VideoDecoderEngine::setSpeed(double speed) {
+    m_impl->desiredSpeed.store(std::clamp(speed, 0.25, 3.0), std::memory_order_release);
+    m_impl->cmdCv.notify_one();
+}
+
+void VideoDecoderEngine::setVolume(double volume) {
+    m_impl->desiredVolume.store(std::clamp(volume, 0.0, 1.0), std::memory_order_release);
+    m_impl->cmdCv.notify_one();
+}
+
+void VideoDecoderEngine::setMuted(bool muted) {
+    m_impl->desiredMuted.store(muted, std::memory_order_release);
+    m_impl->cmdCv.notify_one();
+}
+
+void VideoDecoderEngine::setLoop(bool loop) {
+    m_impl->desiredLoop.store(loop, std::memory_order_release);
+    m_impl->cmdCv.notify_one();
+}
+
+void VideoDecoderEngine::beginScrub() {
+    m_impl->enqueue(EngineCmd{CmdType::BeginScrub, {}, 0, false});
+}
+
+void VideoDecoderEngine::scrubToMs(int64_t targetMs) {
+    m_impl->requestScrubPreview(targetMs);
+}
+
+void VideoDecoderEngine::endScrub(int64_t targetMs) {
+    m_impl->enqueue(EngineCmd{CmdType::EndScrub, {}, std::max<int64_t>(0, targetMs), false});
+}
+
+void VideoDecoderEngine::seekAccurateMs(int64_t targetMs) {
+    m_impl->enqueue(EngineCmd{CmdType::SeekAccurate, {}, std::max<int64_t>(0, targetMs), false});
+}
+
+void VideoDecoderEngine::stepForward() {
+    m_impl->enqueue(EngineCmd{CmdType::StepForward, {}, 0, false});
+}
+
+void VideoDecoderEngine::stepBackward() {
+    m_impl->enqueue(EngineCmd{CmdType::StepBackward, {}, 0, false});
+}
+
+std::shared_ptr<const DecodedVideoFrame> VideoDecoderEngine::currentFrame() const {
+    return m_impl->getCurrentFrame();
+}
+
+bool VideoDecoderEngine::convertFrameToRgba8(const DecodedVideoFrame& frame, bool mirrorX,
+                                             bool mirrorY, int userRotationDeg,
+                                             std::vector<uint8_t>& outRgba, uint32_t& outW,
+                                             uint32_t& outH) {
+    if (frame.width == 0 || frame.height == 0 || frame.plane0.empty()) return false;
+
+    std::vector<uint8_t> rawRgba;
+    if (frame.format == VideoFrameFormat::Nv12) {
+        if (frame.plane1.empty()) return false;
+        SwsContext* sws = sws_getContext(
+            static_cast<int>(frame.width), static_cast<int>(frame.height), AV_PIX_FMT_NV12,
+            static_cast<int>(frame.width), static_cast<int>(frame.height), AV_PIX_FMT_RGBA,
+            SWS_LANCZOS, nullptr, nullptr, nullptr);
+        if (sws == nullptr) return false;
+        const int cs = (frame.colorMatrix == MIAOPIC_VIDEO_MATRIX_BT601)
+                           ? SWS_CS_ITU601
+                           : (frame.colorMatrix == MIAOPIC_VIDEO_MATRIX_BT2020) ? SWS_CS_BT2020
+                                                                                : SWS_CS_ITU709;
+        sws_setColorspaceDetails(sws, sws_getCoefficients(cs), frame.colorFullRange ? 1 : 0,
+                                 sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16, 1 << 16);
+
+        rawRgba.resize(static_cast<size_t>(frame.width) * frame.height * 4);
+        const uint8_t* srcData[4] = {frame.plane0.data(), frame.plane1.data(), nullptr, nullptr};
+        int srcLinesize[4] = {static_cast<int>(frame.stride0), static_cast<int>(frame.stride1), 0,
+                              0};
+        uint8_t* dstData[4] = {rawRgba.data(), nullptr, nullptr, nullptr};
+        int dstLinesize[4] = {static_cast<int>(frame.width * 4), 0, 0, 0};
+        sws_scale(sws, srcData, srcLinesize, 0, static_cast<int>(frame.height), dstData,
+                  dstLinesize);
+        sws_freeContext(sws);
+    } else {
+        rawRgba = frame.plane0;
+        unpremultiplyRgba8InPlace(rawRgba);
+    }
+
+    // 1. 先应用容器 Display Matrix 旋正
+    std::vector<uint8_t> upright;
+    uint32_t uw = 0;
+    uint32_t uh = 0;
+    video_internal::rotateRgba8(rawRgba.data(), frame.width, frame.height, frame.displayRotationDeg,
+                                upright, uw, uh);
+
+    // 2. 按需应用灯箱用户镜像与旋转（镜像在旋转前，与 LightboxOverlay imageFrame 变换顺序一致）
+    mirrorRgba8(upright, uw, uh, mirrorX, mirrorY);
+    video_internal::rotateRgba8(upright.data(), uw, uh, userRotationDeg, outRgba, outW, outH);
+    return !outRgba.empty();
+}
+
+}  // namespace miaopic

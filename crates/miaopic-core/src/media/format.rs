@@ -31,6 +31,7 @@ pub enum ImageFormat {
     CameraRaw,
     Tga,
     Dds,
+    Video,
 }
 
 impl ImageFormat {
@@ -59,6 +60,7 @@ impl ImageFormat {
             Self::CameraRaw => "raw",
             Self::Tga => "tga",
             Self::Dds => "dds",
+            Self::Video => "mp4",
         }
     }
 
@@ -91,6 +93,10 @@ impl ImageFormat {
     pub fn is_camera_raw(self) -> bool {
         matches!(self, Self::CameraRaw)
     }
+
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::Video)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +126,11 @@ pub enum DetectedByMagic {
     Jxr,
     CameraRaw,
     Dds,
+    IsobmffVideo,
+    EbmlVideo,
+    AviVideo,
+    FlvVideo,
+    AsfVideo,
     MaybeXml,
     Unknown,
 }
@@ -144,6 +155,17 @@ pub fn camera_raw_extensions() -> &'static [&'static str] {
 
 pub fn is_camera_raw_ext(ext: &str) -> bool {
     camera_raw_extensions().contains(&norm_ext(ext).as_str())
+}
+
+pub fn video_extensions() -> &'static [&'static str] {
+    &[
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "ts", "m2ts", "mts", "mpg",
+        "mpeg", "ogv", "3gp",
+    ]
+}
+
+pub fn is_video_ext(ext: &str) -> bool {
+    video_extensions().contains(&norm_ext(ext).as_str())
 }
 
 pub fn detect_by_magic(bytes: &[u8]) -> DetectedByMagic {
@@ -185,6 +207,18 @@ pub fn detect_by_magic(bytes: &[u8]) -> DetectedByMagic {
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return DetectedByMagic::WebP;
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"AVI " {
+        return DetectedByMagic::AviVideo;
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return DetectedByMagic::EbmlVideo;
+    }
+    if bytes.len() >= 4 && &bytes[0..3] == b"FLV" && bytes[3] == 0x01 {
+        return DetectedByMagic::FlvVideo;
+    }
+    if bytes.starts_with(&[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11]) {
+        return DetectedByMagic::AsfVideo;
     }
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return DetectedByMagic::Gif;
@@ -237,11 +271,17 @@ pub fn detect_by_magic(bytes: &[u8]) -> DetectedByMagic {
 fn detect_isobmff_brand(bytes: &[u8]) -> Option<DetectedByMagic> {
     let scan_end = (u32::from_be_bytes(bytes[0..4].try_into().ok()?) as usize).min(bytes.len());
     let major = &bytes[8..12];
-    let (mut has_avif, mut has_heif, mut has_jxl, mut has_cr3) = (
+    let (mut has_avif, mut has_heif, mut has_jxl, mut has_cr3, mut has_video) = (
         matches!(major, b"avif" | b"avis"),
         matches!(major, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heim" | b"heis"),
         major == b"jxl ",
         major == b"crx ",
+        matches!(
+            major,
+            b"isom" | b"iso2" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"M4V " | b"qt  "
+                | b"avc1" | b"hvc1" | b"hev1" | b"3gp4" | b"3gp5" | b"3gp6" | b"3g2a"
+                | b"dash" | b"msnv" | b"mp71"
+        ),
     );
     for chunk in bytes[16.min(scan_end)..scan_end].chunks_exact(4) {
         match chunk {
@@ -249,6 +289,9 @@ fn detect_isobmff_brand(bytes: &[u8]) -> Option<DetectedByMagic> {
             b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" => has_heif = true,
             b"jxl " => has_jxl = true,
             b"crx " => has_cr3 = true,
+            b"isom" | b"iso2" | b"iso5" | b"iso6" | b"mp41" | b"mp42" | b"M4V " | b"qt  "
+            | b"avc1" | b"hvc1" | b"hev1" | b"3gp4" | b"3gp5" | b"3gp6" | b"3g2a" | b"dash"
+            | b"msnv" => has_video = true,
             _ => {}
         }
     }
@@ -260,6 +303,8 @@ fn detect_isobmff_brand(bytes: &[u8]) -> Option<DetectedByMagic> {
         Some(DetectedByMagic::Avif)
     } else if has_heif {
         Some(DetectedByMagic::Heif)
+    } else if has_video {
+        Some(DetectedByMagic::IsobmffVideo)
     } else {
         None
     }
@@ -297,6 +342,7 @@ pub fn format_from_ext(ext: &str) -> Option<ImageFormat> {
         "jxr" | "wdp" | "hdp" => Some(ImageFormat::Jxr),
         "tga" => Some(ImageFormat::Tga),
         "dds" => Some(ImageFormat::Dds),
+        other if video_extensions().contains(&other) => Some(ImageFormat::Video),
         other if camera_raw_extensions().contains(&other) => Some(ImageFormat::CameraRaw),
         _ => None,
     }
@@ -344,6 +390,11 @@ pub fn detect_format(path: &Path, head: &[u8]) -> MiaoResult<ImageFormat> {
         DetectedByMagic::Jxr => Some(ImageFormat::Jxr),
         DetectedByMagic::CameraRaw => Some(ImageFormat::CameraRaw),
         DetectedByMagic::Dds => Some(ImageFormat::Dds),
+        DetectedByMagic::IsobmffVideo
+        | DetectedByMagic::EbmlVideo
+        | DetectedByMagic::AviVideo
+        | DetectedByMagic::FlvVideo
+        | DetectedByMagic::AsfVideo => Some(ImageFormat::Video),
         DetectedByMagic::MaybeXml => {
             (ext == "svg" || looks_like_svg(&String::from_utf8_lossy(head))).then_some(ImageFormat::Svg)
         }

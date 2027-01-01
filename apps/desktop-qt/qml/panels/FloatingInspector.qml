@@ -52,6 +52,17 @@ Item {
     function monoMatrixCards(): var {
         if (inspectorRoot.hasDetail) {
             const d = inspectorRoot.detail
+            if (d.isVideo === true) {
+                const vm = d.videoMeta || ({})
+                const vCodec = vm.videoCodec ? String(vm.videoCodec).toUpperCase() : ""
+                const fmtLabel = (d.extUpper ? String(d.extUpper) : "视频") + (vCodec.length > 0 ? (" · " + vCodec) : "")
+                return [
+                    { k: "分辨率", v: d.dimensions ? String(d.dimensions) : "—" },
+                    { k: "时长", v: d.durationText ? String(d.durationText) : "—" },
+                    { k: "格式", v: fmtLabel },
+                    { k: "大小", v: d.fileSizeText ? String(d.fileSizeText) : "—" }
+                ]
+            }
             const cm = d.colorMode ? String(d.colorMode) : "RGB"
             const bd = d.bitDepth ? (" " + String(d.bitDepth) + "位") : ""
             return [
@@ -73,6 +84,35 @@ Item {
         if (!inspectorRoot.hasDetail) return []
         const d = inspectorRoot.detail
         const rows = []
+        if (d.isVideo === true && d.videoMeta) {
+            const vm = d.videoMeta
+            const fpsNum = Number(vm.fps || 0)
+            if (fpsNum > 0.1) {
+                const fpsText = (Math.abs(fpsNum - Math.round(fpsNum)) < 0.01 ? Math.round(fpsNum).toString() : fpsNum.toFixed(2)) + " fps"
+                const fc = Number(vm.frameCount || 0)
+                rows.push({ k: "帧率", v: fc > 0 ? (fpsText + " · " + fc + " 帧") : fpsText })
+            }
+            const vc = vm.videoCodec ? String(vm.videoCodec).toUpperCase() : ""
+            const pf = vm.pixFmt ? String(vm.pixFmt) : ""
+            if (vc.length > 0) rows.push({ k: "视频轨", v: pf.length > 0 ? (vc + " · " + pf) : vc })
+            if (vm.hasAudio === true) {
+                const ac = vm.audioCodec ? String(vm.audioCodec).toUpperCase() : "AUDIO"
+                const ch = Number(vm.audioChannels || 0)
+                const sr = Number(vm.audioSampleRate || 0)
+                const srTxt = sr > 0 ? ((sr / 1000.0).toFixed(sr % 1000 === 0 ? 0 : 1) + " kHz") : ""
+                const parts = [ac]
+                if (ch > 0) parts.push(ch + "ch")
+                if (srTxt.length > 0) parts.push(srTxt)
+                rows.push({ k: "音频轨", v: parts.join(" · ") })
+            } else {
+                rows.push({ k: "音频轨", v: "无音轨" })
+            }
+            const bps = Number(vm.bitrateBps || 0)
+            if (bps > 0) {
+                rows.push({ k: "码率", v: bps >= 1000000 ? ((bps / 1000000.0).toFixed(1) + " Mbps") : (Math.round(bps / 1000.0) + " kbps") })
+            }
+            if (d.importedAtText && String(d.importedAtText).length > 0) rows.push({ k: "导入", v: String(d.importedAtText) })
+        }
         const hLbl = inspectorRoot.hdrLabels[d.hdrType ? String(d.hdrType) : ""] || ""
         if (hLbl.length > 0) rows.push({ k: "动态范围", v: hLbl })
         if (d.iccProfile && String(d.iccProfile).length > 0) rows.push({ k: "色彩配置", v: String(d.iccProfile) })
@@ -201,7 +241,7 @@ Item {
                     scale: opacity > 0.5 ? 1.0 : 0.92
                     Behavior on opacity { NumberAnimation { duration: Theme.animMicro; easing.type: Easing.OutCubic } }
                     Behavior on scale { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
-                    MText { id: previewHintLbl; anchors.centerIn: parent; text: "大图"; color: Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
+                    MText { id: previewHintLbl; anchors.centerIn: parent; text: (inspectorRoot.hasDetail && inspectorRoot.detail.isVideo === true) ? "播放" : "大图"; color: Theme.textPrimary; fontSize: Theme.fontSizeXs; fontWeight: Theme.weightEmphasis }
                 }
 
                 MouseArea {

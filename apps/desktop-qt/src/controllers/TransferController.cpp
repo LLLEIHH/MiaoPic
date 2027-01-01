@@ -452,6 +452,49 @@ void TransferController::copyBitmapToClipboard(const QString& assetId) {
         2);
 }
 
+void TransferController::copyRawImageToClipboard(const QImage& img, const QString& label) {
+    if (img.isNull()) {
+        showToast(QStringLiteral("复制图像失败：图像为空"), QStringLiteral("error"));
+        return;
+    }
+    if (QClipboard* cb = QGuiApplication::clipboard(); cb != nullptr) {
+        cb->setImage(img);
+    }
+    const QString tag = label.isEmpty() ? QStringLiteral("位图") : label;
+    showToast(QStringLiteral("已复制%1到剪贴板（%2×%3）").arg(tag).arg(img.width()).arg(img.height()),
+              QStringLiteral("ok"));
+}
+
+void TransferController::saveRawImageToFile(const QImage& img, const QString& localPath) {
+    if (img.isNull() || localPath.trimmed().isEmpty()) {
+        showToast(QStringLiteral("保存图像失败：无效目标路径"), QStringLiteral("error"));
+        return;
+    }
+    QString finalPath = localPath.trimmed();
+    if (!finalPath.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive)) {
+        finalPath += QStringLiteral(".png");
+    }
+    UiAsync::runOnPool(
+        m_pool, this,
+        [img, finalPath]() {
+            const QByteArray pngBytes = encodeQImageToPngBytes(img);
+            if (pngBytes.isEmpty()) return false;
+            QSaveFile sf(finalPath);
+            if (!sf.open(QIODevice::WriteOnly)) return false;
+            if (sf.write(pngBytes) != pngBytes.size()) return false;
+            return sf.commit();
+        },
+        [this, finalPath](bool ok) {
+            if (ok) {
+                showToast(QStringLiteral("已保存当前帧：%1").arg(QFileInfo(finalPath).fileName()),
+                          QStringLiteral("ok"));
+            } else {
+                showToast(QStringLiteral("保存当前帧失败，请检查目标目录写权限"),
+                          QStringLiteral("error"));
+            }
+        });
+}
+
 QList<QUrl> TransferController::buildDragUrls(const QStringList& assetIds) const {
     static std::atomic<uint64_t> s_dragSessionSeq{0};
     static std::atomic<qint64> s_lastCleanupMs{0};

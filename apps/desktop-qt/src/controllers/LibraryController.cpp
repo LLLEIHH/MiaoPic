@@ -685,6 +685,8 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
         rec.absPath = s("absPath");
         rec.isOffline = a.value(QStringLiteral("isOffline")).toBool();
         rec.hdrType = a.value(QStringLiteral("hdrType")).toString(QStringLiteral("none"));
+        rec.mediaKind = a.value(QStringLiteral("mediaKind")).toString(QStringLiteral("image"));
+        rec.durationMs = a.value(QStringLiteral("durationMs")).toInteger(0);
         rec.colorMode = a.value(QStringLiteral("colorMode")).toString(QStringLiteral("RGB"));
         rec.bitDepth = a.value(QStringLiteral("bitDepth")).toInt(8);
         rec.iccProfile = a.value(QStringLiteral("iccProfile")).toString();

@@ -53,6 +53,7 @@ mod tile_codecs;
 pub mod tile_engine;
 pub mod track_b;
 mod track_b_raster;
+pub mod video;
 #[cfg(test)]
 mod phase2_tests;
 #[cfg(test)]

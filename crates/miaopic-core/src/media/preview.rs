@@ -368,6 +368,26 @@ impl Router {
             );
         }
 
+        // 2d) 视频文件：真流式代表帧抽取（供对比模式、白板封面、剪贴板复制与灯箱首帧秒开占位复用）
+        if fmt == ImageFormat::Video {
+            let source_hash = match reusable_known_hash {
+                Some(kh) => kh.to_string(),
+                None => content_hash_file(source, 0)?.0,
+            };
+            check_cancelled_msg(cancel, CANCEL_MSG)?;
+            if reusable_known_hash.is_none() {
+                if let Some(hit) = self.try_read_cached_preview(&source_hash, source, false, target_edge, cancel)? {
+                    return Ok(DirectResult::from_owned(hit, shared_arc));
+                }
+            }
+            let (img, probe) = super::video::extract_video_frame_rgba(source, -1, target_edge)?;
+            let nat_w = if probe.width > 0 { probe.width } else { img.width };
+            let nat_h = if probe.height > 0 { probe.height } else { img.height };
+            return self.finalize_direct(
+                img, nat_w, nat_h, "RGB".to_string(), 8, None, target_edge, true, source_hash, shared_arc, cancel,
+            );
+        }
+
         // 预检文件头估算解码峰值并向交互预览预算申请配额（并发大图自动限流，快速切图 10ms 内中断）
         let est_bytes = precheck_image_header_64k(source)
             .map(|p| p.estimated_decode_bytes)

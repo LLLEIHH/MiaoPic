@@ -421,6 +421,8 @@ void LibraryController::fillCardSnapshot(uint32_t itemIndex, MasonryCardSnapshot
     out.offline = rec.isOffline;
     out.assetId = rec.id;
     out.hdrType = rec.hdrType;
+    out.mediaKind = rec.mediaKind;
+    out.durationMs = rec.durationMs;
     out.colorBadge = rec.colorBadge;
     out.rating = rec.rating;
     out.ext = extUp;
@@ -492,6 +494,9 @@ QVariantMap LibraryController::assetAt(int index) const {
         {QStringLiteral("isOffline"), r.isOffline},
         {QStringLiteral("hdrType"), r.hdrType},
         {QStringLiteral("isHdr"), !r.hdrType.isEmpty() && r.hdrType != QStringLiteral("none")},
+        {QStringLiteral("mediaKind"), r.mediaKind},
+        {QStringLiteral("isVideo"), r.mediaKind == QStringLiteral("video")},
+        {QStringLiteral("durationMs"), r.durationMs},
         {QStringLiteral("colorMode"), r.colorMode},
         {QStringLiteral("bitDepth"), r.bitDepth},
         {QStringLiteral("iccProfile"), r.iccProfile},

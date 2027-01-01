@@ -19,7 +19,8 @@ const CARD_COLS: &str = "a.id, a.file_name, a.ext, a.file_hash, a.natural_width,
                         a.natural_height, a.aspect_ratio, a.rating, a.note, a.source_url,
                         r.root_path, a.rel_path,
                         CASE WHEN a.is_offline = 1 OR r.is_offline = 1 THEN 1 ELSE 0 END,
-                        a.hdr_type, a.color_mode, a.bit_depth, a.icc_profile";
+                        a.hdr_type, a.color_mode, a.bit_depth, a.icc_profile,
+                        a.media_kind, a.duration_ms";
 
 /// 可复用查询规格：JOIN、WHERE 条件与绑定值（`query_assets` / `count_assets` / `search` 共用）。
 #[derive(Default)]
@@ -242,6 +243,7 @@ pub(crate) fn expand_format_aliases(raw_exts: &[String]) -> Vec<String> {
             "psd" | "psb" => Some(&["psd", "psb"]),
             "raw" => Some(RAW_EXTS),
             "hdr" => Some(HDR_EXTS),
+            "video" => Some(crate::media::format::video_extensions()),
             _ => None,
         };
         match group {

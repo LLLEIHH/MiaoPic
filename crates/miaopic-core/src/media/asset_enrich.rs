@@ -13,6 +13,7 @@ use rusqlite::{params, OptionalExtension};
 
 use crate::db::migrate::now_ms;
 use crate::db::pool;
+use crate::db::video_meta::{self, AssetVideoMetadata};
 use crate::error::MiaoResult;
 use crate::import::bundle::stored_ext;
 use crate::ingest_meta::{self, ParsedAssetMetadata};
@@ -34,6 +35,7 @@ pub struct AssetEnrichPayload {
     pub palette: Vec<PaletteColor>,
     pub phash: Option<i64>,
     pub parsed_meta: Option<ParsedAssetMetadata>,
+    pub video_meta: Option<AssetVideoMetadata>,
 }
 
 /// 富化回写结果（供前端决定是否单卡增量更新宽高比与文件哈希）。
@@ -89,6 +91,7 @@ pub fn build_enrichment_from_decoded(
         palette,
         phash,
         parsed_meta,
+        video_meta: None,
     }
 }
 
@@ -293,6 +296,18 @@ pub fn persist_asset_enrichment(
             }
         }
 
+        if let Some(ref vm) = payload.video_meta {
+            let mut owned = vm.clone();
+            if owned.asset_id.is_empty() {
+                owned.asset_id = asset_id.to_string();
+            }
+            if owned.parsed_hash.is_empty() {
+                owned.parsed_hash = new_hash.to_string();
+            }
+            let _ = video_meta::upsert_video_metadata(&tx, &owned);
+            updated = true;
+        }
+
         tx.commit()?;
         Ok(AssetEnrichPersistOutcome {
             updated,
@@ -325,6 +340,7 @@ pub fn enrich_palette_and_phash_from_webp(
         palette: palette::extract(&decoded),
         phash: Some(crate::db::asset_similar::compute_dhash64(&decoded)),
         parsed_meta: None,
+        video_meta: None,
     };
     persist_asset_enrichment(db_path, asset_key_or_id, observed_mtime_ms, &payload)
 }
@@ -341,7 +357,7 @@ pub fn enrich_single_asset_on_demand(
         return Ok(false);
     }
     let meta = match std::fs::metadata(abs_path) {
-        Ok(m) if m.is_file() && m.len() > 0 && m.len() <= MAX_ON_DEMAND_BYTES => m,
+        Ok(m) if m.is_file() && m.len() > 0 => m,
         _ => return Ok(false),
     };
     let mtime_ms = meta
@@ -350,6 +366,43 @@ pub fn enrich_single_asset_on_demand(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
+    let ext = format::lower_ext(abs_path);
+    if format::is_video_ext(&ext) {
+        let source_hash = if existing_hash.trim().len() >= 8 {
+            existing_hash.trim().to_string()
+        } else {
+            super::cache::content_hash_file(abs_path, 0)
+                .map(|(h, _, _)| h)
+                .unwrap_or_default()
+        };
+        let Ok((decoded, probe)) = super::video::extract_video_frame_rgba(abs_path, -1, 384) else {
+            return Ok(false);
+        };
+        let mut payload = build_enrichment_from_decoded(
+            asset_id,
+            abs_path,
+            None,
+            ImageFormat::Video,
+            &decoded,
+            probe.width,
+            probe.height,
+            &source_hash,
+            "RGB".to_string(),
+            8,
+            None,
+            "none".to_string(),
+        );
+        payload.video_meta = Some(AssetVideoMetadata::from_probe(
+            strip_asset_key_prefix(asset_id),
+            &source_hash,
+            &probe,
+        ));
+        let outcome = persist_asset_enrichment(db_path, asset_id, mtime_ms, &payload)?;
+        return Ok(outcome.updated);
+    }
+    if meta.len() > MAX_ON_DEMAND_BYTES {
+        return Ok(false);
+    }
     let bytes = match std::fs::read(abs_path) {
         Ok(b) if !b.is_empty() => b,
         _ => return Ok(false),
@@ -362,7 +415,6 @@ pub fn enrich_single_asset_on_demand(
     } else {
         super::cache::content_hash(&bytes)
     };
-    let ext = format::lower_ext(abs_path);
     let hdr_meta = super::hdr::probe_hdr_metadata(fmt, &ext, &bytes);
     let (color_mode, bit_depth, hdr_type, icc_profile) =
         super::router::color_meta(fmt, &bytes, hdr_meta.as_ref());

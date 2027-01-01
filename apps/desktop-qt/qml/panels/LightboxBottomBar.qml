@@ -29,6 +29,7 @@ Item {
     property bool slideshowActive: false
     property bool filmstripOpen: false
     property bool isOffline: false
+    property bool isVideo: false
 
     readonly property bool popupOpen: previewPluginPopup.opened || previewPluginPopup.visible
     readonly property bool hovered: barHover.hovered || barRoot.popupOpen
@@ -52,6 +53,7 @@ Item {
     signal toggleCropSearch()
     signal toggleSlideshow()
     signal toggleFilmstrip()
+    signal copyClicked()
     signal closeClicked()
 
     readonly property var gridLabels: ["构图", "三分", "黄金", "对角", "4×4"]
@@ -142,10 +144,10 @@ Item {
                 MIconButton { iconName: "rotate-cw"; tooltipText: "顺时针旋转 90° (R)"; buttonSize: 28; circular: true; onClicked: barRoot.rotateCwClicked() }
                 MButton { text: "灰阶"; compact: true; pill: true; variant: "ghost"; active: barRoot.grayscaleMode; onClicked: barRoot.toggleGrayscale() }
                 MButton { text: barRoot.gridLabel(barRoot.gridMode); compact: true; pill: true; variant: "ghost"; active: barRoot.gridMode > 0; onClicked: barRoot.cycleGrid() }
-                MButton { text: "吸管"; compact: true; pill: true; variant: "ghost"; active: barRoot.eyedropperMode; onClicked: barRoot.toggleEyedropper() }
+                MButton { text: "吸管"; visible: !barRoot.isVideo; compact: true; pill: true; variant: "ghost"; active: barRoot.eyedropperMode; onClicked: barRoot.toggleEyedropper() }
                 MButton { text: barRoot.pinCount > 0 ? ("图钉 " + barRoot.pinCount) : "图钉"; compact: true; pill: true; variant: "ghost"; active: barRoot.annotateMode; onClicked: barRoot.toggleAnnotate() }
-                MButton { text: "局部搜图"; compact: true; pill: true; variant: "ghost"; active: barRoot.cropSearchMode; enabled: !barRoot.isOffline; onClicked: barRoot.toggleCropSearch() }
-                MIconButton { iconName: barRoot.slideshowActive ? "pause" : "play"; tooltipText: "幻灯片 (P)"; buttonSize: 28; circular: true; active: barRoot.slideshowActive; onClicked: barRoot.toggleSlideshow() }
+                MButton { text: "局部搜图"; visible: !barRoot.isVideo; compact: true; pill: true; variant: "ghost"; active: barRoot.cropSearchMode; enabled: !barRoot.isOffline; onClicked: barRoot.toggleCropSearch() }
+                MIconButton { visible: !barRoot.isVideo; iconName: barRoot.slideshowActive ? "pause" : "play"; tooltipText: "幻灯片 (P)"; buttonSize: 28; circular: true; active: barRoot.slideshowActive; onClicked: barRoot.toggleSlideshow() }
                 MIconButton { iconName: "filmstrip"; tooltipText: "底片条 (F)"; buttonSize: 28; circular: true; active: barRoot.filmstripOpen; onClicked: barRoot.toggleFilmstrip() }
             }
 
@@ -156,9 +158,9 @@ Item {
                 spacing: 3
 
                 MIconButton {
-                    iconName: "copy"; tooltipText: "复制图像 (Ctrl+C)"; buttonSize: 28; circular: true
+                    iconName: "copy"; tooltipText: barRoot.isVideo ? "复制当前帧 (Ctrl+C)" : "复制图像 (Ctrl+C)"; buttonSize: 28; circular: true
                     enabled: !barRoot.isOffline && barRoot.assetId.length > 0 && !TransferController.busyCopy
-                    onClicked: TransferController.copyBitmapToClipboard(barRoot.assetId)
+                    onClicked: barRoot.copyClicked()
                 }
 
                 Rectangle {
@@ -270,7 +272,7 @@ Item {
                     onClicked: AppShellController.toggleInspector()
                 }
                 MIconButton {
-                    iconName: "close"; tooltipText: "关闭 (Space / Esc)"; buttonSize: 28; circular: true
+                    iconName: "close"; tooltipText: barRoot.isVideo ? "关闭 (Esc)" : "关闭 (Space / Esc)"; buttonSize: 28; circular: true
                     onClicked: barRoot.closeClicked()
                 }
             }

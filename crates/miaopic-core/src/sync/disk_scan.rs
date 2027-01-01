@@ -1195,6 +1195,10 @@ fn probe_dimensions_lightweight(path: &Path, fmt: ImageFormat, header: &[u8]) ->
         return Some(dims);
     }
     match fmt {
+        ImageFormat::Video => crate::media::video::probe_video(path)
+            .ok()
+            .filter(|p| p.width > 0 && p.height > 0)
+            .map(|p| (p.width, p.height)),
         ImageFormat::PsdRgb8 => crate::media::psd::header::parse_header_bytes(header)
             .ok()
             .filter(|h| h.width > 0 && h.height > 0)
@@ -1223,12 +1227,13 @@ fn probe_dimensions_lightweight(path: &Path, fmt: ImageFormat, header: &[u8]) ->
 }
 
 fn read_and_probe(path: &Path, known_size: u64, ext: &str, asset_id: &str) -> Option<ProbedFile> {
+    let is_video = matches!(format_from_ext(ext), Some(ImageFormat::Video));
     let is_heavy = matches!(
         format_from_ext(ext),
         Some(ImageFormat::PsdRgb8 | ImageFormat::Tiff | ImageFormat::CameraRaw | ImageFormat::Exr)
     );
     let threshold = if is_heavy { MAX_HEAVY_READ_BYTES } else { MAX_FULL_READ_BYTES };
-    if known_size > threshold {
+    if is_video || known_size > threshold {
         let (actual_size, hash, meta) = stream_hash_and_probe_header(path)?;
         let stored = stored_ext(meta.format, ext);
         let parsed_meta = ingest_meta::inspect_file_metadata(asset_id, path, &stored, &hash);

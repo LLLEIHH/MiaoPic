@@ -8,7 +8,7 @@ use rusqlite::{params, Connection};
 use crate::error::{MiaoError, MiaoResult};
 
 /// 当前 schema 版本。
-pub const CURRENT_SCHEMA_VERSION: i64 = 18;
+pub const CURRENT_SCHEMA_VERSION: i64 = 19;
 
 /// 初始 schema（仓库根目录 `schema.sql` 唯一事实来源）。
 pub const BASELINE_SQL: &str = include_str!("../../../../schema.sql");
@@ -355,6 +355,30 @@ CREATE INDEX IF NOT EXISTS idx_indexed_ignored_root ON indexed_ignored_paths(roo
 CREATE INDEX IF NOT EXISTS idx_board_nodes_board_z ON board_nodes(board_id, z_index);
 ";
 
+/// v19：视频媒体类型/时长列（`assets.media_kind` / `assets.duration_ms`）及结构化视频元信息表 `asset_video_metadata`。
+pub const V19_VIDEO_MEDIA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS asset_video_metadata (
+    asset_id          TEXT    PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    duration_ms       INTEGER NOT NULL DEFAULT 0,
+    fps_num           INTEGER NOT NULL DEFAULT 30,
+    fps_den           INTEGER NOT NULL DEFAULT 1,
+    frame_count       INTEGER NOT NULL DEFAULT 0,
+    video_codec       TEXT    NOT NULL DEFAULT '',
+    audio_codec       TEXT    NOT NULL DEFAULT '',
+    audio_channels    INTEGER NOT NULL DEFAULT 0,
+    audio_sample_rate INTEGER NOT NULL DEFAULT 0,
+    bitrate_bps       INTEGER NOT NULL DEFAULT 0,
+    rotation_deg      INTEGER NOT NULL DEFAULT 0,
+    has_audio         INTEGER NOT NULL DEFAULT 0 CHECK (has_audio IN (0, 1)),
+    has_alpha         INTEGER NOT NULL DEFAULT 0 CHECK (has_alpha IN (0, 1)),
+    pix_fmt           TEXT    NOT NULL DEFAULT '',
+    color_primaries   TEXT    NOT NULL DEFAULT '',
+    color_trc         TEXT    NOT NULL DEFAULT '',
+    parsed_hash       TEXT    NOT NULL DEFAULT '',
+    updated_at        INTEGER NOT NULL DEFAULT 0
+);
+";
+
 /// 迁移脚本条目。
 pub struct Migration {
     pub version: i64,
@@ -382,6 +406,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 16, name: "builtin_exif_and_extended_ai_meta", sql: V16_EXIF_AND_AI_SCHEMA_SQL },
     Migration { version: 17, name: "indexed_ignored_paths", sql: V17_INDEXED_IGNORED_PATHS_SQL },
     Migration { version: 18, name: "drop_duplicate_indexes", sql: V18_DROP_DUPLICATE_INDEXES_SQL },
+    Migration { version: 19, name: "video_media_and_metadata", sql: V19_VIDEO_MEDIA_SQL },
 ];
 
 /// 迁移执行结果。
@@ -635,6 +660,29 @@ fn apply_data_migration(conn: &Connection, version: i64) -> MiaoResult<()> {
                 [],
             )
             .map_err(|e| MiaoError::DbMigration(format!("v16 清理旧插件 plugin_kv 失败: {e}")))?;
+        }
+        19 => {
+            let existing_cols: std::collections::HashSet<String> = conn
+                .prepare("PRAGMA table_info(assets)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            if !existing_cols.contains("media_kind") {
+                conn.execute_batch(
+                    "ALTER TABLE assets ADD COLUMN media_kind TEXT NOT NULL DEFAULT 'image';",
+                )
+                .map_err(|e| MiaoError::DbMigration(format!("v19 补加 assets.media_kind 失败: {e}")))?;
+            }
+            if !existing_cols.contains("duration_ms") {
+                conn.execute_batch(
+                    "ALTER TABLE assets ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;",
+                )
+                .map_err(|e| MiaoError::DbMigration(format!("v19 补加 assets.duration_ms 失败: {e}")))?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(media_kind) WHERE is_trashed = 0 AND media_kind != 'image';",
+            )
+            .map_err(|e| MiaoError::DbMigration(format!("v19 创建 idx_assets_media_kind 失败: {e}")))?;
         }
         _ => {}
     }

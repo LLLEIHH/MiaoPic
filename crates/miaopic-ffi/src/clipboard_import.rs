@@ -63,14 +63,46 @@ pub(crate) unsafe fn import_clipboard_async_impl(
     callback: MiaoFfiAsyncCallback,
     user_data: *mut c_void,
 ) -> MiaoFfiResult {
+    import_video_frame_async_impl(
+        handle,
+        request_id,
+        db_path,
+        png_ptr,
+        png_len,
+        file_name,
+        target_folder_id,
+        std::ptr::null(),
+        -1,
+        -1,
+        callback,
+        user_data,
+    )
+}
+
+/// 将视频截取帧（PNG 字节流）异步入库至指定文件夹，并在 `source_asset_id` 非空时原子记录 `asset_lineage(relation_type = "video_frame")` 血缘。
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn import_video_frame_async_impl(
+    handle: *const MiaoEngineHandle,
+    request_id: u64,
+    db_path: *const c_char,
+    png_ptr: *const u8,
+    png_len: usize,
+    file_name: *const c_char,
+    target_folder_id: *const c_char,
+    source_asset_id: *const c_char,
+    pts_ms: i64,
+    frame_index: i64,
+    callback: MiaoFfiAsyncCallback,
+    user_data: *mut c_void,
+) -> MiaoFfiResult {
     ffi_catch_unwind(|| {
         if png_ptr.is_null() || png_len == 0 {
-            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "剪贴板图像字节不能为空");
+            return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "图像字节不能为空");
         }
         if png_len > MAX_CLIPBOARD_PNG_BYTES {
             return MiaoFfiResult::err(
                 MiaoFfiErrorCode::InvalidArgs,
-                format!("剪贴板图像过大：{png_len} 字节（上限 {MAX_CLIPBOARD_PNG_BYTES}）"),
+                format!("图像过大：{png_len} 字节（上限 {MAX_CLIPBOARD_PNG_BYTES}）"),
             );
         }
         let db = match req_cstr(db_path, "db_path") {
@@ -88,19 +120,44 @@ pub(crate) unsafe fn import_clipboard_async_impl(
             Ok(v) => v,
             Err(e) => return e,
         };
+        let parent_id = match opt_cstr(source_asset_id, "source_asset_id") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
         let bytes = std::slice::from_raw_parts(png_ptr, png_len).to_vec();
 
         dispatch_blocking_async(handle, request_id, callback, user_data, move || {
-            import_clipboard_bytes_sync(&db, &bytes, fname, folder)
+            import_bytes_with_optional_lineage_sync(
+                &db,
+                &bytes,
+                fname,
+                folder,
+                parent_id,
+                pts_ms,
+                frame_index,
+            )
         })
     })
 }
 
+#[cfg(test)]
 pub(crate) fn import_clipboard_bytes_sync(
     db_path: &Path,
     bytes: &[u8],
     file_name: Option<String>,
     target_folder_id: Option<String>,
+) -> MiaoFfiResult {
+    import_bytes_with_optional_lineage_sync(db_path, bytes, file_name, target_folder_id, None, -1, -1)
+}
+
+fn import_bytes_with_optional_lineage_sync(
+    db_path: &Path,
+    bytes: &[u8],
+    file_name: Option<String>,
+    target_folder_id: Option<String>,
+    source_asset_id: Option<String>,
+    pts_ms: i64,
+    frame_index: i64,
 ) -> MiaoFfiResult {
     if let Some(ro_err) = guard_writable_for(db_path) {
         return ro_err;
@@ -161,16 +218,34 @@ pub(crate) fn import_clipboard_bytes_sync(
     };
 
     if let Some((dup_id, dup_abs, dup_hash)) = precheck.existing_dup {
-        if let Some(fid) = target_folder_id.as_deref().filter(|s| !s.is_empty()) {
-            let _ = pool::with_rw(db_path, |db| {
-                miaopic_core::import::clipboard::attach_existing_asset_to_folder(
+        let _ = pool::with_rw(db_path, |db| {
+            if let Some(fid) = target_folder_id.as_deref().filter(|s| !s.is_empty()) {
+                let _ = miaopic_core::import::clipboard::attach_existing_asset_to_folder(
                     db.conn(),
                     &dup_id,
                     fid,
                     prep.now_ms,
-                )
-            });
-        }
+                );
+            }
+            if let Some(parent_id) = source_asset_id.as_deref().filter(|s| !s.is_empty() && *s != dup_id) {
+                let params_val = serde_json::json!({
+                    "ptsMs": pts_ms.max(0),
+                    "frameIndex": frame_index.max(0),
+                });
+                let _ = miaopic_core::db::lineage::upsert_lineage(
+                    db.conn(),
+                    &dup_id,
+                    parent_id,
+                    "video_frame",
+                    "miaopic_video",
+                    "",
+                    "",
+                    "",
+                    &params_val,
+                );
+            }
+            Ok(())
+        });
         return json_ok(&ClipboardImportResultDto {
             asset_id: dup_id,
             root_id,
@@ -208,6 +283,25 @@ pub(crate) fn import_clipboard_bytes_sync(
             &written,
             bytes.len(),
         )?;
+        if let Some(parent_id) =
+            source_asset_id.as_deref().filter(|s| !s.is_empty() && *s != out.asset_id)
+        {
+            let params_val = serde_json::json!({
+                "ptsMs": pts_ms.max(0),
+                "frameIndex": frame_index.max(0),
+            });
+            let _ = miaopic_core::db::lineage::upsert_lineage(
+                db.conn(),
+                &out.asset_id,
+                parent_id,
+                "video_frame",
+                "miaopic_video",
+                "",
+                "",
+                "",
+                &params_val,
+            );
+        }
         let (abs_path, file_hash) = if out.duplicate {
             miaopic_core::db::asset_detail::asset_detail(db.conn(), &out.asset_id)
                 .ok()

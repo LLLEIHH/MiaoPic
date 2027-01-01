@@ -41,6 +41,7 @@ QtObject {
             "eye", "eye-off", "star", "star-filled", "pin",
             "sync", "swap", "refresh", "rotate-cw", "rotate-ccw",
             "flip-h", "flip-v", "grayscale", "play", "pause", "filmstrip",
+            "step-back", "step-forward", "volume", "volume-mute", "repeat", "camera", "video",
             "info", "maximize", "copy", "download", "circle-dot", "circle",
             "plugins", "puzzle", "list", "code", "cpu", "settings",
             "masonry", "justified", "search", "image-search", "pinterest", "filter",
@@ -531,6 +532,40 @@ QtObject {
         case "pause":
             return "<rect x='5.5' y='4' width='5' height='16' rx='2' fill='" + orange + "'/>"
                 + "<rect x='13.5' y='4' width='5' height='16' rx='2' fill='" + amber + "'/>"
+
+        case "step-back":
+            return "<rect x='4.8' y='4.6' width='3' height='14.8' rx='1.5' fill='" + blueD + "'/>"
+                + "<path d='M19.2 5.4A1.4 1.4 0 0 0 17 4.2L9.2 10.6A1.7 1.7 0 0 0 9.2 13.4L17 19.8A1.4 1.4 0 0 0 19.2 18.6Z' fill='" + blue + "'/>"
+
+        case "step-forward":
+            return "<path d='M4.8 5.4A1.4 1.4 0 0 1 7 4.2L14.8 10.6A1.7 1.7 0 0 1 14.8 13.4L7 19.8A1.4 1.4 0 0 1 4.8 18.6Z' fill='" + blue + "'/>"
+                + "<rect x='16.2' y='4.6' width='3' height='14.8' rx='1.5' fill='" + blueD + "'/>"
+
+        case "volume":
+            return "<path d='M3.8 9.2H7.8L12.8 5.2A1.2 1.2 0 0 1 14.7 6.1V17.9A1.2 1.2 0 0 1 12.8 18.8L7.8 14.8H3.8A1.3 1.3 0 0 1 2.5 13.5V10.5A1.3 1.3 0 0 1 3.8 9.2Z' fill='" + cyan + "'/>"
+                + "<path d='M16.8 8.8A4.4 4.4 0 0 1 16.8 15.2' fill='none' stroke='" + blue + "' stroke-width='2.3' stroke-linecap='round'/>"
+                + "<path d='M19.4 6.4A7.6 7.6 0 0 1 19.4 17.6' fill='none' stroke='" + blueL + "' stroke-width='2.3' stroke-linecap='round'/>"
+
+        case "volume-mute":
+            return "<path d='M3.8 9.2H7.8L12.8 5.2A1.2 1.2 0 0 1 14.7 6.1V17.9A1.2 1.2 0 0 1 12.8 18.8L7.8 14.8H3.8A1.3 1.3 0 0 1 2.5 13.5V10.5A1.3 1.3 0 0 1 3.8 9.2Z' fill='" + slate + "'/>"
+                + "<path d='M16.4 9.2L21.2 14.8M21.2 9.2L16.4 14.8' stroke='" + red + "' stroke-width='2.5' stroke-linecap='round'/>"
+
+        case "repeat":
+            return "<path d='M4 11.2V9.4A3.2 3.2 0 0 1 7.2 6.2H18.4' fill='none' stroke='" + green + "' stroke-width='2.6' stroke-linecap='round'/>"
+                + "<polygon points='21.4,6.2 16.6,2.8 16.6,9.6' fill='" + green + "'/>"
+                + "<path d='M20 12.8V14.6A3.2 3.2 0 0 1 16.8 17.8H5.6' fill='none' stroke='" + cyan + "' stroke-width='2.6' stroke-linecap='round'/>"
+                + "<polygon points='2.6,17.8 7.4,14.4 7.4,21.2' fill='" + cyan + "'/>"
+
+        case "camera":
+            return "<path d='M4.8 6.8H8.2L9.7 4.4A1.5 1.5 0 0 1 11 3.7H13A1.5 1.5 0 0 1 14.3 4.4L15.8 6.8H19.2A2.3 2.3 0 0 1 21.5 9.1V17.4A2.3 2.3 0 0 1 19.2 19.7H4.8A2.3 2.3 0 0 1 2.5 17.4V9.1A2.3 2.3 0 0 1 4.8 6.8Z' fill='" + indigo + "'/>"
+                + "<circle cx='12' cy='13.1' r='4.2' fill='" + hi + "' fill-opacity='0.9'/>"
+                + "<circle cx='12' cy='13.1' r='2.4' fill='" + cyan + "'/>"
+                + "<circle cx='17.8' cy='9.6' r='1.1' fill='" + amber + "'/>"
+
+        case "video":
+            return "<rect x='2.5' y='5' width='14' height='14' rx='3' fill='" + indigo + "'/>"
+                + "<path d='M16.5 9.6L20.6 7.1A1.1 1.1 0 0 1 22.2 8V16A1.1 1.1 0 0 1 20.6 16.9L16.5 14.4Z' fill='" + blue + "'/>"
+                + "<polygon points='8,9.2 13,12 8,14.8' fill='" + hi + "'/>"
 
         case "filmstrip":
             return "<rect x='2.5' y='4.2' width='19' height='15.6' rx='2.8' fill='" + indigo + "'/>"

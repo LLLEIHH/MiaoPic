@@ -13,8 +13,68 @@ else()
     set(_miaopic_stage_dir "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
+# ---- FFmpeg LGPL-shared 视频解码与音频引擎动态库（miaopic_video.dll） ----
+set(MIAOPIC_FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-win64"
+    CACHE PATH "Path to FFmpeg LGPL-shared SDK (include/, lib/, bin/)")
+if(NOT EXISTS "${MIAOPIC_FFMPEG_ROOT}/include/libavformat/avformat.h")
+    message(FATAL_ERROR
+        "未找到 FFmpeg LGPL-shared SDK：${MIAOPIC_FFMPEG_ROOT}。\n"
+        "请先运行：powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg-win.ps1")
+endif()
+
+add_library(miaopic_video SHARED
+    src/video/MiaopicVideoAbi.h
+    src/video/MiaopicVideoInternal.h
+    src/video/MiaopicVideoProbe.cpp
+    src/video/WasapiAudioOutput.h
+    src/video/WasapiAudioOutput.cpp
+    src/video/VideoDecoderEngine.h
+    src/video/VideoDecoderEngine.cpp
+    third_party/sonic/sonic.h
+    third_party/sonic/sonic.c
+)
+target_compile_definitions(miaopic_video PRIVATE MIAOPIC_VIDEO_EXPORTS)
+target_include_directories(miaopic_video
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    PRIVATE
+        "${MIAOPIC_FFMPEG_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sonic"
+)
+target_link_directories(miaopic_video PRIVATE "${MIAOPIC_FFMPEG_ROOT}/lib")
+target_link_libraries(miaopic_video PRIVATE
+    avformat
+    avcodec
+    avutil
+    swscale
+    swresample
+)
+if(WIN32)
+    target_link_libraries(miaopic_video PRIVATE ole32 uuid)
+endif()
+if(MSVC)
+    target_compile_options(miaopic_video PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8> $<$<COMPILE_LANGUAGE:C>:/W2 /utf-8>)
+else()
+    target_compile_options(miaopic_video PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+endif()
+
+# 同步 5 个核心 FFmpeg LGPL 运行时 DLL（剔除未使用的 avdevice / avfilter）至运行输出目录
+file(GLOB _miaopic_ffmpeg_dlls
+    "${MIAOPIC_FFMPEG_ROOT}/bin/avcodec-*.dll"
+    "${MIAOPIC_FFMPEG_ROOT}/bin/avformat-*.dll"
+    "${MIAOPIC_FFMPEG_ROOT}/bin/avutil-*.dll"
+    "${MIAOPIC_FFMPEG_ROOT}/bin/swscale-*.dll"
+    "${MIAOPIC_FFMPEG_ROOT}/bin/swresample-*.dll"
+)
+set(_miaopic_ffmpeg_copy_cmds "")
+foreach(_ff_dll IN LISTS _miaopic_ffmpeg_dlls)
+    list(APPEND _miaopic_ffmpeg_copy_cmds
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_ff_dll}" "${_miaopic_stage_dir}"
+    )
+endforeach()
+
 add_custom_target(miaopic_stage_runtime ALL
-    DEPENDS miaopic_ffi_build
+    DEPENDS miaopic_ffi_build miaopic_video
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_miaopic_stage_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_FFI_DLL}"
@@ -25,7 +85,8 @@ add_custom_target(miaopic_stage_runtime ALL
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_AI_WORKER}"
         "${_miaopic_stage_dir}"
-    COMMENT "Staging miaopic_ffi.dll, miaopic-mcp and miaopic-ai-worker into runtime output directory"
+    ${_miaopic_ffmpeg_copy_cmds}
+    COMMENT "Staging miaopic_ffi.dll, FFmpeg LGPL DLLs, miaopic-mcp and miaopic-ai-worker into runtime output directory"
 )
 
 # 公共桥接与确定性布局索引静态库（无 GUI 依赖，供主程序与测试复用）
@@ -90,6 +151,8 @@ add_library(miaopic_providers STATIC
     src/rendering/SGBoardGridMaterial.cpp
     src/rendering/SGGrayscaleTextureMaterial.h
     src/rendering/SGGrayscaleTextureMaterial.cpp
+    src/rendering/SGVideoNv12Material.h
+    src/rendering/SGVideoNv12Material.cpp
     src/rendering/SGRoundedThumbMaterial.h
     src/rendering/SGRoundedThumbMaterial.cpp
 )
@@ -246,6 +309,7 @@ set(_qml_panels
     qml/panels/LightboxCropSearchOverlay.qml
     qml/panels/LightboxBottomBar.qml
     qml/panels/LightboxHdrBar.qml
+    qml/panels/LightboxVideoBar.qml
     qml/panels/LightboxFilmstrip.qml
     qml/panels/PreferencesModal.qml
     qml/panels/PreferencesAppearanceTab.qml
@@ -374,6 +438,8 @@ qt_add_qml_module(miaopic_controllers
         src/items/TiledImageItem.cpp
         src/items/AnimatedImageItem.h
         src/items/AnimatedImageItem.cpp
+        src/items/VideoPlayerItem.h
+        src/items/VideoPlayerItem.cpp
     QML_FILES
         qml/Main.qml
         qml/theme/Theme.qml
@@ -396,6 +462,8 @@ qt_add_shaders(miaopic_controllers "miaopic_sg_shaders"
         shaders/board_bg.frag
         shaders/tex_grayscale.vert
         shaders/tex_grayscale.frag
+        shaders/video_nv12.vert
+        shaders/video_nv12.frag
         shaders/rounded_clip.vert
         shaders/rounded_clip.frag
 )
@@ -448,6 +516,7 @@ target_link_libraries(miaopic_controllers PUBLIC
     Qt6::QuickControls2
     Qt6::QuickDialogs2
     miaopic_providers
+    miaopic_video
 )
 
 if(MSVC)
@@ -539,6 +608,7 @@ if(MIAOPIC_BUILD_TESTS)
     miaopic_add_unit_test(PluginTest tests/PluginTest.cpp miaopic_controllers)
     miaopic_add_unit_test(SyncLibraryTest tests/SyncLibraryTest.cpp miaopic_controllers)
     miaopic_add_unit_test(AssetContextTest tests/AssetContextTest.cpp miaopic_controllers)
+    miaopic_add_unit_test(VideoPlaybackTest tests/VideoPlaybackTest.cpp miaopic_controllers)
 
     # 独立端到端 UI 烟测二进制（已彻底剥离出生产版 MiaoPic.exe）
     qt_add_executable(MiaoPicSmokeTest tests/SmokeTest.cpp)
@@ -561,7 +631,7 @@ if(MIAOPIC_BUILD_TESTS)
         set_tests_properties(
             MediaProviderTest AppShellTest LibraryImportTest OrganizeTest
             SearchSmartFolderTest LightboxTransferTest BoardTest PluginTest
-            SyncLibraryTest AssetContextTest MiaoPicSmokeTest
+            SyncLibraryTest AssetContextTest VideoPlaybackTest MiaoPicSmokeTest
             PROPERTIES
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qt_bin_dir}"

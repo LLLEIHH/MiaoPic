@@ -103,20 +103,23 @@ pub(crate) fn insert_asset_bundle(
     conn: &Connection,
     b: &AssetBundle<'_>,
 ) -> MiaoResult<(bool, usize)> {
+    let media_kind = if crate::media::format::is_video_ext(b.ext) { "video" } else { "image" };
     let sql = if b.ignore_conflict {
         "INSERT OR IGNORE INTO assets
          (id, root_id, rel_path, file_name, ext, file_size, file_hash, phash,
           natural_width, natural_height, aspect_ratio,
-          color_mode, bit_depth, icc_profile, hdr_type, rating, note, source_url,
+          color_mode, bit_depth, icc_profile, hdr_type, media_kind, duration_ms,
+          rating, note, source_url,
           is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,0,?19,?20,?20,'')"
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?21,0,?16,?17,?18,0,0,?19,?20,?20,'')"
     } else {
         "INSERT INTO assets
          (id, root_id, rel_path, file_name, ext, file_size, file_hash, phash,
           natural_width, natural_height, aspect_ratio,
-          color_mode, bit_depth, icc_profile, hdr_type, rating, note, source_url,
+          color_mode, bit_depth, icc_profile, hdr_type, media_kind, duration_ms,
+          rating, note, source_url,
           is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,0,0,?19,?20,?20,'')"
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?21,0,?16,?17,?18,0,0,?19,?20,?20,'')"
     };
 
     let inserted = conn.prepare_cached(sql)?.execute(params![
@@ -140,6 +143,7 @@ pub(crate) fn insert_asset_bundle(
         b.source_url,
         b.mtime_ms,
         b.now_ms,
+        media_kind,
     ])?;
 
     if inserted == 0 {
@@ -248,6 +252,7 @@ pub(crate) fn stored_ext(format: ImageFormat, orig_ext: &str) -> String {
     let clean = orig_ext.trim().trim_start_matches('.').to_ascii_lowercase();
     if !clean.is_empty()
         && (format.is_camera_raw()
+            || format.is_video()
             || matches!(format, ImageFormat::DesignContainer)
             || (matches!(format, ImageFormat::PsdRgb8) && clean == "psb"))
     {

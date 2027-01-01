@@ -13,6 +13,7 @@ Item {
     property int pageIndex: 0
     property bool boardCropActive: false
     property bool lightboxOpen: false
+    property bool lightboxIsVideo: false
     property string lightboxAssetId: ""
     property var gallerySelectedIds: []
     property string lastFocusScope: "gallery"
@@ -21,6 +22,7 @@ Item {
     readonly property bool galleryOk: scRoot.baseOk && scRoot.pageIndex === 0 && !scRoot.lightboxOpen
     readonly property bool boardOk: scRoot.baseOk && scRoot.pageIndex === 1 && !scRoot.lightboxOpen && !scRoot.boardCropActive
     readonly property bool lightboxOk: scRoot.baseOk && scRoot.lightboxOpen
+    readonly property bool lightboxVideoOk: scRoot.lightboxOk && scRoot.lightboxIsVideo
 
     signal openCommandPalette()
     signal focusSearchBar()
@@ -82,7 +84,7 @@ Item {
         enabled: scRoot.baseOk && !(scRoot.pageIndex === 1 && scRoot.boardCropActive)
         onActivated: {
             if (scRoot.boardOk) { scRoot.boardAction("copy"); return }
-            if (scRoot.lightboxOpen && scRoot.lightboxAssetId.length > 0) TransferController.copyBitmapToClipboard(scRoot.lightboxAssetId)
+            if (scRoot.lightboxOpen && scRoot.lightboxAssetId.length > 0) scRoot.lightboxCall("copyCurrentLightboxBitmap")
             else if (scRoot.pageIndex === 0 && scRoot.gallerySelectedIds && scRoot.gallerySelectedIds.length > 0) TransferController.copyBitmapToClipboard(scRoot.gallerySelectedIds[0])
         }
     }
@@ -99,7 +101,14 @@ Item {
     Shortcut {
         sequence: ShortcutRegistry.seqOpenLightbox
         enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen)
-        onActivated: scRoot.lightboxOpen ? scRoot.closeLightboxRequested() : scRoot.openLightboxRequested()
+        onActivated: {
+            if (scRoot.lightboxOpen) {
+                if (scRoot.lightboxIsVideo) scRoot.lightboxCall("toggleVideoPlay")
+                else scRoot.closeLightboxRequested()
+            } else {
+                scRoot.openLightboxRequested()
+            }
+        }
     }
     Shortcut {
         sequence: ShortcutRegistry.seqDelete
@@ -168,8 +177,19 @@ Item {
     Shortcut { sequence: ShortcutRegistry.seqLightboxGrayscale; enabled: scRoot.lightboxOk; onActivated: scRoot.lightboxToggle("grayscaleMode") }
     Shortcut { sequence: ShortcutRegistry.seqLightboxEyedropper; enabled: scRoot.lightboxOk; onActivated: scRoot.lightboxCall("toggleEyedropper") }
     Shortcut { sequence: ShortcutRegistry.seqLightboxAnnotate; enabled: scRoot.lightboxOk; onActivated: scRoot.lightboxCall("toggleAnnotate") }
-    Shortcut { sequence: ShortcutRegistry.seqLightboxSlideshow; enabled: scRoot.lightboxOk; onActivated: scRoot.lightboxCall("toggleSlideshow") }
+    Shortcut { sequence: ShortcutRegistry.seqLightboxSlideshow; enabled: scRoot.lightboxOk && !scRoot.lightboxIsVideo; onActivated: scRoot.lightboxCall("toggleSlideshow") }
     Shortcut { sequence: ShortcutRegistry.seqLightboxLockZoom; enabled: scRoot.lightboxOk; onActivated: scRoot.lightboxToggle("lockZoom") }
+
+    // ---- 3b. 灯箱视频播控（独立视频作用域） ----
+    Shortcut { sequence: ShortcutRegistry.seqVideoTogglePlay; enabled: scRoot.lightboxVideoOk; onActivated: scRoot.lightboxCall("toggleVideoPlay") }
+    Shortcut { sequence: ShortcutRegistry.seqVideoStepPrev; enabled: scRoot.lightboxVideoOk; onActivated: scRoot.lightboxCall("videoStepBackward") }
+    Shortcut { sequence: ShortcutRegistry.seqVideoStepNext; enabled: scRoot.lightboxVideoOk; onActivated: scRoot.lightboxCall("videoStepForward") }
+    Shortcut { sequence: ShortcutRegistry.seqVideoSeekBack; enabled: scRoot.lightboxVideoOk; onActivated: scRoot.lightboxCall("videoSeekBack5s") }
+    Shortcut { sequence: ShortcutRegistry.seqVideoSeekForward; enabled: scRoot.lightboxVideoOk; onActivated: scRoot.lightboxCall("videoSeekForward5s") }
+    Shortcut { sequence: ShortcutRegistry.seqVideoSpeedDown; enabled: scRoot.lightboxVideoOk; onActivated: scRoot.lightboxCall("videoSpeedDown") }
+    Shortcut { sequence: ShortcutRegistry.seqVideoSpeedUp; enabled: scRoot.lightboxVideoOk; onActivated: scRoot.lightboxCall("videoSpeedUp") }
+    Shortcut { sequence: ShortcutRegistry.seqVideoToggleMute; enabled: scRoot.lightboxVideoOk; onActivated: scRoot.lightboxCall("videoToggleMute") }
+    Shortcut { sequence: ShortcutRegistry.seqVideoCaptureFrame; enabled: scRoot.lightboxVideoOk && !LibraryController.readOnly; onActivated: scRoot.lightboxCall("captureVideoFrameToLibrary") }
 
     // ---- 4. 自由白板（复用 BoardShortcuts 单一真相源，与独立白板窗零漂移） ----
     BoardShortcuts {

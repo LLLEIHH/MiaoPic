@@ -58,6 +58,12 @@ public:
     /// 异步复制素材位图到系统剪贴板（全格式统一走 Rust 色彩管理预览解码，零 Qt QImageReader 依赖）。
     Q_INVOKABLE void copyBitmapToClipboard(const QString& assetId);
 
+    /// 直接将内存原始图像复制到系统剪贴板（供视频当前帧截取复制复用）。
+    void copyRawImageToClipboard(const QImage& img, const QString& label = QString());
+
+    /// 将内存原始图像异步无损另存为 PNG 文件（供视频当前帧另存复用）。
+    void saveRawImageToFile(const QImage& img, const QString& localPath);
+
     /// 启动原生 OS 文件复制拖拽（`QDrag` + `Qt::CopyAction` + `QUrl::fromLocalFile`），供外部软件接收真实原图副本。
     Q_INVOKABLE bool startExternalFileDrag(const QStringList& assetIds,
                                            QObject* sourceObject = nullptr);

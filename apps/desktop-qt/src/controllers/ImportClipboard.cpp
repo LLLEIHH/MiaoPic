@@ -109,4 +109,79 @@ void ImportController::pasteFromClipboard(const QString& targetFolderId) {
         });
 }
 
+void ImportController::importVideoFrameImage(const QImage& frameImage, const QString& fileName,
+                                             const QString& sourceAssetId, qint64 ptsMs,
+                                             qint64 frameIndex, const QString& targetFolderId) {
+    if (frameImage.isNull()) {
+        showToast(QStringLiteral("视频帧为空，无法入库"), QStringLiteral("error"));
+        return;
+    }
+    if (!ensureWritableLibrary()) return;
+
+    const QString effectiveFolder =
+        !targetFolderId.isEmpty()
+            ? targetFolderId
+            : (m_libraryCtrl->activeSection() == QStringLiteral("folder")
+                   ? m_libraryCtrl->activeFolderId()
+                   : QString());
+    const QString dbPathSnapshot = m_libraryCtrl->currentDbPath();
+    const uint64_t epoch = m_libraryCtrl->libraryEpoch();
+    const QString cleanName = fileName.trimmed().isEmpty()
+                                  ? QStringLiteral("video_frame.png")
+                                  : fileName.trimmed();
+
+    UiAsync::runOnPool(
+        nullptr, this, [frameImage]() { return encodeQImageToPngBytes(frameImage); },
+        [this, dbPathSnapshot, epoch, effectiveFolder, cleanName, sourceAssetId, ptsMs,
+         frameIndex](QByteArray pngBytes) {
+            if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch ||
+                m_libraryCtrl->currentDbPath() != dbPathSnapshot) {
+                return;
+            }
+            if (pngBytes.isEmpty()) {
+                showToast(QStringLiteral("视频截帧编码 PNG 失败"), QStringLiteral("error"));
+                return;
+            }
+            if (!ensureWritableLibrary()) return;
+
+            FfiAsync::dispatchOrFail(
+                m_engineCtrl->engineHandle(), m_engineCtrl->dispatcher(), this,
+                miaopic_import_video_frame_async,
+                [this, epoch](const FfiCallResult& res) {
+                    if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) {
+                        return;
+                    }
+                    if (!res.isOk()) {
+                        showToast(QStringLiteral("截帧入库失败：") + res.message,
+                                  QStringLiteral("error"));
+                        emit importFailed(res.codeStr, res.message);
+                        return;
+                    }
+                    const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
+                    const bool dup = obj.value(QStringLiteral("duplicate")).toBool();
+                    const int w = obj.value(QStringLiteral("width")).toInt();
+                    const int h = obj.value(QStringLiteral("height")).toInt();
+                    showToast(dup ? QStringLiteral("该视频帧已存在于素材库（已更新血缘关联）")
+                                  : QStringLiteral("已截取当前帧入库（%1×%2 PNG，已记录血缘）")
+                                        .arg(w)
+                                        .arg(h),
+                              dup ? QStringLiteral("info") : QStringLiteral("ok"));
+                    emit importCompleted(false, dup ? 0 : 1, 0, dup ? 1 : 0);
+                    m_libraryCtrl->notifyDataMutated();
+                },
+                [this, epoch](const FfiCallResult& submit) {
+                    if (m_libraryCtrl == nullptr || m_libraryCtrl->libraryEpoch() != epoch) {
+                        return;
+                    }
+                    showToast(submit.message, QStringLiteral("error"));
+                },
+                dbPathSnapshot.toUtf8().constData(),
+                reinterpret_cast<const uint8_t*>(pngBytes.constData()),
+                static_cast<uintptr_t>(pngBytes.size()),
+                FfiAsync::cStrOrNull(cleanName.toUtf8()),
+                FfiAsync::cStrOrNull(effectiveFolder.toUtf8()),
+                FfiAsync::cStrOrNull(sourceAssetId.toUtf8()), ptsMs, frameIndex);
+        });
+}
+
 }  // namespace miaopic

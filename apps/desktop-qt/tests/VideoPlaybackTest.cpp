@@ -1,0 +1,301 @@
+#include <QDir>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QSignalSpy>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QUrl>
+
+#include <cstdlib>
+#include <cstring>
+
+#include "app/AppCoordinator.h"
+#include "controllers/AppShellController.h"
+#include "controllers/EngineController.h"
+#include "controllers/ImportController.h"
+#include "controllers/LibraryController.h"
+#include "controllers/OrganizeController.h"
+#include "items/VideoPlayerItem.h"
+#include "miaopic_ffi.h"
+#include "video/MiaopicVideoAbi.h"
+
+namespace {
+
+QString findFfmpegExecutable() {
+    QString exe = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+    if (!exe.isEmpty()) return exe;
+    const QString winget = QStringLiteral(
+        "C:/Users/11415/AppData/Local/WinGet/Packages/"
+        "Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-9.1-full_build/bin/ffmpeg.exe");
+    if (QFileInfo::exists(winget)) return winget;
+    return {};
+}
+
+bool generateSyntheticMp4(const QString& outPath, QString* errOut) {
+    const QString ffmpeg = findFfmpegExecutable();
+    if (ffmpeg.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("未在系统中找到 ffmpeg.exe，跳过合成测试视频生成");
+        return false;
+    }
+    QProcess proc;
+    proc.start(ffmpeg,
+               {QStringLiteral("-y"), QStringLiteral("-hide_banner"), QStringLiteral("-loglevel"),
+                QStringLiteral("error"), QStringLiteral("-f"), QStringLiteral("lavfi"),
+                QStringLiteral("-i"), QStringLiteral("testsrc2=size=640x360:rate=30:duration=2.0"),
+                QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+                QStringLiteral("sine=frequency=440:sample_rate=48000:duration=2.0"),
+                QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"),
+                QStringLiteral("yuv420p"), QStringLiteral("-g"), QStringLiteral("15"),
+                QStringLiteral("-c:a"), QStringLiteral("aac"), QStringLiteral("-b:a"),
+                QStringLiteral("96k"), QStringLiteral("-movflags"), QStringLiteral("+faststart"),
+                outPath});
+    if (!proc.waitForFinished(30000) || proc.exitCode() != 0) {
+        if (errOut) {
+            *errOut = QStringLiteral("ffmpeg 合成测试视频失败：%1")
+                          .arg(QString::fromUtf8(proc.readAllStandardError()));
+        }
+        return false;
+    }
+    return QFileInfo::exists(outPath) && QFileInfo(outPath).size() > 0;
+}
+
+}  // namespace
+
+class VideoPlaybackTest : public QObject {
+    Q_OBJECT
+
+private slots:
+    void initTestCase() {
+        QVERIFY(m_tmp.isValid());
+        m_videoPath = m_tmp.filePath(QStringLiteral("sample_ref.mp4"));
+        QString err;
+        if (!generateSyntheticMp4(m_videoPath, &err)) {
+            QSKIP(qPrintable(err));
+        }
+    }
+
+    void probeAndExtractFrameWorks() {
+        const QByteArray utf8 = QDir::toNativeSeparators(m_videoPath).toUtf8();
+        MiaoVideoProbeInfo info{};
+        QCOMPARE(miaopic_video_probe(utf8.constData(), &info), 0);
+        QCOMPARE(info.width, 640u);
+        QCOMPARE(info.height, 360u);
+        QVERIFY2(info.duration_ms >= 1800 && info.duration_ms <= 2200,
+                 qPrintable(QStringLiteral("unexpected duration_ms=%1").arg(info.duration_ms)));
+        QCOMPARE(info.fps_num / std::max(1, info.fps_den), 30);
+        QCOMPARE(QString::fromUtf8(info.video_codec), QStringLiteral("h264"));
+        QCOMPARE(info.has_audio, static_cast<uint8_t>(1));
+
+        uint8_t* rgba = nullptr;
+        uint32_t outW = 0;
+        uint32_t outH = 0;
+        size_t outLen = 0;
+        MiaoVideoProbeInfo info2{};
+        QCOMPARE(miaopic_video_extract_frame_rgba(utf8.constData(), -1, 320, &info2, &rgba, &outW,
+                                                  &outH, &outLen),
+                 0);
+        QVERIFY(rgba != nullptr);
+        QCOMPARE(outW, 320u);
+        QCOMPARE(outH, 180u);
+        QCOMPARE(outLen, static_cast<size_t>(320u * 180u * 4u));
+        miaopic_video_free_buffer(rgba);
+    }
+
+    void playbackSpeedScrubFrameStepAndCaptureWork() {
+        miaopic::VideoPlayerItem player;
+        player.setAutoPlay(false);
+        player.setMuted(true);
+        player.setLoop(false);
+        player.setActive(true);
+        player.setSourcePath(m_videoPath);
+
+        QTRY_VERIFY_WITH_TIMEOUT(player.hasFrame() && player.status() == QStringLiteral("ready"),
+                                 5000);
+        QCOMPARE(player.naturalWidth(), 640);
+        QCOMPARE(player.naturalHeight(), 360);
+        QVERIFY(player.durationMs() >= 1800);
+        QVERIFY(player.hasAudio());
+
+        // 1. 播放 / 暂停与倍速切换
+        player.setSpeed(2.0);
+        QCOMPARE(player.speed(), 2.0);
+        player.play();
+        QTRY_VERIFY_WITH_TIMEOUT(player.playing(), 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(player.positionMs() >= 250, 3000);
+
+        player.pause();
+        QTRY_VERIFY_WITH_TIMEOUT(!player.playing(), 2000);
+        const qint64 pausedPos = player.positionMs();
+        QTest::qWait(120);
+        QCOMPARE(player.positionMs(), pausedPos);
+
+        player.stepSpeed(-1);
+        QCOMPARE(player.speed(), 1.5);
+
+        // 2. 进度条拖拽预览 + 松手精准定位
+        player.beginScrub();
+        QVERIFY(player.scrubbing());
+        player.scrubToMs(850);
+        player.endScrub(1000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !player.scrubbing() && std::abs(player.positionMs() - 1000) <= 50, 3000);
+
+        // 3. 精确逐帧前进 (+1) 与回退 (-1)
+        const qint64 p0 = player.positionMs();
+        player.stepForward();
+        QTRY_VERIFY_WITH_TIMEOUT(player.positionMs() > p0, 2000);
+        const qint64 p1 = player.positionMs();
+        QVERIFY2(p1 - p0 <= 80,
+                 qPrintable(QStringLiteral("expected single frame step, got p0=%1 p1=%2").arg(p0).arg(p1)));
+
+        player.stepForward();
+        QTRY_VERIFY_WITH_TIMEOUT(player.positionMs() > p1, 2000);
+        const qint64 p2 = player.positionMs();
+        QVERIFY(p2 > p1);
+
+        player.stepBackward();
+        QTRY_VERIFY_WITH_TIMEOUT(player.positionMs() == p1, 2000);
+        player.stepBackward();
+        QTRY_VERIFY_WITH_TIMEOUT(player.positionMs() == p0, 2000);
+
+        // 连续跨 GOP 回退校验（验证环形缓存越界自动回溯重解）
+        qint64 prevPts = player.positionMs();
+        for (int i = 0; i < 6; ++i) {
+            player.stepBackward();
+            QTRY_VERIFY_WITH_TIMEOUT(player.positionMs() < prevPts, 3000);
+            prevPts = player.positionMs();
+        }
+
+        // 4. 全分辨率当前帧截取（含旋转变换校验）
+        const QImage rawFrame = player.grabCurrentFrameImage(false, false, 0);
+        QVERIFY(!rawFrame.isNull());
+        QCOMPARE(rawFrame.width(), 640);
+        QCOMPARE(rawFrame.height(), 360);
+
+        const QImage rotFrame = player.grabCurrentFrameImage(true, false, 90);
+        QVERIFY(!rotFrame.isNull());
+        QCOMPARE(rotFrame.width(), 360);
+        QCOMPARE(rotFrame.height(), 640);
+
+        player.prepareForSwitch();
+        QVERIFY(!player.hasFrame());
+        QCOMPARE(player.status(), QStringLiteral("idle"));
+    }
+
+    void importVideoAndCaptureFrameRecordsLineage() {
+        const QString libDir = m_tmp.filePath(QStringLiteral("video-lib"));
+        QVERIFY(QDir().mkpath(libDir));
+        const QString dbPath = QDir(libDir).filePath(QStringLiteral("library.db"));
+        qputenv("MIAOPIC_LIBRARY_DB", dbPath.toUtf8());
+
+        miaopic::AppCoordinator coordinator;
+        miaopic::AppCoordinator::Options opts;
+        opts.disableBackgroundPregen = true;
+        opts.disableSystemTray = true;
+        opts.disableAutoUpdateCheck = true;
+        opts.customConfigDir = m_tmp.filePath(QStringLiteral("cfg"));
+        auto* guiApp = qobject_cast<QGuiApplication*>(QCoreApplication::instance());
+        QVERIFY(guiApp != nullptr);
+        coordinator.initialize(*guiApp, miaopic::FontLoadSummary{}, opts);
+
+        QTRY_VERIFY_WITH_TIMEOUT(coordinator.library().libraryOpen(), 5000);
+
+        // 新建目标文件夹并导入 MP4 视频
+        coordinator.organize().createFolder(QString(), QStringLiteral("分镜参考"));
+        QTRY_VERIFY_WITH_TIMEOUT(!coordinator.library().flatFolders().isEmpty(), 4000);
+        const QString folderId =
+            coordinator.library().flatFolders().first().toMap().value(QStringLiteral("id")).toString();
+        QVERIFY(!folderId.isEmpty());
+
+        QSignalSpy impSpy(&coordinator.importCtrl(), &miaopic::ImportController::importCompleted);
+        coordinator.importCtrl().importPaths({m_videoPath}, QStringLiteral("managed"), folderId);
+        QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() >= 1, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(coordinator.library().currentAssetCount() >= 1, 5000);
+
+        const QVariantMap card = coordinator.library().assetAt(0);
+        const QString videoAssetId = card.value(QStringLiteral("id")).toString();
+        QVERIFY(!videoAssetId.isEmpty());
+        QCOMPARE(card.value(QStringLiteral("isVideo")).toBool(), true);
+        QCOMPARE(card.value(QStringLiteral("mediaKind")).toString(), QStringLiteral("video"));
+        QCOMPARE(card.value(QStringLiteral("naturalWidth")).toInt(), 640);
+        QCOMPARE(card.value(QStringLiteral("naturalHeight")).toInt(), 360);
+        QVERIFY(card.value(QStringLiteral("durationMs")).toLongLong() >= 1800);
+
+        // 验证详情面板 videoMeta 字段完整回传
+        coordinator.organize().loadAssetDetail(videoAssetId);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            coordinator.organize().activeDetail().value(QStringLiteral("id")).toString() ==
+                videoAssetId,
+            4000);
+        const QVariantMap detail = coordinator.organize().activeDetail();
+        QCOMPARE(detail.value(QStringLiteral("isVideo")).toBool(), true);
+        const QVariantMap vm = detail.value(QStringLiteral("videoMeta")).toMap();
+        QCOMPARE(vm.value(QStringLiteral("videoCodec")).toString(), QStringLiteral("h264"));
+        QCOMPARE(vm.value(QStringLiteral("hasAudio")).toBool(), true);
+
+        // 使用 VideoPlayerItem 打开该视频并执行「截帧入库（默认动作 + 血缘记录）」
+        miaopic::VideoPlayerItem player;
+        player.setAutoPlay(false);
+        player.setMuted(true);
+        player.setActive(true);
+        player.setSourcePath(card.value(QStringLiteral("absPath")).toString());
+        QTRY_VERIFY_WITH_TIMEOUT(player.hasFrame(), 5000);
+        player.seekMs(600);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(player.positionMs() - 600) <= 100, 3000);
+
+        const int beforeImpCount = impSpy.count();
+        player.captureToLibrary(videoAssetId, card.value(QStringLiteral("fileName")).toString(),
+                                folderId, false, false, 0);
+        QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() > beforeImpCount, 8000);
+        QTRY_VERIFY_WITH_TIMEOUT(coordinator.library().currentAssetCount() >= 2, 5000);
+
+        // 找到新截帧 PNG 并通过 FFI 校验 asset_lineage 已记录 video_frame 血缘
+        QString capturedId;
+        for (int i = 0; i < coordinator.library().currentAssetCount(); ++i) {
+            const QVariantMap m = coordinator.library().assetAt(i);
+            if (m.value(QStringLiteral("id")).toString() != videoAssetId) {
+                capturedId = m.value(QStringLiteral("id")).toString();
+                QCOMPARE(m.value(QStringLiteral("ext")).toString(), QStringLiteral("PNG"));
+                QCOMPARE(m.value(QStringLiteral("naturalWidth")).toInt(), 640);
+                QCOMPARE(m.value(QStringLiteral("naturalHeight")).toInt(), 360);
+                break;
+            }
+        }
+        QVERIFY(!capturedId.isEmpty());
+
+        // 验证截帧 PNG 自动归属目标文件夹并已由 asset_lineage 自动建立 lineage 血缘叠
+        coordinator.organize().loadAssetDetail(capturedId);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            coordinator.organize().activeDetail().value(QStringLiteral("id")).toString() ==
+                capturedId,
+            4000);
+        const QVariantMap capDetail = coordinator.organize().activeDetail();
+        const QVariantList capFolders = capDetail.value(QStringLiteral("folders")).toList();
+        bool inTargetFolder = false;
+        for (const QVariant& fv : capFolders) {
+            if (fv.toMap().value(QStringLiteral("id")).toString() == folderId) {
+                inTargetFolder = true;
+                break;
+            }
+        }
+        QVERIFY2(inTargetFolder, "截取帧应直接归入当前目标文件夹");
+        const QVariantMap capStack = capDetail.value(QStringLiteral("stack")).toMap();
+        QCOMPARE(capStack.value(QStringLiteral("kind")).toString(), QStringLiteral("lineage"));
+        QVERIFY(capStack.value(QStringLiteral("itemCount")).toInt() >= 2);
+
+        player.prepareForSwitch();
+        coordinator.teardown();
+        qunsetenv("MIAOPIC_LIBRARY_DB");
+    }
+
+private:
+    QTemporaryDir m_tmp;
+    QString m_videoPath;
+};
+
+QTEST_MAIN(VideoPlaybackTest)
+#include "VideoPlaybackTest.moc"

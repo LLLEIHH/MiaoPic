@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS assets (
     bit_depth       INTEGER NOT NULL DEFAULT 8,
     icc_profile     TEXT,                -- 如 'sRGB', 'Display P3', 'BT.2020 PQ', 'Linear EXR'
     hdr_type        TEXT    NOT NULL DEFAULT 'none', -- 'none' | 'scene_linear' | 'pq' | 'hlg' | 'gain_map'
+    media_kind      TEXT    NOT NULL DEFAULT 'image', -- 'image' | 'video'
+    duration_ms     INTEGER NOT NULL DEFAULT 0,       -- 视频时长（毫秒），静态图为 0
     rating          INTEGER NOT NULL DEFAULT 0 CHECK (rating BETWEEN 0 AND 5),
     note            TEXT    NOT NULL DEFAULT '',
     source_url      TEXT    NOT NULL DEFAULT '',
@@ -79,6 +81,7 @@ CREATE INDEX IF NOT EXISTS idx_assets_trashed    ON assets(trashed_at DESC) WHER
 CREATE INDEX IF NOT EXISTS idx_assets_size       ON assets(file_size DESC) WHERE is_trashed = 0;
 CREATE INDEX IF NOT EXISTS idx_assets_unhashed   ON assets(imported_at DESC, id ASC) WHERE is_trashed = 0 AND phash IS NULL;
 CREATE INDEX IF NOT EXISTS idx_assets_hdr        ON assets(hdr_type) WHERE is_trashed = 0 AND hdr_type != 'none';
+CREATE INDEX IF NOT EXISTS idx_assets_media_kind ON assets(media_kind) WHERE is_trashed = 0 AND media_kind != 'image';
 CREATE INDEX IF NOT EXISTS idx_assets_root_off   ON assets(root_id, is_offline);
 
 -- ----------------------------------------------------------------------------
@@ -551,6 +554,30 @@ CREATE TABLE IF NOT EXISTS indexed_ignored_paths (
 );
 
 CREATE INDEX IF NOT EXISTS idx_indexed_ignored_root ON indexed_ignored_paths(root_id, ignored_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 9k. Video Media Metadata (v19: 视频流元信息、帧率、编码与音轨参数)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS asset_video_metadata (
+    asset_id          TEXT    PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+    duration_ms       INTEGER NOT NULL DEFAULT 0,
+    fps_num           INTEGER NOT NULL DEFAULT 30,
+    fps_den           INTEGER NOT NULL DEFAULT 1,
+    frame_count       INTEGER NOT NULL DEFAULT 0,
+    video_codec       TEXT    NOT NULL DEFAULT '',
+    audio_codec       TEXT    NOT NULL DEFAULT '',
+    audio_channels    INTEGER NOT NULL DEFAULT 0,
+    audio_sample_rate INTEGER NOT NULL DEFAULT 0,
+    bitrate_bps       INTEGER NOT NULL DEFAULT 0,
+    rotation_deg      INTEGER NOT NULL DEFAULT 0,
+    has_audio         INTEGER NOT NULL DEFAULT 0 CHECK (has_audio IN (0, 1)),
+    has_alpha         INTEGER NOT NULL DEFAULT 0 CHECK (has_alpha IN (0, 1)),
+    pix_fmt           TEXT    NOT NULL DEFAULT '',
+    color_primaries   TEXT    NOT NULL DEFAULT '',
+    color_trc         TEXT    NOT NULL DEFAULT '',
+    parsed_hash       TEXT    NOT NULL DEFAULT '',
+    updated_at        INTEGER NOT NULL DEFAULT 0
+);
 
 -- ----------------------------------------------------------------------------
 -- 10. Sync State (Phase 2 OpenDAL + OpLog 同步游标记录，仅本地存储)

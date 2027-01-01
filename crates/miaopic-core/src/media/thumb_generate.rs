@@ -226,8 +226,8 @@ pub(crate) fn generate_bucket_thumb_core(
     let fmt_res = format::detect_format(source, &probe_buf);
     check_cancelled(cancel)?;
 
-    // 2) PSD / 商业设计工程容器：真流式通道（无已知哈希时仅流式哈希一次）
-    if let Ok(fmt @ (ImageFormat::PsdRgb8 | ImageFormat::DesignContainer)) = fmt_res {
+    // 2) PSD / 商业设计工程容器 / 视频：真流式通道（无已知哈希时仅流式哈希一次，严禁整文件读入内存）
+    if let Ok(fmt @ (ImageFormat::PsdRgb8 | ImageFormat::DesignContainer | ImageFormat::Video)) = fmt_res {
         let source_hash = match known_hash {
             Some(kh) => kh.to_string(),
             None => {
@@ -253,6 +253,47 @@ pub(crate) fn generate_bucket_thumb_core(
             )? {
                 return Ok(hit);
             }
+        }
+        if fmt == ImageFormat::Video {
+            check_cancelled(cancel)?;
+            let (img, probe) = super::video::extract_video_frame_rgba(source, -1, bucket.max(768))?;
+            let nat_w = if probe.width > 0 { probe.width } else { img.width };
+            let nat_h = if probe.height > 0 { probe.height } else { img.height };
+            let mut outcome = persist_decoded_to_bucket(
+                fmt,
+                source,
+                None,
+                enrich_asset_id,
+                img,
+                nat_w,
+                nat_h,
+                8,
+                "RGB".to_string(),
+                None,
+                "none".to_string(),
+                None,
+                cache,
+                source_hash.clone(),
+                bucket,
+                tier,
+                requested_edge,
+                file_mtime_ns,
+                overwrite_existing,
+                need_pixels,
+                clear_fence,
+                cancel,
+            )?;
+            if let Some(ref mut enrich) = outcome.enrichment {
+                let bare_id = enrich_asset_id
+                    .map(super::asset_enrich::strip_asset_key_prefix)
+                    .unwrap_or("");
+                enrich.video_meta = Some(crate::db::video_meta::AssetVideoMetadata::from_probe(
+                    bare_id,
+                    &source_hash,
+                    &probe,
+                ));
+            }
+            return Ok(outcome);
         }
         if fmt == ImageFormat::PsdRgb8 {
             check_cancelled(cancel)?;
@@ -729,6 +770,18 @@ pub(crate) fn generate_lod_pixels(
             };
             check_cancelled(cancel)?;
             let (img, nw, nh) = super::container::decode_design_container_file(source)?;
+            (source_hash, img, nw, nh, "RGB".to_string(), 8, None)
+        }
+        Some(ImageFormat::Video) => {
+            check_cancelled(cancel)?;
+            let source_hash = match known_hash {
+                Some(kh) => kh.to_string(),
+                None => content_hash_file(source, 0)?.0,
+            };
+            check_cancelled(cancel)?;
+            let (img, probe) = super::video::extract_video_frame_rgba(source, -1, safe_lod)?;
+            let nw = if probe.width > 0 { probe.width } else { img.width };
+            let nh = if probe.height > 0 { probe.height } else { img.height };
             (source_hash, img, nw, nh, "RGB".to_string(), 8, None)
         }
         None => {

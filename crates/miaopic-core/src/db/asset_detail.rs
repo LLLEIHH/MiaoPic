@@ -44,6 +44,8 @@ pub struct AssetDetail {
     pub bit_depth: i64,
     pub icc_profile: Option<String>,
     pub hdr_type: String,
+    pub media_kind: String,
+    pub duration_ms: i64,
     pub rating: i64,
     pub note: String,
     pub source_url: String,
@@ -59,6 +61,8 @@ pub struct AssetDetail {
     pub ai_meta: Option<super::ai_meta::AssetAiMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exif_meta: Option<super::exif_meta::AssetExifMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_meta: Option<super::video_meta::AssetVideoMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack: Option<super::stacks::StackInfo>,
 }
@@ -126,7 +130,7 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
                     a.color_mode, a.bit_depth, a.rating, a.note, a.source_url,
                     a.imported_at, a.mtime_ms, r.root_path, a.rel_path, r.name,
                     CASE WHEN a.is_offline = 1 OR r.is_offline = 1 THEN 1 ELSE 0 END,
-                    a.icc_profile, a.hdr_type
+                    a.icc_profile, a.hdr_type, a.media_kind, a.duration_ms
              FROM assets a JOIN library_roots r ON r.id = a.root_id
              WHERE a.id = ?1",
             [asset_id],
@@ -145,6 +149,8 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
                     bit_depth: r.get(9)?,
                     icc_profile: r.get(19)?,
                     hdr_type: r.get::<_, String>(20).unwrap_or_else(|_| "none".to_string()),
+                    media_kind: r.get::<_, String>(21).unwrap_or_else(|_| "image".to_string()),
+                    duration_ms: r.get::<_, i64>(22).unwrap_or(0),
                     rating: r.get(10)?,
                     note: r.get(11)?,
                     source_url: r.get(12)?,
@@ -158,6 +164,7 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
                     tags: Vec::new(),
                     ai_meta: None,
                     exif_meta: None,
+                    video_meta: None,
                     stack: None,
                 })
             },
@@ -193,6 +200,8 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
     detail.tags = super::tags::tags_of_asset(conn, asset_id)?;
     detail.ai_meta = super::ai_meta::get_ai_metadata(conn, asset_id)?;
     detail.exif_meta = super::exif_meta::get_exif_metadata(conn, asset_id)?
+        .filter(|m| m.has_meaningful_data());
+    detail.video_meta = super::video_meta::get_video_metadata(conn, asset_id)?
         .filter(|m| m.has_meaningful_data());
     detail.stack = super::stacks::get_stack_info_for_asset(conn, asset_id)?;
     Ok(Some(detail))

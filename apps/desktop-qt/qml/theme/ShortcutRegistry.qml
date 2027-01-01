@@ -30,6 +30,7 @@ QtObject {
         if (scope === "global") return "全局"
         if (scope === "gallery") return "画廊"
         if (scope === "lightbox") return "灯箱"
+        if (scope === "lightbox-video") return "灯箱视频"
         if (scope === "board") return "白板"
         if (scope === "gallery|lightbox") return "画廊 / 灯箱"
         if (scope === "gallery|board") return "画廊 / 白板"
@@ -79,6 +80,17 @@ QtObject {
     readonly property string seqLightboxAnnotate:   AppShellController.resolveShortcut("seqLightboxAnnotate", "A", AppShellController.shortcutRevision)
     readonly property string seqLightboxSlideshow:  AppShellController.resolveShortcut("seqLightboxSlideshow", "P", AppShellController.shortcutRevision)
     readonly property string seqLightboxLockZoom:   AppShellController.resolveShortcut("seqLightboxLockZoom", "L", AppShellController.shortcutRevision)
+
+    // ---- 灯箱视频播控（独立 "lightbox-video" 作用域，仅视频播放时生效） ----
+    readonly property string seqVideoTogglePlay:    AppShellController.resolveShortcut("seqVideoTogglePlay", "K", AppShellController.shortcutRevision)
+    readonly property string seqVideoStepPrev:      AppShellController.resolveShortcut("seqVideoStepPrev", ",", AppShellController.shortcutRevision)
+    readonly property string seqVideoStepNext:      AppShellController.resolveShortcut("seqVideoStepNext", ".", AppShellController.shortcutRevision)
+    readonly property string seqVideoSeekBack:      AppShellController.resolveShortcut("seqVideoSeekBack", "Shift+Left", AppShellController.shortcutRevision)
+    readonly property string seqVideoSeekForward:   AppShellController.resolveShortcut("seqVideoSeekForward", "Shift+Right", AppShellController.shortcutRevision)
+    readonly property string seqVideoSpeedDown:     AppShellController.resolveShortcut("seqVideoSpeedDown", "[", AppShellController.shortcutRevision)
+    readonly property string seqVideoSpeedUp:       AppShellController.resolveShortcut("seqVideoSpeedUp", "]", AppShellController.shortcutRevision)
+    readonly property string seqVideoToggleMute:    AppShellController.resolveShortcut("seqVideoToggleMute", "M", AppShellController.shortcutRevision)
+    readonly property string seqVideoCaptureFrame:  AppShellController.resolveShortcut("seqVideoCaptureFrame", "Ctrl+Shift+S", AppShellController.shortcutRevision)
 
     // ---- 自由白板（独立 "board" 作用域，改绑全局/灯箱快捷键永不静默牵连白板） ----
     readonly property string seqBoardUndo:               AppShellController.resolveShortcut("seqBoardUndo", "Ctrl+Z", AppShellController.shortcutRevision)
@@ -144,6 +156,17 @@ QtObject {
         { id: "seqLightboxSlideshow",  group: "全屏灯箱预览", scope: "lightbox", defaultKey: "P",            key: seqLightboxSlideshow,  title: "播放 / 暂停幻灯片", desc: "", editable: true },
         { id: "seqLightboxLockZoom",   group: "全屏灯箱预览", scope: "lightbox", defaultKey: "L",            key: seqLightboxLockZoom,   title: "锁定缩放比例", desc: "切图时保持当前缩放与位置", editable: true },
 
+        // 3b. 灯箱视频播控
+        { id: "seqVideoTogglePlay",    group: "灯箱视频播控", scope: "lightbox-video", defaultKey: "K",            key: seqVideoTogglePlay,    title: "播放 / 暂停视频", desc: "视频灯箱下 Space 同样支持播放 / 暂停，Esc 关闭灯箱", editable: true },
+        { id: "seqVideoStepPrev",      group: "灯箱视频播控", scope: "lightbox-video", defaultKey: ",",            key: seqVideoStepPrev,      title: "上一帧 (-1 帧)", desc: "自动暂停并精准回退一帧", editable: true },
+        { id: "seqVideoStepNext",      group: "灯箱视频播控", scope: "lightbox-video", defaultKey: ".",            key: seqVideoStepNext,      title: "下一帧 (+1 帧)", desc: "自动暂停并精准前进一帧", editable: true },
+        { id: "seqVideoSeekBack",      group: "灯箱视频播控", scope: "lightbox-video", defaultKey: "Shift+Left",   key: seqVideoSeekBack,      title: "快退 5 秒", desc: "", editable: true },
+        { id: "seqVideoSeekForward",   group: "灯箱视频播控", scope: "lightbox-video", defaultKey: "Shift+Right",  key: seqVideoSeekForward,   title: "快进 5 秒", desc: "", editable: true },
+        { id: "seqVideoSpeedDown",     group: "灯箱视频播控", scope: "lightbox-video", defaultKey: "[",            key: seqVideoSpeedDown,     title: "降低倍速", desc: "在 0.25× ~ 3.0× 之间步进切换", editable: true },
+        { id: "seqVideoSpeedUp",       group: "灯箱视频播控", scope: "lightbox-video", defaultKey: "]",            key: seqVideoSpeedUp,       title: "提高倍速", desc: "在 0.25× ~ 3.0× 之间步进切换", editable: true },
+        { id: "seqVideoToggleMute",    group: "灯箱视频播控", scope: "lightbox-video", defaultKey: "M",            key: seqVideoToggleMute,    title: "静音 / 取消静音", desc: "", editable: true },
+        { id: "seqVideoCaptureFrame",  group: "灯箱视频播控", scope: "lightbox-video", defaultKey: "Ctrl+Shift+S", key: seqVideoCaptureFrame,  title: "截取当前帧并入库", desc: "自动保存 PNG 至当前文件夹并记录视频血缘", editable: true },
+
         // 4. 自由白板（独立白板作用域）
         { id: "seqBoardUndo",            group: "自由白板", scope: "board", defaultKey: "Ctrl+Z",       key: seqBoardUndo,               title: "撤销", desc: "", editable: true },
         { id: "seqBoardRedo",            group: "自由白板", scope: "board", defaultKey: "Ctrl+Shift+Z", key: seqBoardRedo,               title: "重做", desc: "", editable: true },
@@ -177,7 +200,7 @@ QtObject {
     }
 
     function scopeTokens(s: string): var {
-        if (s === "global") return ["gallery", "lightbox", "board"]
+        if (s === "global") return ["gallery", "lightbox", "lightbox-video", "board"]
         return s.split("|")
     }
 

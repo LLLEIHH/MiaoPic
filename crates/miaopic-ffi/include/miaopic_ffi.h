@@ -1063,6 +1063,19 @@ struct MiaoFfiResult miaopic_import_clipboard_async(const struct MiaoEngineHandl
                                                     MiaoFfiAsyncCallback callback,
                                                     void *user_data);
 
+struct MiaoFfiResult miaopic_import_video_frame_async(const struct MiaoEngineHandle *handle,
+                                                      uint64_t request_id,
+                                                      const char *db_path,
+                                                      const uint8_t *png_ptr,
+                                                      uintptr_t png_len,
+                                                      const char *file_name,
+                                                      const char *target_folder_id,
+                                                      const char *source_asset_id,
+                                                      int64_t pts_ms,
+                                                      int64_t frame_index,
+                                                      MiaoFfiAsyncCallback callback,
+                                                      void *user_data);
+
 struct MiaoFfiResult miaopic_watcher_start_all_indexed(const struct MiaoEngineHandle *handle,
                                                        const char *db_path,
                                                        uint32_t debounce_ms,

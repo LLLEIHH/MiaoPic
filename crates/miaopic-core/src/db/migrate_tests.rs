@@ -31,6 +31,7 @@ const REQUIRED_TABLES: &[&str] = &[
     "comfy_workflow_templates",
     "asset_ai_metadata",
     "asset_exif_metadata",
+    "asset_video_metadata",
     "asset_loras",
     "asset_stacks",
     "asset_stack_items",
@@ -480,8 +481,8 @@ fn v18_drops_duplicate_indexes_and_matches_fresh_schema() {
 
     let rep_up = migrate(upgraded.conn_mut()).unwrap();
     assert_eq!(rep_up.before, 17);
-    assert_eq!(rep_up.after, 18);
-    assert_eq!(rep_up.applied, vec![18]);
+    assert_eq!(rep_up.after, CURRENT_SCHEMA_VERSION);
+    assert_eq!(rep_up.applied, (18..=CURRENT_SCHEMA_VERSION).collect::<Vec<_>>());
 
     let upgraded_names = collect_explicit_index_names(upgraded.conn());
     assert_eq!(

@@ -98,6 +98,7 @@ struct PreparedAsset {
     fts_ocr_tok: String,
     fts_prompt_tok: String,
     parsed_meta: Option<crate::ingest_meta::ParsedAssetMetadata>,
+    video_meta: Option<crate::db::video_meta::AssetVideoMetadata>,
     effective_folder_id: Option<String>,
     pending_copy_target_dir: Option<PathBuf>,
     /// 托管模式体积碰撞预检未复制时置位，确认非重复后再流式落盘（避免重复文件无效写盘）。
@@ -611,6 +612,7 @@ fn prepare_one_file(
         .unwrap_or_else(|| format!("unnamed.{}", file.ext));
     let asset_id = crate::db::ids::new_id();
 
+    let is_video_file = crate::media::format::is_video_ext(&file.ext);
     let (
         meta,
         hash,
@@ -618,17 +620,29 @@ fn prepare_one_file(
         phash,
         ext,
         parsed_meta,
+        video_meta,
         rel_path,
         actual_size,
         pending_copy_target_dir,
         created_disk_path,
-    ) = if fs_len > MAX_INMEM_IMPORT_BYTES {
-        // 大文件（> 64 MiB）全程 64 KB 流式哈希 + 文件头轻探测 + 流式落盘，避免 6 路 Rayon 并发整文件读入
-        let (actual_size, hash, meta) = crate::sync::disk_scan::stream_hash_and_probe_header(&file.path)
+    ) = if is_video_file || fs_len > MAX_INMEM_IMPORT_BYTES {
+        // 大文件（> 64 MiB）与所有视频文件全程 64 KB 流式哈希 + 文件头/视频流轻探测 + 流式落盘，绝不整文件读入内存
+        let (actual_size, hash, mut meta) = crate::sync::disk_scan::stream_hash_and_probe_header(&file.path)
             .ok_or_else(|| {
-                MiaoError::DecodeFailed(format!("无法识别大文件格式或文件为空: {}", file.path.display()))
+                MiaoError::DecodeFailed(format!("无法识别大文件或视频格式: {}", file.path.display()))
             })?;
         let ext = stored_ext(meta.format, &file.ext);
+        let video_meta = if meta.format.is_video() {
+            crate::media::video::probe_video(&file.path).ok().map(|p| {
+                if p.width > 0 && p.height > 0 {
+                    meta.width = p.width;
+                    meta.height = p.height;
+                }
+                crate::db::video_meta::AssetVideoMetadata::from_probe(&asset_id, &hash, &p)
+            })
+        } else {
+            None
+        };
         let (rel_path, actual_size, pending_copy_target_dir, created_disk_path) = match opts.mode {
             ImportMode::Managed => {
                 let default_target = managed_path(&opts.root_path, &hash, &ext)?;
@@ -683,7 +697,11 @@ fn prepare_one_file(
                 None,
             ),
         };
-        let parsed_meta = crate::ingest_meta::inspect_file_metadata(&asset_id, &file.path, &ext, &hash);
+        let parsed_meta = if meta.format.is_video() {
+            None
+        } else {
+            crate::ingest_meta::inspect_file_metadata(&asset_id, &file.path, &ext, &hash)
+        };
         (
             meta,
             hash,
@@ -691,6 +709,7 @@ fn prepare_one_file(
             None,
             ext,
             parsed_meta,
+            video_meta,
             rel_path,
             actual_size,
             pending_copy_target_dir,
@@ -774,6 +793,7 @@ fn prepare_one_file(
             analyzed.phash,
             ext,
             parsed_meta,
+            None,
             rel_path,
             actual_size,
             pending_copy_target_dir,
@@ -825,6 +845,7 @@ fn prepare_one_file(
         fts_ocr_tok,
         fts_prompt_tok,
         parsed_meta,
+        video_meta,
         effective_folder_id,
         pending_copy_target_dir,
         pending_managed_copy: false,
@@ -1094,6 +1115,14 @@ fn prepare_one_file_fast(
     let aspect_ratio = meta.aspect_ratio();
     let fts_file_name_tok = crate::search::fts::tokenize_for_index(&final_file_name).unwrap_or_default();
 
+    let video_meta = if meta.format.is_video() {
+        crate::media::video::probe_video(&file.path).ok().map(|p| {
+            crate::db::video_meta::AssetVideoMetadata::from_probe(&asset_id, &hash, &p)
+        })
+    } else {
+        None
+    };
+
     Ok(PreparedAsset {
         source_path: file.path.clone(),
         source_ext: ext.clone(),
@@ -1117,6 +1146,7 @@ fn prepare_one_file_fast(
         fts_ocr_tok: String::new(),
         fts_prompt_tok: String::new(),
         parsed_meta: None,
+        video_meta,
         effective_folder_id,
         pending_copy_target_dir,
         pending_managed_copy,
@@ -1385,6 +1415,9 @@ fn commit_prepared_batch(
                         )?;
                         if let Some(ref pm) = prep.parsed_meta {
                             crate::ingest_meta::persist_parsed_metadata(c, pm, false)?;
+                        }
+                        if let Some(ref vm) = prep.video_meta {
+                            crate::db::video_meta::upsert_video_metadata(c, vm)?;
                         }
                         Ok(())
                     });
