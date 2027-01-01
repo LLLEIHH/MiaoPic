@@ -521,7 +521,9 @@ private slots:
 
         library.openLibrary(convertedIndexedDb, false, false);
         QTRY_VERIFY_WITH_TIMEOUT(
-            library.libraryOpen() && library.currentDbPath().endsWith(QStringLiteral("DemoRef/library.db")),
+            library.libraryOpen() &&
+                QDir::fromNativeSeparators(library.currentDbPath())
+                    .endsWith(QStringLiteral("DemoRef/library.db")),
             5000);
         QTRY_COMPARE_WITH_TIMEOUT(library.libraryKind(), QStringLiteral("indexed"), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 1, 5000);
@@ -567,7 +569,81 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 1, 5000);
         QCOMPARE(library.flatFolders().size(), 3);
 
-        // 6. 验证独立插件可正常卸载
+        // 6. 同一个已导入的独立插件转换 Billfish 3.x 素材库（索引库 + 托管库）
+        const QString bfDir = QDir(tmp.path()).filePath(QStringLiteral("DemoBillfish"));
+        QVERIFY(QDir().mkpath(QDir(bfDir).filePath(QStringLiteral(".bf"))));
+        QVERIFY(QDir().mkpath(QDir(bfDir).filePath(QStringLiteral("角色/立绘"))));
+        QVERIFY(QFile::copy(fixturePng, QDir(bfDir).filePath(QStringLiteral("角色/立绘/女主.png"))));
+        QVERIFY(QFile::copy(fixturePng, QDir(bfDir).filePath(QStringLiteral("散图.png"))));
+
+        {
+            QProcess py;
+            const QString script = QStringLiteral(
+                "import sqlite3, sys; "
+                "c = sqlite3.connect(sys.argv[1]); "
+                "c.executescript('''"
+                "CREATE TABLE library(id INTEGER PRIMARY KEY, version INTEGER, platform TEXT);"
+                "CREATE TABLE bf_type(id INTEGER PRIMARY KEY, tid INTEGER, name TEXT, gid INTEGER, can_analyze INTEGER);"
+                "CREATE TABLE bf_folder(id INTEGER PRIMARY KEY, born INTEGER, pid INTEGER NOT NULL, name TEXT, desc TEXT, cover_tid INTEGER, hide INTEGER, seq REAL, color INTEGER, is_recycle INTEGER);"
+                "CREATE TABLE bf_file(id INTEGER PRIMARY KEY, name TEXT, pid INTEGER NOT NULL, is_hide INTEGER, is_link INTEGER, file_size INTEGER, ctime INTEGER, mtime INTEGER, md5 TEXT, tid INTEGER, born INTEGER, ttid INTEGER);"
+                "CREATE TABLE bf_material_v2(file_id INTEGER PRIMARY KEY, status INTEGER, thumb_tid INTEGER, image_tid INTEGER, w INTEGER, h INTEGER, is_recycle INTEGER, colors TEXT);"
+                "CREATE TABLE bf_material_userdata(id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, comments_summary TEXT, comments_count INTEGER, comments_detail TEXT, note TEXT, origin TEXT, score INTEGER, rotation INTEGER, hflip INTEGER, vflip INTEGER, cover_tid TEXT);"
+                "CREATE TABLE bf_tag_v2(id INTEGER PRIMARY KEY, name TEXT, pid INTEGER, seq REAL, icon INTEGER, color INTEGER, born INTEGER);"
+                "CREATE TABLE bf_tag_join_file(id INTEGER PRIMARY KEY, file_id INTEGER, tag_id INTEGER, born INTEGER);"
+                "INSERT INTO library VALUES(1, 41, 'win');"
+                "INSERT INTO bf_type VALUES(1, 10, 'png', 0, 1);"
+                "INSERT INTO bf_folder VALUES(1, 1, 0, '角色', '', 0, 0, 0.1, 4, 0);"
+                "INSERT INTO bf_folder VALUES(2, 1, 1, '立绘', '', 0, 0, 0.2, 7, 0);"
+                "INSERT INTO bf_file VALUES(1, '女主.png', 2, 0, 0, 100, 1798807597, 1798807597, '', 10, 1798807597, 0);"
+                "INSERT INTO bf_file VALUES(2, '散图.png', 0, 0, 0, 100, 1798807597, 1798807597, '', 10, 1798807597, 0);"
+                "INSERT INTO bf_material_v2 VALUES(1, 1, 0, 0, 16, 16, 0, '80.00,255');"
+                "INSERT INTO bf_material_v2 VALUES(2, 1, 0, 0, 16, 16, 0, '');"
+                "INSERT INTO bf_material_userdata VALUES(1, 1, '', 0, '', '测试备注', 'https://example.com/bf', 5, 0, 0, 0, '0');"
+                "INSERT INTO bf_tag_v2 VALUES(1, '风格', 0, 0.1, 0, 7, 1);"
+                "INSERT INTO bf_tag_v2 VALUES(2, '赛博', 1, 0.1, 0, 0, 1);"
+                "INSERT INTO bf_tag_join_file VALUES(1, 1, 2, 1);"
+                "'''); c.commit(); c.close()");
+            const QString bfDb = QDir(bfDir).filePath(QStringLiteral(".bf/billfish.db"));
+#ifdef Q_OS_WIN
+            py.start(QStringLiteral("python"), {QStringLiteral("-c"), script, bfDb});
+#else
+            py.start(QStringLiteral("python3"), {QStringLiteral("-c"), script, bfDb});
+#endif
+            QVERIFY2(py.waitForFinished(10000) && py.exitCode() == 0,
+                     qPrintable(QString::fromUtf8(py.readAllStandardError())));
+        }
+
+        const QString bfIndexedSaveDir = QDir(tmp.path()).filePath(QStringLiteral("save_bf_indexed"));
+        QVERIFY(QDir().mkpath(bfIndexedSaveDir));
+        plugins.runAction(QStringLiteral("miaopic.library-converter"),
+                          QStringLiteral("convert-library"), {},
+                          QVariantMap{
+                              {QStringLiteral("sourceLibraryDir"), bfDir},
+                              {QStringLiteral("targetKind"), QStringLiteral("indexed")},
+                              {QStringLiteral("outputParentDir"), bfIndexedSaveDir},
+                              {QStringLiteral("openAfterConvert"), true},
+                          },
+                          QStringLiteral("pluginManager"));
+        QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 3, 15000);
+        QVERIFY2(doneSpy.at(2).at(2).toBool(), qPrintable(doneSpy.at(2).at(3).toString()));
+        QCOMPARE(openSpy.count(), 3);
+
+        const QString bfIndexedDb = openSpy.at(2).at(0).toString();
+        const QString bfIndexedRoot = QFileInfo(bfIndexedDb).absolutePath();
+        QVERIFY(QFileInfo::exists(QDir(bfIndexedRoot).filePath(QStringLiteral("角色/立绘/女主.png"))));
+        QVERIFY(QFileInfo::exists(QDir(bfIndexedRoot).filePath(QStringLiteral("散图.png"))));
+
+        library.openLibrary(bfIndexedDb, false, false);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            library.libraryOpen() &&
+                QDir::fromNativeSeparators(library.currentDbPath())
+                    .endsWith(QStringLiteral("DemoBillfish/library.db")),
+            5000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.libraryKind(), QStringLiteral("indexed"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(library.currentAssetCount(), 2, 5000);
+        QCOMPARE(library.flatFolders().size(), 2);
+
+        // 7. 验证独立插件可正常卸载
         QSignalSpy uninstSpy(&plugins, &miaopic::PluginController::pluginUninstallCompleted);
         plugins.uninstallPlugin(QStringLiteral("miaopic.library-converter"), true);
         QTRY_COMPARE_WITH_TIMEOUT(uninstSpy.count(), 1, 5000);

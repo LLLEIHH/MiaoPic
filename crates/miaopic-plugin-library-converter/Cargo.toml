@@ -1,7 +1,7 @@
 [package]
 name = "miaopic-plugin-library-converter"
 version = "1.0.2"
-description = "Official MiaoPic v3 native Sidecar plugin for converting Eagle libraries into MiaoPic Managed or Indexed libraries"
+description = "Official MiaoPic v3 native Sidecar plugin for converting Eagle and Billfish libraries into MiaoPic Managed or Indexed libraries"
 license = "GPL-3.0"
 edition = "2021"
 rust-version = "1.82"

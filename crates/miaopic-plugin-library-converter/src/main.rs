@@ -1,8 +1,8 @@
-//! MiaoPic v3 官方内置插件：外部素材库转换器（Eagle → MiaoPic 托管库 / 索引库）。
+//! MiaoPic v3 官方内置插件：外部素材库转换器（Eagle / Billfish → MiaoPic 托管库 / 索引库）。
 //!
 //! 严格遵循 Sidecar 隔离架构，不直接触碰 SQLite；通过宿主 JSON-RPC
 //! (`library.inspectExternal` / `library.convertExternal`) 完成预检与整库转换，
-//! 保留完整文件夹层级与一图多文件夹引用关系。
+//! 保留完整文件夹层级、颜色、标签（含多级分组/颜色）、评分、备注、来源链接、主色调以及一图多文件夹引用关系。
 
 use miaopic_plugin_sdk::{ActionContext, ActionOutcome, PluginApp, SdkError};
 use serde::Deserialize;
@@ -49,6 +49,14 @@ fn opt_bool(val: &Value, key: &str, default: bool) -> bool {
     val.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
 
+fn format_display_name(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "eagle" => "Eagle".to_string(),
+        "billfish" => "Billfish".to_string(),
+        other => other.to_uppercase(),
+    }
+}
+
 fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkError> {
     let source_dir = opt_str(&ctx.options, "sourceLibraryDir").to_string();
     let target_kind = {
@@ -61,7 +69,9 @@ fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkE
     let include_deleted = opt_bool(&ctx.options, "includeDeleted", false);
 
     if source_dir.is_empty() {
-        return Err(SdkError::custom("请先选择要转换的源素材库目录（如 Eagle *.library）"));
+        return Err(SdkError::custom(
+            "请先选择要转换的源素材库目录（支持 Eagle *.library 或 Billfish 素材库目录）",
+        ));
     }
     if output_parent_dir.is_empty() {
         return Err(SdkError::custom("请先选择转换后的保存路径"));
@@ -75,7 +85,7 @@ fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkE
 
     if !inspect.supported {
         let msg = if inspect.message.is_empty() {
-            format!("当前版本暂不支持 {} 素材库转换", inspect.format)
+            format!("当前版本暂不支持 {} 素材库转换", format_display_name(&inspect.format))
         } else {
             inspect.message
         };
@@ -85,11 +95,12 @@ fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkE
         })));
     }
 
+    let source_label = format_display_name(&inspect.format);
     ctx.host.report_progress(
         Some(3.0),
         format!(
-            "已识别 Eagle 素材库「{}」：{} 个文件夹，约 {} 项素材，开始转换...",
-            inspect.library_name, inspect.folder_count, inspect.estimated_item_count
+            "已识别 {} 素材库「{}」：{} 个文件夹，约 {} 项素材，开始转换...",
+            source_label, inspect.library_name, inspect.folder_count, inspect.estimated_item_count
         ),
     );
 
@@ -112,7 +123,7 @@ fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkE
     };
     let summary = format!(
         "已将 {} 素材库「{}」转换为 MiaoPic {}：{} 个文件夹、{} 项素材{} → {}",
-        report.source_format.to_uppercase(),
+        format_display_name(&report.source_format),
         report.library_name,
         kind_label,
         report.folders_created,

@@ -498,7 +498,7 @@ MModal {
             Layout.preferredHeight: 34
             text: PluginController.running && PluginController.runningPluginId === "miaopic.library-converter"
                 ? "正在转换外部素材库…"
-                : "转换 Eagle / 外部素材库（托管库 / 索引库）…"
+                : "转换 Eagle / Billfish 外部素材库（托管库 / 索引库）…"
             enabled: !PluginController.running
             onClicked: {
                 managerModal.closed()

@@ -1,8 +1,8 @@
-//! 外部素材库转换引擎（Eagle → MiaoPic 托管库 / 索引库，预留 Billfish 识别与扩展位）。
+//! 外部素材库转换引擎（Eagle / Billfish → MiaoPic 托管库 / 索引库）。
 //!
 //! 设计目标：
 //! - 100% 保留源库完整多级文件夹层级、顺序、图标与颜色；
-//! - 100% 保留「一张图同时归属多个文件夹」的 N:M 引用关系：
+//! - 100% 保留「一张图同时归属多个文件夹」的 N:M 引用关系（Eagle）以及标签分组/颜色、评分、备注/批注、来源 URL 与主色调色卡（Eagle / Billfish）：
 //!   - 转换为 **托管库（Managed）**：图片单遍流式拷贝至 `<目标库>/images/<h0:2>/<hash>.<ext>`，
 //!     `assets` 单行 + `asset_folders` 多行，零磁盘冗余；
 //!   - 转换为 **索引库（LocalIndexed）**：按原库层级在磁盘物化真实目录树，每张图片仅在其主归属文件夹
@@ -20,12 +20,16 @@ use rayon::prelude::*;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+use crate::billfish::{
+    inspect_billfish_library, load_billfish_library, looks_like_billfish_dir,
+    resolve_billfish_library, BillfishFolder, BillfishItem,
+};
 use crate::db::indexed_fs::{self, LibraryKind};
 use crate::db::migrate::now_ms;
 use crate::db::roots::{self, NewLibraryRoot, RootMode};
 use crate::db::util::with_savepoint;
 use crate::db::Db;
-use crate::eagle::parse::{EagleFolder, EagleItem};
+use crate::eagle::parse::{EagleFolder, EagleItem, EaglePalette};
 use crate::eagle::parse_scan::{parse_root_and_list_info_dirs, scan_single_info_dir};
 use crate::error::{MiaoError, MiaoResult};
 use crate::import::bundle::{eagle_palettes_to_colors, insert_asset_bundle, normalize_dims, AssetBundle, FtsPayload};
@@ -173,27 +177,35 @@ pub fn inspect_external_library(source_dir: &Path) -> MiaoResult<ExternalLibrary
         });
     }
 
-    // 2. 检测 Billfish 素材库特征（预留扩展位，提示当前版本暂未支持）
+    // 2. 检测 Billfish 素材库（.bf/billfish.db 或 billfish.db）
     if looks_like_billfish_dir(source_dir) {
-        let library_name = derive_default_library_name(source_dir);
+        let info = inspect_billfish_library(source_dir)?;
+        let recycle_note = if info.recycled_item_count > 0 {
+            format!("（另含 {} 项回收站素材默认跳过）", info.recycled_item_count)
+        } else {
+            String::new()
+        };
         return Ok(ExternalLibraryInspection {
             format: ExternalLibraryFormat::Billfish,
-            supported: false,
-            library_name,
-            folder_count: 0,
-            estimated_item_count: 0,
-            app_version: String::new(),
-            message: "检测到 Billfish 素材库，当前版本暂未支持 Billfish 转换（仅支持 Eagle .library），后续版本将补充支持".to_string(),
+            supported: true,
+            library_name: info.library_name,
+            folder_count: info.folder_count,
+            estimated_item_count: info.active_item_count,
+            app_version: info.app_version,
+            message: format!(
+                "已识别 Billfish 素材库：{} 个文件夹，约 {} 项素材{}",
+                info.folder_count, info.active_item_count, recycle_note
+            ),
         });
     }
 
     Err(MiaoError::InvalidArgs(format!(
-        "无法识别所选目录为 Eagle 素材库（{} 下未找到 metadata.json 与 images 目录）；请选择以 .library 结尾的 Eagle 素材库目录",
+        "无法识别所选目录为 Eagle 或 Billfish 素材库（{} 下未找到 Eagle 的 metadata.json + images 目录，也未找到 Billfish 的 .bf/billfish.db）",
         source_dir.display()
     )))
 }
 
-/// 将外部素材库（目前支持 Eagle）转换为全新的 MiaoPic 托管库或索引库。
+/// 将外部素材库（Eagle / Billfish）转换为全新的 MiaoPic 托管库或索引库。
 pub fn convert_external_library(
     opts: &LibraryConvertOptions,
     cancel: Option<&AtomicBool>,
@@ -219,7 +231,16 @@ pub fn convert_external_library(
         return Err(MiaoError::InvalidArgs("请先选择转换后的素材库保存路径".into()));
     }
 
-    let output_dir = resolve_safe_output_dir(&opts.source_dir, &opts.output_parent_dir, &library_name)?;
+    // 若用户直接选择了 Billfish 的 .bf 目录，重叠校验以真实素材库根目录为准
+    let effective_source_root = match inspection.format {
+        ExternalLibraryFormat::Billfish => resolve_billfish_library(&opts.source_dir)
+            .map(|(root, _)| root)
+            .unwrap_or_else(|| opts.source_dir.clone()),
+        ExternalLibraryFormat::Eagle => opts.source_dir.clone(),
+    };
+
+    let output_dir =
+        resolve_safe_output_dir(&effective_source_root, &opts.output_parent_dir, &library_name)?;
     fs::create_dir_all(&output_dir)
         .map_err(|e| MiaoError::IoPermission(format!("创建目标素材库目录失败: {e}")))?;
 
@@ -238,20 +259,17 @@ pub fn convert_external_library(
             progress,
             started,
         ),
-        ExternalLibraryFormat::Billfish => Err(MiaoError::InvalidArgs(inspection.message)),
+        ExternalLibraryFormat::Billfish => convert_billfish_library(
+            &opts.source_dir,
+            &output_dir,
+            &library_name,
+            opts.target_kind,
+            opts.include_deleted,
+            cancel,
+            progress,
+            started,
+        ),
     }
-}
-
-fn looks_like_billfish_dir(dir: &Path) -> bool {
-    if dir.join(".bf").is_dir()
-        || dir.join("billfish.db").is_file()
-        || dir.join(".bf").join("billfish.db").is_file()
-    {
-        return true;
-    }
-    dir.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".billfish"))
 }
 
 fn derive_default_library_name(source_dir: &Path) -> String {
@@ -360,6 +378,113 @@ fn report_progress(progress: Option<ConvertProgressFn<'_>>, pct: Option<f64>, ms
     }
 }
 
+struct ConvertFolder {
+    source_id: String,
+    name: String,
+    parent: Option<usize>,
+    icon: Option<String>,
+    icon_color: Option<String>,
+}
+
+impl From<&EagleFolder> for ConvertFolder {
+    fn from(f: &EagleFolder) -> Self {
+        Self {
+            source_id: f.eagle_id.clone(),
+            name: f.name.clone(),
+            parent: f.parent,
+            icon: f.icon.clone(),
+            icon_color: f.icon_color.clone(),
+        }
+    }
+}
+
+impl From<&BillfishFolder> for ConvertFolder {
+    fn from(f: &BillfishFolder) -> Self {
+        Self {
+            source_id: f.bf_id.to_string(),
+            name: f.name.clone(),
+            parent: f.parent,
+            icon: None,
+            icon_color: f.color.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ConvertTag {
+    name: String,
+    group_name: String,
+    color: Option<String>,
+}
+
+struct ConvertItem {
+    source_id: String,
+    name: String,
+    file_path: PathBuf,
+    ext: String,
+    width: i64,
+    height: i64,
+    rating: i64,
+    source_url: String,
+    annotation: String,
+    tags: Vec<ConvertTag>,
+    folder_ids: Vec<String>,
+    palettes: Vec<EaglePalette>,
+    mtime_ms: i64,
+}
+
+impl From<EagleItem> for ConvertItem {
+    fn from(item: EagleItem) -> Self {
+        Self {
+            source_id: item.eagle_id,
+            name: item.name,
+            file_path: item.file_path,
+            ext: item.ext,
+            width: item.width,
+            height: item.height,
+            rating: item.rating,
+            source_url: item.source_url,
+            annotation: item.annotation,
+            tags: item
+                .tags
+                .into_iter()
+                .map(|name| ConvertTag { name, group_name: String::new(), color: None })
+                .collect(),
+            folder_ids: item.folder_ids,
+            palettes: item.palettes,
+            mtime_ms: item.mtime_ms,
+        }
+    }
+}
+
+impl From<&BillfishItem> for ConvertItem {
+    fn from(item: &BillfishItem) -> Self {
+        Self {
+            source_id: item.bf_id.to_string(),
+            name: item.name.clone(),
+            file_path: item.file_path.clone(),
+            ext: item.ext.clone(),
+            width: item.width,
+            height: item.height,
+            rating: item.rating,
+            source_url: item.source_url.clone(),
+            annotation: item.annotation.clone(),
+            tags: item
+                .tags
+                .iter()
+                .map(|t| ConvertTag {
+                    name: t.name.clone(),
+                    group_name: t.group_name.clone(),
+                    color: t.color.clone(),
+                })
+                .collect(),
+            folder_ids: item.folder_bf_ids.iter().map(ToString::to_string).collect(),
+            palettes: item.palettes.clone(),
+            mtime_ms: item.mtime_ms,
+        }
+    }
+}
+
 struct PreparedConvertItem {
     asset_id: String,
     rel_path: String,
@@ -379,7 +504,7 @@ struct PreparedConvertItem {
     source_url: String,
     mtime_ms: i64,
     folder_ids: Vec<String>,
-    tags: Vec<String>,
+    tags: Vec<ConvertTag>,
     colors: Vec<PaletteColor>,
     fts_fn_tok: String,
     fts_note_tok: String,
@@ -424,14 +549,16 @@ fn convert_eagle_library(
         ..Default::default()
     };
 
+    let convert_folders: Vec<ConvertFolder> = folders.iter().map(ConvertFolder::from).collect();
+
     // 1. 初始化 library_roots、library_kind 与全部 Eagle 文件夹层级（索引库同步物化磁盘目录树）
-    let (root_id, folder_by_eagle, folder_disk_dirs) = init_target_root_and_folders(
+    let (root_id, folder_by_source, folder_disk_dirs) = init_target_root_and_folders(
         db.conn_mut(),
         output_dir,
         &root_path_str,
         library_name,
         target_kind,
-        &folders,
+        &convert_folders,
         now,
         &mut outcome,
     )?;
@@ -449,6 +576,7 @@ fn convert_eagle_library(
     // 2. 分块并发单遍流式拷贝 + 元数据准备 + 短事务落库
     let claimed_managed_targets: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
     let mut tag_cache: HashMap<String, String> = HashMap::new();
+    let mut tag_meta_applied: HashSet<String> = HashSet::new();
     let mut processed = 0usize;
 
     for chunk in info_dirs.chunks(CONVERT_BATCH_SIZE) {
@@ -466,11 +594,12 @@ fn convert_eagle_library(
                             if item.is_deleted && !include_deleted {
                                 ConvertStageItem::SkippedDeleted
                             } else {
+                                let ci = ConvertItem::from(item);
                                 prepare_convert_item(
-                                    &item,
+                                    &ci,
                                     output_dir,
                                     target_kind,
-                                    &folder_by_eagle,
+                                    &folder_by_source,
                                     &folder_disk_dirs,
                                     &claimed_managed_targets,
                                     now,
@@ -503,7 +632,14 @@ fn convert_eagle_library(
             }
         }
 
-        commit_converted_chunk(db.conn_mut(), &ready_items, now, &mut tag_cache, &mut outcome)?;
+        commit_converted_chunk(
+            db.conn_mut(),
+            &ready_items,
+            now,
+            &mut tag_cache,
+            &mut tag_meta_applied,
+            &mut outcome,
+        )?;
 
         let pct = 8.0 + (processed as f64 / total_items.max(1) as f64) * 90.0;
         report_progress(
@@ -542,13 +678,167 @@ fn convert_eagle_library(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn convert_billfish_library(
+    billfish_dir: &Path,
+    output_dir: &Path,
+    library_name: &str,
+    target_kind: TargetLibraryKind,
+    include_deleted: bool,
+    cancel: Option<&AtomicBool>,
+    progress: Option<ConvertProgressFn<'_>>,
+    started: Instant,
+) -> MiaoResult<LibraryConvertOutcome> {
+    report_progress(progress, Some(2.0), "正在只读解析 Billfish 数据库与目录结构...");
+    let bf = load_billfish_library(billfish_dir)?;
+    let total_items = bf.items.len();
+    check_cancelled(cancel)?;
+
+    let output_db_path = output_dir.join("library.db");
+    let mut db = Db::open(&output_db_path, crate::db::OpenMode::ReadWrite)?;
+    crate::db::migrate::migrate(db.conn_mut())?;
+    let now = now_ms();
+    let root_path_str = output_dir.to_string_lossy().replace('\\', "/");
+
+    let mut outcome = LibraryConvertOutcome {
+        source_format: ExternalLibraryFormat::Billfish.as_str().to_string(),
+        target_kind: target_kind.as_str().to_string(),
+        library_name: library_name.to_string(),
+        output_dir: root_path_str.clone(),
+        output_db_path: output_db_path.to_string_lossy().replace('\\', "/"),
+        ..Default::default()
+    };
+
+    let convert_folders: Vec<ConvertFolder> = bf.folders.iter().map(ConvertFolder::from).collect();
+
+    // 1. 初始化 library_roots、library_kind 与全部 Billfish 文件夹层级（含颜色与排序）
+    let (root_id, folder_by_source, folder_disk_dirs) = init_target_root_and_folders(
+        db.conn_mut(),
+        output_dir,
+        &root_path_str,
+        library_name,
+        target_kind,
+        &convert_folders,
+        now,
+        &mut outcome,
+    )?;
+    outcome.root_id = root_id.clone();
+
+    report_progress(
+        progress,
+        Some(if total_items == 0 { 100.0 } else { 8.0 }),
+        format!(
+            "已创建 {} 个文件夹层级，开始转换 {} 项 Billfish 素材...",
+            outcome.folders_created, total_items
+        ),
+    );
+
+    // 2. 分块并发单遍流式拷贝 + 元数据准备 + 短事务落库
+    let claimed_managed_targets: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
+    let mut tag_cache: HashMap<String, String> = HashMap::new();
+    let mut tag_meta_applied: HashSet<String> = HashSet::new();
+    let mut processed = 0usize;
+
+    for chunk in bf.items.chunks(CONVERT_BATCH_SIZE) {
+        check_cancelled(cancel)?;
+
+        let prepared: Vec<ConvertStageItem> = crate::import::run::import_thread_pool().install(|| {
+            chunk
+                .par_iter()
+                .map(|item| {
+                    if cancel.is_some_and(|t| t.load(Ordering::Relaxed)) {
+                        return ConvertStageItem::Cancelled;
+                    }
+                    if item.is_deleted && !include_deleted {
+                        ConvertStageItem::SkippedDeleted
+                    } else {
+                        let ci = ConvertItem::from(item);
+                        prepare_convert_item(
+                            &ci,
+                            output_dir,
+                            target_kind,
+                            &folder_by_source,
+                            &folder_disk_dirs,
+                            &claimed_managed_targets,
+                            now,
+                        )
+                    }
+                })
+                .collect()
+        });
+
+        let mut chunk_cancelled = false;
+        let mut ready_items = Vec::with_capacity(chunk.len());
+        for st in prepared {
+            match st {
+                ConvertStageItem::Ready(p) => {
+                    processed += 1;
+                    ready_items.push(*p);
+                }
+                ConvertStageItem::SkippedDeleted => {
+                    processed += 1;
+                    outcome.assets_skipped_deleted += 1;
+                }
+                ConvertStageItem::SkippedInvalid => {
+                    processed += 1;
+                    outcome.assets_skipped_invalid += 1;
+                }
+                ConvertStageItem::Cancelled => chunk_cancelled = true,
+            }
+        }
+
+        commit_converted_chunk(
+            db.conn_mut(),
+            &ready_items,
+            now,
+            &mut tag_cache,
+            &mut tag_meta_applied,
+            &mut outcome,
+        )?;
+
+        let pct = 8.0 + (processed as f64 / total_items.max(1) as f64) * 90.0;
+        report_progress(
+            progress,
+            Some(pct.min(98.0)),
+            format!(
+                "正在转换为{}：{}/{}（已转换 {}，标签 {}）",
+                target_kind.display_name(),
+                processed,
+                total_items,
+                outcome.assets_converted,
+                outcome.tags_created
+            ),
+        );
+
+        if chunk_cancelled || cancel.is_some_and(|t| t.load(Ordering::Relaxed)) {
+            let _ = db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            return Err(MiaoError::Cancelled("已中止素材库转换".into()));
+        }
+    }
+
+    // 3. 刷盘 WAL，确保产物库干净、自包含、立即可打开
+    let _ = db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    drop(db);
+
+    outcome.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    report_progress(
+        progress,
+        Some(100.0),
+        format!(
+            "转换完成：{} 个文件夹、{} 项素材、{} 个标签",
+            outcome.folders_created, outcome.assets_converted, outcome.tags_created
+        ),
+    );
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn init_target_root_and_folders(
     conn: &mut Connection,
     output_dir: &Path,
     root_path_str: &str,
     library_name: &str,
     target_kind: TargetLibraryKind,
-    folders: &[EagleFolder],
+    folders: &[ConvertFolder],
     now: i64,
     outcome: &mut LibraryConvertOutcome,
 ) -> MiaoResult<(String, HashMap<String, String>, HashMap<String, PathBuf>)> {
@@ -576,7 +866,7 @@ fn init_target_root_and_folders(
     }
 
     let mut folder_by_index: Vec<(String, String, PathBuf)> = Vec::with_capacity(folders.len());
-    let mut by_eagle: HashMap<String, String> = HashMap::with_capacity(folders.len());
+    let mut by_source: HashMap<String, String> = HashMap::with_capacity(folders.len());
     let mut disk_dirs: HashMap<String, PathBuf> = HashMap::with_capacity(folders.len());
     let mut last_sort_by_parent: HashMap<Option<usize>, String> = HashMap::new();
     let mut used_indexed_names_by_parent: HashMap<Option<usize>, HashSet<String>> = HashMap::new();
@@ -643,12 +933,12 @@ fn init_target_root_and_folders(
             disk_dirs.insert(id.clone(), my_disk_dir.clone());
         }
         folder_by_index.push((id.clone(), full_path, my_disk_dir));
-        by_eagle.insert(f.eagle_id.clone(), id);
+        by_source.insert(f.source_id.clone(), id);
         outcome.folders_created += 1;
     }
 
     tx.commit()?;
-    Ok((root.id, by_eagle, disk_dirs))
+    Ok((root.id, by_source, disk_dirs))
 }
 
 /// 为索引库生成文件系统安全、不被扫盘跳目录规则忽略、且同级大小写不敏感唯一的目录名。
@@ -678,7 +968,7 @@ fn allocate_unique_indexed_folder_name(
     fallback
 }
 
-fn preferred_item_file_name(item: &EagleItem) -> String {
+fn preferred_item_file_name(item: &ConvertItem) -> String {
     let trimmed = item.name.trim();
     if trimmed.is_empty() {
         return item
@@ -687,9 +977,9 @@ fn preferred_item_file_name(item: &EagleItem) -> String {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| {
                 if item.ext.is_empty() {
-                    item.eagle_id.clone()
+                    item.source_id.clone()
                 } else {
-                    format!("{}.{}", item.eagle_id, item.ext)
+                    format!("{}.{}", item.source_id, item.ext)
                 }
             });
     }
@@ -715,10 +1005,10 @@ fn file_mtime_ms(path: &Path, fallback: i64) -> i64 {
 }
 
 fn prepare_convert_item(
-    item: &EagleItem,
+    item: &ConvertItem,
     output_dir: &Path,
     target_kind: TargetLibraryKind,
-    folder_by_eagle: &HashMap<String, String>,
+    folder_by_source: &HashMap<String, String>,
     folder_disk_dirs: &HashMap<String, PathBuf>,
     claimed_managed_targets: &Mutex<HashSet<PathBuf>>,
     now: i64,
@@ -728,11 +1018,11 @@ fn prepare_convert_item(
     }
 
     let asset_id = crate::db::ids::new_id();
-    // 保留全部 Eagle 归属文件夹并按出现顺序去重，完整维持 N:M 引用关系
+    // 保留全部源库归属文件夹并按出现顺序去重，完整维持 N:M 引用关系
     let mut mapped_folder_ids: Vec<String> = Vec::with_capacity(item.folder_ids.len());
     let mut seen_folders: HashSet<&str> = HashSet::new();
-    for eid in &item.folder_ids {
-        if let Some(mfid) = folder_by_eagle.get(eid.as_str()) {
+    for sid in &item.folder_ids {
+        if let Some(mfid) = folder_by_source.get(sid.as_str()) {
             if seen_folders.insert(mfid.as_str()) {
                 mapped_folder_ids.push(mfid.clone());
             }
@@ -837,13 +1127,27 @@ fn prepare_convert_item(
         None => ("RGB".to_string(), 8, None, "none".to_string()),
     };
 
-    let tags: Vec<String> = item
+    let tags: Vec<ConvertTag> = item
         .tags
         .iter()
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .map(ToString::to_string)
+        .filter_map(|t| {
+            let name = t.name.trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(ConvertTag {
+                    name: name.to_string(),
+                    group_name: t.group_name.trim().to_string(),
+                    color: t.color.clone(),
+                })
+            }
+        })
         .collect();
+    let tag_names_joined = tags
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     let fts_name_source = if item.name.trim().is_empty() || final_file_name.contains(item.name.trim()) {
         final_file_name.clone()
     } else {
@@ -869,12 +1173,45 @@ fn prepare_convert_item(
         source_url: item.source_url.clone(),
         mtime_ms,
         folder_ids: mapped_folder_ids,
-        tags: tags.clone(),
+        tags,
         colors: eagle_palettes_to_colors(&item.palettes),
         fts_fn_tok: crate::search::fts::tokenize_for_index(&fts_name_source).unwrap_or_default(),
         fts_note_tok: crate::search::fts::tokenize_for_index(&item.annotation).unwrap_or_default(),
-        fts_tags_tok: crate::search::fts::tokenize_for_index(&tags.join(" ")).unwrap_or_default(),
+        fts_tags_tok: crate::search::fts::tokenize_for_index(&tag_names_joined).unwrap_or_default(),
     }))
+}
+
+fn find_or_create_tag_with_meta(
+    conn: &Connection,
+    tag: &ConvertTag,
+    now: i64,
+) -> MiaoResult<(String, bool)> {
+    let trimmed = tag.name.trim();
+    if let Ok((existing_id, existing_group, existing_color)) = conn.query_row(
+        "SELECT id, COALESCE(group_name, ''), color FROM tags WHERE name = ?1 COLLATE NOCASE",
+        [trimmed],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
+    ) {
+        let need_group = existing_group.trim().is_empty() && !tag.group_name.is_empty();
+        let need_color = existing_color.is_none() && tag.color.is_some();
+        if need_group || need_color {
+            let next_group = if need_group { &tag.group_name } else { &existing_group };
+            let next_color = if need_color { tag.color.as_deref() } else { existing_color.as_deref() };
+            conn.prepare_cached(
+                "UPDATE tags SET group_name = ?2, color = ?3, updated_at = ?4 WHERE id = ?1",
+            )?
+            .execute(params![existing_id, next_group, next_color, now])?;
+        }
+        return Ok((existing_id, false));
+    }
+
+    let id = crate::db::ids::new_id();
+    conn.prepare_cached(
+        "INSERT INTO tags (id, group_name, name, color, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+    )?
+    .execute(params![id, tag.group_name, trimmed, tag.color.as_deref(), now])?;
+    Ok((id, true))
 }
 
 fn commit_converted_chunk(
@@ -882,6 +1219,7 @@ fn commit_converted_chunk(
     ready_items: &[PreparedConvertItem],
     now: i64,
     tag_cache: &mut HashMap<String, String>,
+    tag_meta_applied: &mut HashSet<String>,
     outcome: &mut LibraryConvertOutcome,
 ) -> MiaoResult<()> {
     if ready_items.is_empty() {
@@ -927,30 +1265,43 @@ fn commit_converted_chunk(
                 },
             )?;
             let mut newly_created_tags = Vec::new();
+            let mut newly_applied_meta = Vec::new();
             if !item.tags.is_empty() {
                 let mut at_stmt = tx.prepare_cached(
                     "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, added_at) VALUES (?1,?2,?3)",
                 )?;
-                for tag_name in &item.tags {
-                    let key = tag_name.to_lowercase();
+                for tag in &item.tags {
+                    let key = tag.name.to_lowercase();
+                    let has_meta = !tag.group_name.is_empty() || tag.color.is_some();
                     let tag_id = match tag_cache.get(&key) {
-                        Some(id) => id.clone(),
-                        None => {
-                            let id = crate::db::tags::find_or_create(&tx, tag_name)?;
-                            newly_created_tags.push((key, id.clone()));
+                        Some(id) if !has_meta || tag_meta_applied.contains(&key) => id.clone(),
+                        _ => {
+                            let (id, created) = find_or_create_tag_with_meta(&tx, tag, now)?;
+                            if created {
+                                newly_created_tags.push((key.clone(), id.clone()));
+                            } else if !tag_cache.contains_key(&key) {
+                                newly_created_tags.push((key.clone(), id.clone()));
+                            }
+                            if has_meta {
+                                newly_applied_meta.push(key);
+                            }
                             id
                         }
                     };
                     at_stmt.execute(params![item.asset_id, tag_id, now])?;
                 }
             }
-            Ok((colors_n, newly_created_tags))
+            Ok((colors_n, newly_created_tags, newly_applied_meta))
         });
 
         match res {
-            Ok((colors_n, newly_created_tags)) => {
-                outcome.tags_created += newly_created_tags.len();
-                tag_cache.extend(newly_created_tags);
+            Ok((colors_n, newly_created_tags, newly_applied_meta)) => {
+                for (k, v) in newly_created_tags {
+                    if tag_cache.insert(k, v).is_none() {
+                        outcome.tags_created += 1;
+                    }
+                }
+                tag_meta_applied.extend(newly_applied_meta);
                 outcome.assets_converted += 1;
                 outcome.colors_created += colors_n;
                 if item.folder_ids.is_empty() {
