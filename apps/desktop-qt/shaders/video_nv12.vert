@@ -11,6 +11,10 @@ layout(std140, binding = 0) uniform buf {
     float grayscale;
     float colorMatrix;
     float fullRange;
+    float hdrTransfer;
+    float colorPrimaries;
+    float _pad0;
+    float _pad1;
 };
 
 void main() {

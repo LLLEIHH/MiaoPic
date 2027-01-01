@@ -22,6 +22,8 @@ struct DecodedVideoFrame {
     int displayRotationDeg = 0;   // 0 / 90 / 180 / 270（GPU 展示旋正角）
     uint8_t colorMatrix = MIAOPIC_VIDEO_MATRIX_BT709;
     bool colorFullRange = false;
+    uint8_t hdrTransfer = 0;     // 0 = SDR, 1 = PQ (ST.2084), 2 = HLG (ARIB STD-B67)
+    uint8_t colorPrimaries = 0;  // 0 = BT.709/sRGB, 1 = BT.2020, 2 = Display-P3
     int64_t ptsMs = 0;
     int64_t durationMs = 33;
     int64_t frameIndex = 0;

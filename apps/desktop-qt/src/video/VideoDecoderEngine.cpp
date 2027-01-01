@@ -192,6 +192,8 @@ struct VideoDecoderEngine::Impl {
             swsSrcW = swsSrcH = 0;
             swsSrcFmt = AV_PIX_FMT_NONE;
             swsDstFmt = AV_PIX_FMT_NONE;
+            swsColorMatrix = 0xFF;
+            swsFullRange = false;
         }
         if (swrCtx != nullptr) {
             swr_free(&swrCtx);
@@ -427,24 +429,34 @@ struct VideoDecoderEngine::Impl {
             swTransfer->duration = srcFrame->duration;
             swTransfer->colorspace = srcFrame->colorspace;
             swTransfer->color_range = srcFrame->color_range;
+            swTransfer->color_trc = srcFrame->color_trc;
+            swTransfer->color_primaries = srcFrame->color_primaries;
             workFrame = swTransfer;
         }
 
         const auto srcFmt = static_cast<AVPixelFormat>(workFrame->format);
+        const AVPixelFormat normSrcFmt = video_internal::normalizeDeprecatedYuvj(srcFmt);
         const int w = workFrame->width;
         const int h = workFrame->height;
         const bool hasAlpha = (probeInfo.has_alpha != 0) || video_internal::pixFmtHasAlpha(srcFmt);
+        const bool isRgbFmt = video_internal::pixFmtIsRgb(srcFmt);
+
+        const AVStream* vst = fmtCtx->streams[videoStreamIdx];
+        const AVCodecParameters* vpar = vst->codecpar;
 
         auto out = std::make_shared<DecodedVideoFrame>();
         out->width = static_cast<uint32_t>(w);
         out->height = static_cast<uint32_t>(h);
         out->displayRotationDeg = probeInfo.rotation_deg;
-        out->colorMatrix =
-            video_internal::classifyColorMatrix(workFrame->colorspace, w, h);
-        out->colorFullRange = (workFrame->color_range == AVCOL_RANGE_JPEG) ||
-                              (probeInfo.color_full_range != 0);
+        out->colorMatrix = video_internal::resolveColorMatrix(
+            workFrame->colorspace, vpar ? vpar->color_space : AVCOL_SPC_UNSPECIFIED, w, h);
+        out->colorFullRange = video_internal::resolveColorFullRange(
+            srcFmt, workFrame->color_range, vpar ? vpar->color_range : AVCOL_RANGE_UNSPECIFIED);
+        out->hdrTransfer = video_internal::resolveHdrTransfer(
+            workFrame->color_trc, vpar ? vpar->color_trc : AVCOL_TRC_UNSPECIFIED);
+        out->colorPrimaries = video_internal::resolveColorPrimaries(
+            workFrame->color_primaries, vpar ? vpar->color_primaries : AVCOL_PRI_UNSPECIFIED);
 
-        const AVStream* vst = fmtCtx->streams[videoStreamIdx];
         int64_t rawTs = workFrame->best_effort_timestamp;
         if (rawTs == AV_NOPTS_VALUE) rawTs = workFrame->pts;
         out->ptsMs = std::max<int64_t>(0, ptsToMs(rawTs, vst->time_base));
@@ -457,8 +469,9 @@ struct VideoDecoderEngine::Impl {
         out->frameIndex = std::max<int64_t>(
             0, static_cast<int64_t>(std::llround((static_cast<double>(out->ptsMs) / 1000.0) * fps)));
 
-        // 偶数维度采用 NV12 双平面 GPU 直渲（零 CPU YUV->RGB 转换），透明通道或奇数尺寸走 RGBA8 预乘
-        const bool useNv12 = !hasAlpha && (w >= 2) && (h >= 2) && ((w & 1) == 0) && ((h & 1) == 0);
+        // 偶数维度 YUV 采用 NV12 双平面 GPU 直渲（零 CPU YUV->RGB 转换），RGB/透明通道/奇数尺寸走 RGBA8 预乘
+        const bool useNv12 =
+            !hasAlpha && !isRgbFmt && (w >= 2) && (h >= 2) && ((w & 1) == 0) && ((h & 1) == 0);
         if (useNv12) {
             out->format = VideoFrameFormat::Nv12;
             const uint32_t yStride = static_cast<uint32_t>(w);
@@ -483,8 +496,8 @@ struct VideoDecoderEngine::Impl {
                                 uvStride);
                 }
             } else {
-                ensureSws(w, h, srcFmt, AV_PIX_FMT_NV12, workFrame->colorspace,
-                          workFrame->color_range);
+                ensureSws(w, h, normSrcFmt, AV_PIX_FMT_NV12, out->colorMatrix,
+                          out->colorFullRange);
                 if (swsCtx == nullptr) {
                     av_frame_free(&swTransfer);
                     return nullptr;
@@ -498,7 +511,7 @@ struct VideoDecoderEngine::Impl {
             const uint32_t rgbaStride = static_cast<uint32_t>(w) * 4u;
             out->stride0 = rgbaStride;
             out->plane0.resize(static_cast<size_t>(rgbaStride) * static_cast<size_t>(h));
-            ensureSws(w, h, srcFmt, AV_PIX_FMT_RGBA, workFrame->colorspace, workFrame->color_range);
+            ensureSws(w, h, normSrcFmt, AV_PIX_FMT_RGBA, out->colorMatrix, out->colorFullRange);
             if (swsCtx == nullptr) {
                 av_frame_free(&swTransfer);
                 return nullptr;
@@ -506,6 +519,10 @@ struct VideoDecoderEngine::Impl {
             uint8_t* dstData[4] = {out->plane0.data(), nullptr, nullptr, nullptr};
             int dstLinesize[4] = {static_cast<int>(rgbaStride), 0, 0, 0};
             sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData, dstLinesize);
+            video_internal::applyHdrToneMapRgba8InPlace(out->plane0, out->hdrTransfer,
+                                                        out->colorPrimaries);
+            out->hdrTransfer = video_internal::kVideoTransferSdr;
+            out->colorPrimaries = video_internal::kVideoPrimariesBt709;
             if (hasAlpha) {
                 premultiplyRgba8InPlace(out->plane0);
             }
@@ -515,10 +532,10 @@ struct VideoDecoderEngine::Impl {
         return out;
     }
 
-    void ensureSws(int w, int h, AVPixelFormat srcFmt, AVPixelFormat dstFmt, AVColorSpace cs,
-                   AVColorRange cr) {
+    void ensureSws(int w, int h, AVPixelFormat srcFmt, AVPixelFormat dstFmt, uint8_t colorMatrix,
+                   bool fullRange) {
         if (swsCtx != nullptr && swsSrcW == w && swsSrcH == h && swsSrcFmt == srcFmt &&
-            swsDstFmt == dstFmt) {
+            swsDstFmt == dstFmt && swsColorMatrix == colorMatrix && swsFullRange == fullRange) {
             return;
         }
         if (swsCtx != nullptr) {
@@ -527,20 +544,25 @@ struct VideoDecoderEngine::Impl {
         }
         swsCtx = sws_getContext(w, h, srcFmt, w, h, dstFmt, SWS_BILINEAR, nullptr, nullptr,
                                 nullptr);
-        if (swsCtx != nullptr && dstFmt == AV_PIX_FMT_RGBA) {
-            const int swsCs = (cs == AVCOL_SPC_BT470BG || cs == AVCOL_SPC_SMPTE170M)
-                                  ? SWS_CS_ITU601
-                                  : (cs == AVCOL_SPC_BT2020_NCL || cs == AVCOL_SPC_BT2020_CL)
-                                        ? SWS_CS_BT2020
-                                        : SWS_CS_ITU709;
-            const int srcRange = (cr == AVCOL_RANGE_JPEG) ? 1 : 0;
-            sws_setColorspaceDetails(swsCtx, sws_getCoefficients(swsCs), srcRange,
-                                     sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16, 1 << 16);
+        if (swsCtx != nullptr) {
+            const int swsCs = video_internal::swsCsFromColorMatrix(colorMatrix);
+            const int srcRange = fullRange ? 1 : 0;
+            if (dstFmt == AV_PIX_FMT_RGBA) {
+                sws_setColorspaceDetails(swsCtx, sws_getCoefficients(swsCs), srcRange,
+                                         sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16,
+                                         1 << 16);
+            } else if (dstFmt == AV_PIX_FMT_NV12) {
+                // 保持源 YUV 的色彩矩阵与量化范围一致，避免 YUVJ* 被静默压缩到 limited range
+                sws_setColorspaceDetails(swsCtx, sws_getCoefficients(swsCs), srcRange,
+                                         sws_getCoefficients(swsCs), srcRange, 0, 1 << 16, 1 << 16);
+            }
         }
         swsSrcW = w;
         swsSrcH = h;
         swsSrcFmt = srcFmt;
         swsDstFmt = dstFmt;
+        swsColorMatrix = colorMatrix;
+        swsFullRange = fullRange;
     }
 
     void feedAudioPacket(AVPacket* pkt) {
@@ -1160,6 +1182,8 @@ struct VideoDecoderEngine::Impl {
     int swsSrcH = 0;
     AVPixelFormat swsSrcFmt = AV_PIX_FMT_NONE;
     AVPixelFormat swsDstFmt = AV_PIX_FMT_NONE;
+    uint8_t swsColorMatrix = 0xFF;
+    bool swsFullRange = false;
     SwrContext* swrCtx = nullptr;
     int videoStreamIdx = -1;
     int audioStreamIdx = -1;
@@ -1281,10 +1305,7 @@ bool VideoDecoderEngine::convertFrameToRgba8(const DecodedVideoFrame& frame, boo
             static_cast<int>(frame.width), static_cast<int>(frame.height), AV_PIX_FMT_RGBA,
             SWS_LANCZOS, nullptr, nullptr, nullptr);
         if (sws == nullptr) return false;
-        const int cs = (frame.colorMatrix == MIAOPIC_VIDEO_MATRIX_BT601)
-                           ? SWS_CS_ITU601
-                           : (frame.colorMatrix == MIAOPIC_VIDEO_MATRIX_BT2020) ? SWS_CS_BT2020
-                                                                                : SWS_CS_ITU709;
+        const int cs = video_internal::swsCsFromColorMatrix(frame.colorMatrix);
         sws_setColorspaceDetails(sws, sws_getCoefficients(cs), frame.colorFullRange ? 1 : 0,
                                  sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16, 1 << 16);
 
@@ -1297,6 +1318,8 @@ bool VideoDecoderEngine::convertFrameToRgba8(const DecodedVideoFrame& frame, boo
         sws_scale(sws, srcData, srcLinesize, 0, static_cast<int>(frame.height), dstData,
                   dstLinesize);
         sws_freeContext(sws);
+        video_internal::applyHdrToneMapRgba8InPlace(rawRgba, frame.hdrTransfer,
+                                                    frame.colorPrimaries);
     } else {
         rawRgba = frame.plane0;
         unpremultiplyRgba8InPlace(rawRgba);

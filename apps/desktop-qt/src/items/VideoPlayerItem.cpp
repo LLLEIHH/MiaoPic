@@ -834,8 +834,11 @@ QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
 
     QQuickWindow* win = window();
     const bool useRhi = (win != nullptr && win->rhi() != nullptr);
+    const bool canUseNv12Rhi =
+        useRhi && win->rhi()->isTextureFormatSupported(QRhiTexture::R8) &&
+        win->rhi()->isTextureFormatSupported(QRhiTexture::RG8);
 
-    if (useRhi && frame->format == VideoFrameFormat::Nv12 && !frame->plane0.empty() &&
+    if (canUseNv12Rhi && frame->format == VideoFrameFormat::Nv12 && !frame->plane0.empty() &&
         !frame->plane1.empty()) {
         if (root->nv12Node == nullptr) {
             root->nv12Node = new VideoNv12RhiNode();
@@ -857,6 +860,7 @@ QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
         root->nv12Node->setQuadRect(targetRect, frame->displayRotationDeg);
         root->nv12Node->syncMaterial(root->nv12Node->texY.get(), root->nv12Node->texUV.get(),
                                      m_grayscale, frame->colorMatrix, frame->colorFullRange,
+                                     frame->hdrTransfer, frame->colorPrimaries,
                                      /*forceDirty=*/true);
         root->setActiveChild(root->nv12Node);
         return root;

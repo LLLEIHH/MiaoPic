@@ -4,11 +4,16 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QQuickGraphicsDevice>
+#include <QQuickRenderControl>
+#include <QQuickRenderTarget>
+#include <QQuickWindow>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
+#include <rhi/qrhi.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -290,6 +295,192 @@ private slots:
         player.prepareForSwitch();
         coordinator.teardown();
         qunsetenv("MIAOPIC_LIBRARY_DB");
+    }
+
+    void nv12ShaderBindsBothPlanesAndDecodesTrueColors() {
+        const QString ffmpeg = findFfmpegExecutable();
+        if (ffmpeg.isEmpty()) {
+            QSKIP("未找到 ffmpeg，跳过色彩验证测试");
+        }
+
+        const QString redMp4 = m_tmp.filePath(QStringLiteral("pure_red_bt709.mp4"));
+        {
+            QProcess proc;
+            proc.start(ffmpeg,
+                       {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
+                        QStringLiteral("-loglevel"), QStringLiteral("error"),
+                        QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+                        QStringLiteral("color=c=0xE62020:s=320x180:r=24:d=0.5"),
+                        QStringLiteral("-vf"),
+                        QStringLiteral("scale=in_range=full:out_color_matrix=bt709:out_range=tv"),
+                        QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"),
+                        QStringLiteral("yuv420p"), QStringLiteral("-colorspace"),
+                        QStringLiteral("bt709"), QStringLiteral("-color_primaries"),
+                        QStringLiteral("bt709"), QStringLiteral("-color_trc"),
+                        QStringLiteral("bt709"), QStringLiteral("-color_range"),
+                        QStringLiteral("tv"), redMp4});
+            QVERIFY2(proc.waitForFinished(30000) && proc.exitCode() == 0,
+                     qPrintable(QString::fromUtf8(proc.readAllStandardError())));
+        }
+
+        const QString blueMp4 = m_tmp.filePath(QStringLiteral("pure_blue_pc_bt601.mp4"));
+        {
+            QProcess proc;
+            proc.start(ffmpeg,
+                       {QStringLiteral("-y"), QStringLiteral("-hide_banner"),
+                        QStringLiteral("-loglevel"), QStringLiteral("error"),
+                        QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
+                        QStringLiteral("color=c=0x2040E6:s=320x180:r=24:d=0.5"),
+                        QStringLiteral("-vf"),
+                        QStringLiteral("scale=in_range=full:out_color_matrix=bt470bg:out_range=pc"),
+                        QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"),
+                        QStringLiteral("yuvj420p"), QStringLiteral("-colorspace"),
+                        QStringLiteral("bt470bg"), QStringLiteral("-color_range"),
+                        QStringLiteral("pc"), blueMp4});
+            QVERIFY2(proc.waitForFinished(30000) && proc.exitCode() == 0,
+                     qPrintable(QString::fromUtf8(proc.readAllStandardError())));
+        }
+
+        // 1. 真实 D3D11 RHI 离屏渲染管线端到端验证：校验 video_nv12.frag 双平面采样 (binding=1 Y + binding=2 UV)
+#if defined(Q_OS_WIN)
+        {
+            QRhiD3D11InitParams rhiParams;
+            std::unique_ptr<QRhi> rhi(QRhi::create(QRhi::D3D11, &rhiParams));
+            QVERIFY2(rhi != nullptr, "应能创建 D3D11 RHI 以执行 GPU 着色器色彩回归测试");
+
+            const QSize kSize(320, 180);
+            std::unique_ptr<QRhiTexture> colorTex(rhi->newTexture(
+                QRhiTexture::RGBA8, kSize, 1,
+                QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource));
+            QVERIFY(colorTex && colorTex->create());
+            std::unique_ptr<QRhiTextureRenderTarget> rt(
+                rhi->newTextureRenderTarget(QRhiTextureRenderTargetDescription(colorTex.get())));
+            std::unique_ptr<QRhiRenderPassDescriptor> rp(rt->newCompatibleRenderPassDescriptor());
+            rt->setRenderPassDescriptor(rp.get());
+            QVERIFY(rt->create());
+
+            QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
+            QQuickRenderControl rc;
+            QQuickWindow win(&rc);
+            win.setGraphicsDevice(QQuickGraphicsDevice::fromRhi(rhi.get()));
+            win.setRenderTarget(QQuickRenderTarget::fromRhiRenderTarget(rt.get()));
+            win.resize(kSize);
+            win.setColor(Qt::black);
+            if (rc.initialize()) {
+                miaopic::VideoPlayerItem player(win.contentItem());
+                player.setWidth(kSize.width());
+                player.setHeight(kSize.height());
+                player.setAutoPlay(false);
+                player.setMuted(true);
+                player.setActive(true);
+
+                auto renderAndSampleCenter = [&](const QString& path) -> QColor {
+                    player.setSourcePath(path);
+                    QElapsedTimer timer;
+                    timer.start();
+                    while (!player.hasFrame() && timer.elapsed() < 5000) {
+                        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    }
+                    if (!player.hasFrame()) return {};
+                    // 连续渲染两帧确保首帧纹理创建与上传全部完成
+                    QByteArray pixels;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        rc.beginFrame();
+                        rc.polishItems();
+                        rc.sync();
+                        rc.render();
+                        QRhiReadbackResult rb;
+                        bool done = false;
+                        rb.completed = [&]() { done = true; };
+                        auto* u = rhi->nextResourceUpdateBatch();
+                        u->readBackTexture(QRhiReadbackDescription(colorTex.get()), &rb);
+                        rc.commandBuffer()->resourceUpdate(u);
+                        rc.endFrame();
+                        rhi->finish();
+                        if (done && rb.data.size() >= kSize.width() * kSize.height() * 4) {
+                            pixels = rb.data;
+                        }
+                    }
+                    if (pixels.size() < kSize.width() * kSize.height() * 4) return {};
+                    const int cx = kSize.width() / 2;
+                    const int cy = kSize.height() / 2;
+                    const int off = (cy * kSize.width() + cx) * 4;
+                    const auto* p = reinterpret_cast<const uint8_t*>(pixels.constData());
+                    return QColor(p[off], p[off + 1], p[off + 2], p[off + 3]);
+                };
+
+                const QColor gpuRed = renderAndSampleCenter(redMp4);
+                QVERIFY2(gpuRed.isValid() && gpuRed.red() >= 200 && gpuRed.green() <= 60 &&
+                             gpuRed.blue() <= 60,
+                         qPrintable(QStringLiteral("GPU NV12 pure red rendered wrong RGB=(%1,%2,%3)")
+                                        .arg(gpuRed.red())
+                                        .arg(gpuRed.green())
+                                        .arg(gpuRed.blue())));
+
+                const QColor gpuBlue = renderAndSampleCenter(blueMp4);
+                QVERIFY2(
+                    gpuBlue.isValid() && gpuBlue.red() <= 60 && gpuBlue.green() <= 90 &&
+                        gpuBlue.blue() >= 200,
+                    qPrintable(
+                        QStringLiteral("GPU NV12 full-range blue rendered wrong RGB=(%1,%2,%3)")
+                            .arg(gpuBlue.red())
+                            .arg(gpuBlue.green())
+                            .arg(gpuBlue.blue())));
+
+                // 同步校验 CPU 截帧（grabCurrentFrameImage）色彩一致
+                const QImage cpuBlue = player.grabCurrentFrameImage(false, false, 0);
+                QVERIFY(!cpuBlue.isNull());
+                const QColor cpuBluePx =
+                    cpuBlue.pixelColor(cpuBlue.width() / 2, cpuBlue.height() / 2);
+                QVERIFY2(cpuBluePx.red() <= 60 && cpuBluePx.green() <= 90 &&
+                             cpuBluePx.blue() >= 200,
+                         qPrintable(QStringLiteral("CPU blue RGB=(%1,%2,%3)")
+                                        .arg(cpuBluePx.red())
+                                        .arg(cpuBluePx.green())
+                                        .arg(cpuBluePx.blue())));
+
+                player.prepareForSwitch();
+                player.setParentItem(nullptr);
+                rc.invalidate();
+            } else {
+                // 非默认图形后端（如 QT_QPA_PLATFORM=offscreen 强制 software）回退到 CPU 截帧色彩校验
+                miaopic::VideoPlayerItem player;
+                player.setAutoPlay(false);
+                player.setMuted(true);
+                player.setActive(true);
+                player.setSourcePath(blueMp4);
+                QTRY_VERIFY_WITH_TIMEOUT(player.hasFrame(), 5000);
+                const QImage cpuBlue = player.grabCurrentFrameImage(false, false, 0);
+                QVERIFY(!cpuBlue.isNull());
+                const QColor cpuBluePx =
+                    cpuBlue.pixelColor(cpuBlue.width() / 2, cpuBlue.height() / 2);
+                QVERIFY2(cpuBluePx.red() <= 60 && cpuBluePx.green() <= 90 &&
+                             cpuBluePx.blue() >= 200,
+                         qPrintable(QStringLiteral("CPU blue RGB=(%1,%2,%3)")
+                                        .arg(cpuBluePx.red())
+                                        .arg(cpuBluePx.green())
+                                        .arg(cpuBluePx.blue())));
+                player.prepareForSwitch();
+            }
+        }
+#endif
+
+        // 2. 校验抽帧 API 缩略图与 CPU 截帧颜色一致
+        const QByteArray redUtf8 = QDir::toNativeSeparators(redMp4).toUtf8();
+        uint8_t* rgba = nullptr;
+        uint32_t outW = 0, outH = 0;
+        size_t outLen = 0;
+        QCOMPARE(miaopic_video_extract_frame_rgba(redUtf8.constData(), 0, 0, nullptr, &rgba, &outW,
+                                                  &outH, &outLen),
+                 0);
+        QVERIFY(rgba != nullptr && outW == 320 && outH == 180);
+        const size_t midOff = (static_cast<size_t>(outH / 2) * outW + (outW / 2)) * 4;
+        QVERIFY2(rgba[midOff] >= 200 && rgba[midOff + 1] <= 60 && rgba[midOff + 2] <= 60,
+                 qPrintable(QStringLiteral("unexpected thumb red RGB=(%1,%2,%3)")
+                                .arg(rgba[midOff])
+                                .arg(rgba[midOff + 1])
+                                .arg(rgba[midOff + 2])));
+        miaopic_video_free_buffer(rgba);
     }
 
 private:

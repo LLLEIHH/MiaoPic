@@ -36,12 +36,20 @@ public:
     void setFullRange(bool fullRange) noexcept { m_fullRange = fullRange; }
     [[nodiscard]] bool fullRange() const noexcept { return m_fullRange; }
 
+    void setHdrTransfer(uint8_t transfer) noexcept { m_hdrTransfer = transfer; }
+    [[nodiscard]] uint8_t hdrTransfer() const noexcept { return m_hdrTransfer; }
+
+    void setColorPrimaries(uint8_t primaries) noexcept { m_colorPrimaries = primaries; }
+    [[nodiscard]] uint8_t colorPrimaries() const noexcept { return m_colorPrimaries; }
+
 private:
     QSGTexture* m_texY = nullptr;
     QSGTexture* m_texUV = nullptr;
     bool m_grayscale = false;
     uint8_t m_colorMatrix = 0;
     bool m_fullRange = false;
+    uint8_t m_hdrTransfer = 0;
+    uint8_t m_colorPrimaries = 0;
 };
 
 /// 支持容器 0°/90°/180°/270° 零拷贝 UV 旋正的 NV12 视频四边形节点。
@@ -98,15 +106,20 @@ public:
     }
 
     void syncMaterial(QSGTexture* texY, QSGTexture* texUV, bool grayscale, uint8_t colorMatrix,
-                      bool fullRange, bool forceDirty = false) {
+                      bool fullRange, uint8_t hdrTransfer = 0, uint8_t colorPrimaries = 0,
+                      bool forceDirty = false) {
         const bool changed = forceDirty || m_material.texY() != texY ||
                              m_material.texUV() != texUV || m_material.grayscale() != grayscale ||
                              m_material.colorMatrix() != colorMatrix ||
-                             m_material.fullRange() != fullRange;
+                             m_material.fullRange() != fullRange ||
+                             m_material.hdrTransfer() != hdrTransfer ||
+                             m_material.colorPrimaries() != colorPrimaries;
         m_material.setTextures(texY, texUV);
         m_material.setGrayscale(grayscale);
         m_material.setColorMatrix(colorMatrix);
         m_material.setFullRange(fullRange);
+        m_material.setHdrTransfer(hdrTransfer);
+        m_material.setColorPrimaries(colorPrimaries);
         if (changed) markDirty(QSGNode::DirtyMaterial);
     }
 

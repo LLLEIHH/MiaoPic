@@ -82,6 +82,30 @@ bool pixFmtHasAlpha(AVPixelFormat fmt) noexcept {
     return desc != nullptr && (desc->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
 }
 
+bool pixFmtIsRgb(AVPixelFormat fmt) noexcept {
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
+    return desc != nullptr && (desc->flags & AV_PIX_FMT_FLAG_RGB) != 0;
+}
+
+AVPixelFormat normalizeDeprecatedYuvj(AVPixelFormat fmt) noexcept {
+    switch (fmt) {
+        case AV_PIX_FMT_YUVJ420P: return AV_PIX_FMT_YUV420P;
+        case AV_PIX_FMT_YUVJ422P: return AV_PIX_FMT_YUV422P;
+        case AV_PIX_FMT_YUVJ444P: return AV_PIX_FMT_YUV444P;
+        case AV_PIX_FMT_YUVJ440P: return AV_PIX_FMT_YUV440P;
+        case AV_PIX_FMT_YUVJ411P: return AV_PIX_FMT_YUV411P;
+        default: return fmt;
+    }
+}
+
+bool resolveColorFullRange(AVPixelFormat fmt, AVColorRange frameRange,
+                           AVColorRange streamRange) noexcept {
+    if (frameRange == AVCOL_RANGE_JPEG) return true;
+    if (frameRange == AVCOL_RANGE_MPEG) return false;
+    if (normalizeDeprecatedYuvj(fmt) != fmt) return true;
+    return streamRange == AVCOL_RANGE_JPEG;
+}
+
 uint8_t classifyColorMatrix(AVColorSpace cs, int width, int height) noexcept {
     switch (cs) {
         case AVCOL_SPC_BT470BG:
@@ -96,6 +120,143 @@ uint8_t classifyColorMatrix(AVColorSpace cs, int width, int height) noexcept {
         default:
             return (width < 1280 && height < 720) ? MIAOPIC_VIDEO_MATRIX_BT601
                                                   : MIAOPIC_VIDEO_MATRIX_BT709;
+    }
+}
+
+uint8_t resolveColorMatrix(AVColorSpace frameCs, AVColorSpace streamCs, int width,
+                           int height) noexcept {
+    if (frameCs != AVCOL_SPC_UNSPECIFIED && frameCs != AVCOL_SPC_RESERVED) {
+        return classifyColorMatrix(frameCs, width, height);
+    }
+    if (streamCs != AVCOL_SPC_UNSPECIFIED && streamCs != AVCOL_SPC_RESERVED) {
+        return classifyColorMatrix(streamCs, width, height);
+    }
+    return classifyColorMatrix(AVCOL_SPC_UNSPECIFIED, width, height);
+}
+
+int swsCsFromColorMatrix(uint8_t colorMatrix) noexcept {
+    if (colorMatrix == MIAOPIC_VIDEO_MATRIX_BT601) return SWS_CS_ITU601;
+    if (colorMatrix == MIAOPIC_VIDEO_MATRIX_BT2020) return SWS_CS_BT2020;
+    return SWS_CS_ITU709;
+}
+
+uint8_t resolveHdrTransfer(AVColorTransferCharacteristic frameTrc,
+                           AVColorTransferCharacteristic streamTrc) noexcept {
+    const AVColorTransferCharacteristic trc =
+        (frameTrc != AVCOL_TRC_UNSPECIFIED && frameTrc != AVCOL_TRC_RESERVED) ? frameTrc
+                                                                              : streamTrc;
+    if (trc == AVCOL_TRC_SMPTE2084) return kVideoTransferPq;
+    if (trc == AVCOL_TRC_ARIB_STD_B67) return kVideoTransferHlg;
+    return kVideoTransferSdr;
+}
+
+uint8_t resolveColorPrimaries(AVColorPrimaries framePri,
+                              AVColorPrimaries streamPri) noexcept {
+    const AVColorPrimaries pri =
+        (framePri != AVCOL_PRI_UNSPECIFIED && framePri != AVCOL_PRI_RESERVED) ? framePri
+                                                                              : streamPri;
+    if (pri == AVCOL_PRI_BT2020) return kVideoPrimariesBt2020;
+    if (pri == AVCOL_PRI_SMPTE432 || pri == AVCOL_PRI_SMPTE431) return kVideoPrimariesDisplayP3;
+    return kVideoPrimariesBt709;
+}
+
+void applyHdrToneMapRgba8InPlace(std::vector<uint8_t>& rgba, uint8_t hdrTransfer,
+                                 uint8_t colorPrimaries) noexcept {
+    if (hdrTransfer == kVideoTransferSdr && colorPrimaries == kVideoPrimariesBt709) {
+        return;
+    }
+
+    auto srgbToLin = [](float c) noexcept -> float {
+        return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    };
+    auto linToSrgb = [](float c) noexcept -> float {
+        c = std::clamp(c, 0.0f, 1.0f);
+        return (c <= 0.0031308f) ? (c * 12.92f)
+                                 : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+    };
+    auto pqToLin = [](float e) noexcept -> float {
+        constexpr float m1 = 0.1593017578125f;
+        constexpr float m2 = 78.84375f;
+        constexpr float c1 = 0.8359375f;
+        constexpr float c2 = 18.8515625f;
+        constexpr float c3 = 18.6875f;
+        const float p = std::pow(std::clamp(e, 0.0f, 1.0f), 1.0f / m2);
+        const float num = std::max(p - c1, 0.0f);
+        const float den = std::max(c2 - c3 * p, 1e-6f);
+        return std::pow(num / den, 1.0f / m1) * (10000.0f / 203.0f);
+    };
+    auto hlgInvOetf = [](float e) noexcept -> float {
+        constexpr float a = 0.17883277f;
+        constexpr float b = 0.28466892f;
+        constexpr float c = 0.55991073f;
+        const float x = std::clamp(e, 0.0f, 1.0f);
+        return (x <= 0.5f) ? ((x * x) / 3.0f) : ((std::exp((x - c) / a) + b) / 12.0f);
+    };
+
+    const size_t n = rgba.size() & ~size_t(3);
+    for (size_t i = 0; i < n; i += 4) {
+        float r = static_cast<float>(rgba[i]) / 255.0f;
+        float g = static_cast<float>(rgba[i + 1]) / 255.0f;
+        float b = static_cast<float>(rgba[i + 2]) / 255.0f;
+
+        if (hdrTransfer == kVideoTransferPq) {
+            r = pqToLin(r);
+            g = pqToLin(g);
+            b = pqToLin(b);
+        } else if (hdrTransfer == kVideoTransferHlg) {
+            const float er = hlgInvOetf(r);
+            const float eg = hlgInvOetf(g);
+            const float eb = hlgInvOetf(b);
+            const float ys = (colorPrimaries == kVideoPrimariesBt2020)
+                                 ? (0.2627f * er + 0.6780f * eg + 0.0593f * eb)
+                                 : (0.2126f * er + 0.7152f * eg + 0.0722f * eb);
+            const float gain = std::pow(std::max(ys, 1e-6f), 0.2f) * (1000.0f / 203.0f);
+            r = er * gain;
+            g = eg * gain;
+            b = eb * gain;
+        } else {
+            r = srgbToLin(r);
+            g = srgbToLin(g);
+            b = srgbToLin(b);
+        }
+
+        float r709 = r, g709 = g, b709 = b;
+        if (colorPrimaries == kVideoPrimariesBt2020) {
+            r709 = 1.660491f * r - 0.587641f * g - 0.072850f * b;
+            g709 = -0.124550f * r + 1.132900f * g - 0.008349f * b;
+            b709 = -0.018151f * r - 0.100579f * g + 1.118730f * b;
+        } else if (colorPrimaries == kVideoPrimariesDisplayP3) {
+            r709 = 1.224940f * r - 0.224940f * g;
+            g709 = -0.042057f * r + 1.042057f * g;
+            b709 = -0.019638f * r - 0.078636f * g + 1.098274f * b;
+        }
+
+        r709 = std::max(r709, 0.0f);
+        g709 = std::max(g709, 0.0f);
+        b709 = std::max(b709, 0.0f);
+
+        if (hdrTransfer != kVideoTransferSdr) {
+            const float lum = 0.2126f * r709 + 0.7152f * g709 + 0.0722f * b709;
+            if (lum > 0.75f) {
+                const float t = lum - 0.75f;
+                const float mappedLum = 0.75f + 0.25f * (t / (t + 0.25f));
+                const float scale = mappedLum / std::max(lum, 1e-6f);
+                r709 *= scale;
+                g709 *= scale;
+                b709 *= scale;
+                const float maxC = std::max({r709, g709, b709});
+                if (maxC > 1.0f) {
+                    const float desat = std::clamp((maxC - 1.0f) / std::max(maxC, 1e-6f), 0.0f, 1.0f);
+                    r709 = r709 + (mappedLum - r709) * desat;
+                    g709 = g709 + (mappedLum - g709) * desat;
+                    b709 = b709 + (mappedLum - b709) * desat;
+                }
+            }
+        }
+
+        rgba[i] = static_cast<uint8_t>(std::lround(linToSrgb(r709) * 255.0f));
+        rgba[i + 1] = static_cast<uint8_t>(std::lround(linToSrgb(g709) * 255.0f));
+        rgba[i + 2] = static_cast<uint8_t>(std::lround(linToSrgb(b709) * 255.0f));
     }
 }
 
@@ -151,7 +312,8 @@ bool fillProbeInfoFromFormat(AVFormatContext* fmtCtx, int videoIdx, int audioIdx
 
     const auto pixFmt = static_cast<AVPixelFormat>(vpar->format);
     out->has_alpha = pixFmtHasAlpha(pixFmt) ? 1 : 0;
-    out->color_full_range = (vpar->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+    out->color_full_range =
+        resolveColorFullRange(pixFmt, vpar->color_range, AVCOL_RANGE_UNSPECIFIED) ? 1 : 0;
     out->color_matrix = classifyColorMatrix(vpar->color_space, vpar->width, vpar->height);
 
     copyTrunc(out->video_codec, sizeof(out->video_codec), avcodec_get_name(vpar->codec_id));
@@ -303,19 +465,25 @@ bool decodeSingleFrameToRgba(AVFormatContext* fmtCtx, AVCodecContext* decCtx, in
             scaledH = std::max<uint32_t>(1, static_cast<uint32_t>(std::llround(scaledH * ratio)));
         }
 
+        const auto rawFmt = static_cast<AVPixelFormat>(frame->format);
+        const AVPixelFormat normFmt = normalizeDeprecatedYuvj(rawFmt);
+        const AVCodecParameters* vpar = vst->codecpar;
+        const uint8_t colorMatrix = resolveColorMatrix(
+            frame->colorspace, vpar ? vpar->color_space : AVCOL_SPC_UNSPECIFIED, frame->width,
+            frame->height);
+        const bool fullRange = resolveColorFullRange(
+            rawFmt, frame->color_range, vpar ? vpar->color_range : AVCOL_RANGE_UNSPECIFIED);
+        const uint8_t hdrTransfer = resolveHdrTransfer(
+            frame->color_trc, vpar ? vpar->color_trc : AVCOL_TRC_UNSPECIFIED);
+        const uint8_t colorPrimaries = resolveColorPrimaries(
+            frame->color_primaries, vpar ? vpar->color_primaries : AVCOL_PRI_UNSPECIFIED);
+
         SwsContext* sws = sws_getContext(
-            frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
-            static_cast<int>(scaledW), static_cast<int>(scaledH), AV_PIX_FMT_RGBA,
-            SWS_BILINEAR, nullptr, nullptr, nullptr);
+            frame->width, frame->height, normFmt, static_cast<int>(scaledW),
+            static_cast<int>(scaledH), AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (sws != nullptr) {
-            const int cs = (frame->colorspace == AVCOL_SPC_BT470BG ||
-                            frame->colorspace == AVCOL_SPC_SMPTE170M)
-                               ? SWS_CS_ITU601
-                               : (frame->colorspace == AVCOL_SPC_BT2020_NCL ||
-                                  frame->colorspace == AVCOL_SPC_BT2020_CL)
-                                     ? SWS_CS_BT2020
-                                     : SWS_CS_ITU709;
-            const int srcRange = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+            const int cs = swsCsFromColorMatrix(colorMatrix);
+            const int srcRange = fullRange ? 1 : 0;
             const int* coeffs = sws_getCoefficients(cs);
             sws_setColorspaceDetails(sws, coeffs, srcRange, sws_getCoefficients(SWS_CS_ITU709), 1,
                                      0, 1 << 16, 1 << 16);
@@ -327,6 +495,7 @@ bool decodeSingleFrameToRgba(AVFormatContext* fmtCtx, AVCodecContext* decCtx, in
                                        dstLinesize);
             sws_freeContext(sws);
             if (hOut > 0) {
+                applyHdrToneMapRgba8InPlace(rawRgba, hdrTransfer, colorPrimaries);
                 rotateRgba8(rawRgba.data(), scaledW, scaledH, rotDeg, outRgba, outW, outH);
                 ok = !outRgba.empty();
             }
