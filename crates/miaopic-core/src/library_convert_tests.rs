@@ -774,7 +774,7 @@ fn inspect_handles_billfish_dot_bf_subdir_and_rejects_overlapping_output() {
     let broken_bf = tmp.path().join("Broken.billfish");
     fs::create_dir_all(broken_bf.join(".bf")).unwrap();
     let broken_err = inspect_external_library(&broken_bf).unwrap_err();
-    assert!(broken_err.to_string().contains("billfish.db"));
+    assert!(broken_err.to_string().contains("Billfish"));
 
     // 4. 拒绝把转换结果保存到源 Eagle 目录内部
     let eagle_dir = build_rich_eagle_library(tmp.path());

@@ -105,13 +105,13 @@ Rectangle {
     }
 
     readonly property string busyStatusText: {
-        if (sCard.busyStage === "verifying") return "正在校验 SHA-256 与插件清单…"
-        if (sCard.busyStage === "installing") return "正在原子安装插件…"
+        if (sCard.busyStage === "verifying") return "正在校验安装包…"
+        if (sCard.busyStage === "installing") return "正在安装插件…"
         const dl = sCard.formatBytes(PluginStoreController.downloadedBytes)
         const tot = sCard.formatBytes(PluginStoreController.totalBytes)
         if (dl.length > 0 && tot.length > 0) return "正在下载 · " + dl + " / " + tot
         if (dl.length > 0) return "正在下载 · " + dl
-        return "正在连接 LLLEIHH/MiaoPic-Plugins…"
+        return "正在连接插件商店…"
     }
 
     onIsThisBusyChanged: {
@@ -518,7 +518,7 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: sCard.pPerms.length > 0
                 spacing: 6
-                MText { text: "声明权限"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                MText { text: "所需权限"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                 Flow {
                     Layout.fillWidth: true
                     spacing: 4

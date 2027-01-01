@@ -695,9 +695,9 @@ MGlassSplitModal {
                             Layout.fillWidth: true
                             horizontalAlignment: Qt.AlignHCenter
                             text: {
-                                if (PluginStoreController.loading) return "正在拉取插件商店目录…"
+                                if (PluginStoreController.loading) return "正在加载插件商店…"
                                 if (PluginStoreController.errorMessage.length > 0) return "无法加载插件商店"
-                                if (modalRoot.searchQuery.trim().length > 0 || modalRoot.activeCategory !== "all") return "未找到匹配的商店插件"
+                                if (modalRoot.searchQuery.trim().length > 0 || modalRoot.activeCategory !== "all") return "未找到匹配的插件"
                                 return "插件商店暂无可用插件"
                             }
                             color: Theme.textEmphasis
@@ -709,10 +709,10 @@ MGlassSplitModal {
                             Layout.fillWidth: true
                             horizontalAlignment: Qt.AlignHCenter
                             text: {
-                                if (PluginStoreController.loading) return "来源：" + PluginStoreController.repoSlug + "（自动匹配当前更新源）"
+                                if (PluginStoreController.loading) return "正在获取可用插件列表，请稍候"
                                 if (PluginStoreController.errorMessage.length > 0) return PluginStoreController.errorMessage
-                                if (modalRoot.searchQuery.trim().length > 0 || modalRoot.activeCategory !== "all") return "尝试清空搜索词或切换分类查看全部官方商店插件"
-                                return "所有商店插件仅从 " + PluginStoreController.repoSlug + " 下载并强校验 SHA-256"
+                                if (modalRoot.searchQuery.trim().length > 0 || modalRoot.activeCategory !== "all") return "可清空搜索词或切换分类查看其他插件"
+                                return "所有插件均来自官方商店并自动校验安全性"
                             }
                             color: Theme.textMuted
                             fontSize: Theme.fontSizeXs

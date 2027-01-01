@@ -3,7 +3,7 @@
   "id": "miaopic.library-converter",
   "name": "素材库转换器",
   "version": "1.1.0",
-  "description": "将 Eagle 与 Billfish 素材库一键转换为 MiaoPic 托管库或索引库，完整保留全部文件夹层级、文件夹颜色、多级标签、评分、备注、来源链接、主色调色卡以及一图多文件夹引用关系。",
+  "description": "一键将 Eagle 或 Billfish 素材库转为 MiaoPic 托管库或索引库，保留文件夹、标签、评分、备注、颜色和来源链接。",
   "author": "MiaoPic 官方",
   "license": "GPL-3.0",
   "apiVersion": "1.0",
@@ -24,7 +24,7 @@
       {
         "id": "convert-library",
         "title": "转换外部素材库",
-        "description": "按步骤选择源素材库（Eagle .library 或 Billfish 素材库）、转换类型（托管库 / 索引库）与保存路径，保留全部层级、颜色、标签与元数据",
+        "description": "支持 Eagle 与 Billfish 素材库，转换过程不会修改原库文件",
         "icon": "import",
         "placements": [
           "commandPalette"
@@ -34,16 +34,16 @@
         "inputs": [
           {
             "key": "sourceLibraryDir",
-            "title": "1. 选择要转换的素材库",
-            "description": "请选择 Eagle 素材库（*.library，含 metadata.json 与 images 目录）或 Billfish 素材库目录（含 .bf/billfish.db）",
+            "title": "1. 原素材库",
+            "description": "选择 Eagle（.library）或 Billfish 素材库所在文件夹",
             "type": "folder",
             "default": "",
             "required": true
           },
           {
             "key": "targetKind",
-            "title": "2. 选择转换类型",
-            "description": "两种模式均完整保留原库所有文件夹层级，以及同一张图片被多个文件夹引用的关系",
+            "title": "2. 保存方式",
+            "description": "两种方式都会保留原有文件夹结构、标签、评分和备注",
             "type": "select",
             "default": "managed",
             "options": [
@@ -51,15 +51,15 @@
               "indexed"
             ],
             "optionLabels": {
-              "managed": "托管库（集中存储在 images 目录，适合跨端同步与单库归档）",
-              "indexed": "索引库（按原层级生成真实磁盘文件夹，一图单份存储并保留全部多文件夹引用）"
+              "managed": "托管库（集中管理，适合整理归档与多端同步）",
+              "indexed": "索引库（按原结构生成本地文件夹，方便直接浏览）"
             },
             "required": true
           },
           {
             "key": "outputParentDir",
-            "title": "3. 选择保存路径",
-            "description": "请选择保存目录（将自动以素材库名称创建独立子文件夹，不会覆盖已有素材库）",
+            "title": "3. 保存位置",
+            "description": "会自动新建独立文件夹存放，不会覆盖已有文件",
             "type": "folder",
             "default": "",
             "required": true
@@ -67,14 +67,14 @@
           {
             "key": "libraryName",
             "title": "新素材库名称（可选）",
-            "description": "留空则自动沿用原素材库名称",
+            "description": "留空则沿用原名称",
             "type": "string",
             "default": ""
           },
           {
             "key": "openAfterConvert",
-            "title": "转换完成后立即打开新素材库",
-            "description": "关闭此项则仅保存到磁盘，保持当前素材库不变",
+            "title": "转换后立即打开",
+            "description": "关闭后仅保存，不切换当前素材库",
             "type": "boolean",
             "default": true
           }

@@ -185,7 +185,7 @@ pub fn parse_billfish_colors_v2(raw: &str) -> Vec<EaglePalette> {
 pub fn inspect_billfish_library(source_dir: &Path) -> MiaoResult<BillfishInspection> {
     let (library_root, db_path) = resolve_billfish_library(source_dir).ok_or_else(|| {
         MiaoError::InvalidArgs(format!(
-            "检测到 Billfish 目录特征，但未在 {} 下找到 .bf/billfish.db 数据库文件",
+            "未找到 Billfish 素材库数据，请确认选择的是正确的 Billfish 素材库文件夹：{}",
             source_dir.display()
         ))
     })?;
@@ -231,7 +231,7 @@ pub fn inspect_billfish_library(source_dir: &Path) -> MiaoResult<BillfishInspect
 pub fn load_billfish_library(source_dir: &Path) -> MiaoResult<BillfishLibraryData> {
     let (library_root, db_path) = resolve_billfish_library(source_dir).ok_or_else(|| {
         MiaoError::InvalidArgs(format!(
-            "未在 {} 下找到有效的 Billfish 数据库 (.bf/billfish.db)",
+            "未找到有效的 Billfish 素材库数据：{}",
             source_dir.display()
         ))
     })?;
@@ -410,16 +410,14 @@ fn open_billfish_db_readonly(db_path: &Path) -> MiaoResult<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(&uri, uri_flags).map_err(|e| {
         MiaoError::DecodeFailed(format!(
-            "无法只读打开 Billfish 数据库 {}：{e}",
-            db_path.display()
+            "无法读取 Billfish 素材库，请检查访问权限或稍后重试：{e}"
         ))
     })?;
     let _ = conn.execute_batch("PRAGMA query_only = ON;");
     conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| r.get::<_, i64>(0))
         .map_err(|e| {
             MiaoError::DecodeFailed(format!(
-                "读取 Billfish 数据库 {} 失败（文件可能不是有效的 SQLite 库或正被占用）：{e}",
-                db_path.display()
+                "读取 Billfish 素材库失败，请先关闭 Billfish 后再试：{e}"
             ))
         })?;
     Ok(conn)
@@ -444,12 +442,11 @@ fn build_sqlite_ro_immutable_uri(path: &Path) -> String {
     }
 }
 
-fn validate_core_tables(conn: &Connection, db_path: &Path) -> MiaoResult<()> {
+fn validate_core_tables(conn: &Connection, _db_path: &Path) -> MiaoResult<()> {
     if !table_exists(conn, "bf_file") || !table_exists(conn, "bf_folder") {
-        return Err(MiaoError::InvalidArgs(format!(
-            "{} 缺少 bf_file 或 bf_folder 表，不是有效的 Billfish 数据库",
-            db_path.display()
-        )));
+        return Err(MiaoError::InvalidArgs(
+            "所选文件夹不是有效的 Billfish 素材库，请确认后重试".into(),
+        ));
     }
     Ok(())
 }

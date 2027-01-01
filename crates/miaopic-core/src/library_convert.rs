@@ -153,7 +153,7 @@ pub type ConvertProgressFn<'a> = &'a dyn Fn(Option<f64>, String);
 pub fn inspect_external_library(source_dir: &Path) -> MiaoResult<ExternalLibraryInspection> {
     if !source_dir.is_dir() {
         return Err(MiaoError::AssetNotFound(format!(
-            "所选素材库目录不存在：{}",
+            "所选素材库文件夹不存在：{}",
             source_dir.display()
         )));
     }
@@ -170,7 +170,7 @@ pub fn inspect_external_library(source_dir: &Path) -> MiaoResult<ExternalLibrary
             estimated_item_count: info_dirs.len(),
             app_version,
             message: format!(
-                "已识别 Eagle 素材库：{} 个文件夹，约 {} 项素材",
+                "已识别 Eagle 素材库：{} 个文件夹，{} 项素材",
                 folders.len(),
                 info_dirs.len()
             ),
@@ -181,7 +181,7 @@ pub fn inspect_external_library(source_dir: &Path) -> MiaoResult<ExternalLibrary
     if looks_like_billfish_dir(source_dir) {
         let info = inspect_billfish_library(source_dir)?;
         let recycle_note = if info.recycled_item_count > 0 {
-            format!("（另含 {} 项回收站素材默认跳过）", info.recycled_item_count)
+            format!("（已自动跳过 {} 项回收站内容）", info.recycled_item_count)
         } else {
             String::new()
         };
@@ -193,14 +193,14 @@ pub fn inspect_external_library(source_dir: &Path) -> MiaoResult<ExternalLibrary
             estimated_item_count: info.active_item_count,
             app_version: info.app_version,
             message: format!(
-                "已识别 Billfish 素材库：{} 个文件夹，约 {} 项素材{}",
+                "已识别 Billfish 素材库：{} 个文件夹，{} 项素材{}",
                 info.folder_count, info.active_item_count, recycle_note
             ),
         });
     }
 
     Err(MiaoError::InvalidArgs(format!(
-        "无法识别所选目录为 Eagle 或 Billfish 素材库（{} 下未找到 Eagle 的 metadata.json + images 目录，也未找到 Billfish 的 .bf/billfish.db）",
+        "无法识别所选文件夹（{}），请选择正确的 Eagle 或 Billfish 素材库文件夹",
         source_dir.display()
     )))
 }
@@ -228,7 +228,7 @@ pub fn convert_external_library(
     let library_name = indexed_fs::sanitize_name_component(raw_name, "转换素材库");
 
     if opts.output_parent_dir.as_os_str().is_empty() {
-        return Err(MiaoError::InvalidArgs("请先选择转换后的素材库保存路径".into()));
+        return Err(MiaoError::InvalidArgs("请先选择保存位置".into()));
     }
 
     // 若用户直接选择了 Billfish 的 .bf 目录，重叠校验以真实素材库根目录为准
@@ -358,7 +358,7 @@ fn resolve_safe_output_dir(
 
     if paths_overlap(source_dir, &chosen) {
         return Err(MiaoError::InvalidArgs(
-            "保存路径不能与源素材库相同，也不能位于源素材库目录内部或包含源素材库".into(),
+            "保存位置不能与原素材库相同，也不能放在原素材库内部".into(),
         ));
     }
 
@@ -367,7 +367,7 @@ fn resolve_safe_output_dir(
 
 fn check_cancelled(cancel: Option<&AtomicBool>) -> MiaoResult<()> {
     if cancel.is_some_and(|t| t.load(Ordering::Relaxed)) {
-        return Err(MiaoError::Cancelled("已中止素材库转换".into()));
+        return Err(MiaoError::Cancelled("已取消素材库转换".into()));
     }
     Ok(())
 }
@@ -529,7 +529,7 @@ fn convert_eagle_library(
     progress: Option<ConvertProgressFn<'_>>,
     started: Instant,
 ) -> MiaoResult<LibraryConvertOutcome> {
-    report_progress(progress, Some(2.0), "正在解析 Eagle 目录结构与素材清单...");
+    report_progress(progress, Some(2.0), "正在读取 Eagle 素材库...");
     let (folders, _app_version, info_dirs) = parse_root_and_list_info_dirs(eagle_dir)?;
     let total_items = info_dirs.len();
     check_cancelled(cancel)?;
@@ -568,7 +568,7 @@ fn convert_eagle_library(
         progress,
         Some(if total_items == 0 { 100.0 } else { 8.0 }),
         format!(
-            "已创建 {} 个文件夹层级，开始转换 {} 项素材...",
+            "已创建 {} 个文件夹，开始转换 {} 项素材...",
             outcome.folders_created, total_items
         ),
     );
@@ -646,18 +646,17 @@ fn convert_eagle_library(
             progress,
             Some(pct.min(98.0)),
             format!(
-                "正在转换为{}：{}/{}（已转换 {}，多文件夹引用 {}）",
+                "正在转换为{}：{}/{}（已完成 {}）",
                 target_kind.display_name(),
                 processed,
                 total_items,
-                outcome.assets_converted,
-                outcome.multi_folder_assets
+                outcome.assets_converted
             ),
         );
 
         if chunk_cancelled || cancel.is_some_and(|t| t.load(Ordering::Relaxed)) {
             let _ = db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            return Err(MiaoError::Cancelled("已中止素材库转换".into()));
+            return Err(MiaoError::Cancelled("已取消素材库转换".into()));
         }
     }
 
@@ -670,8 +669,8 @@ fn convert_eagle_library(
         progress,
         Some(100.0),
         format!(
-            "转换完成：{} 个文件夹、{} 项素材（{} 项多文件夹引用）",
-            outcome.folders_created, outcome.assets_converted, outcome.multi_folder_assets
+            "转换完成：{} 个文件夹、{} 项素材",
+            outcome.folders_created, outcome.assets_converted
         ),
     );
     Ok(outcome)
@@ -688,7 +687,7 @@ fn convert_billfish_library(
     progress: Option<ConvertProgressFn<'_>>,
     started: Instant,
 ) -> MiaoResult<LibraryConvertOutcome> {
-    report_progress(progress, Some(2.0), "正在只读解析 Billfish 数据库与目录结构...");
+    report_progress(progress, Some(2.0), "正在读取 Billfish 素材库...");
     let bf = load_billfish_library(billfish_dir)?;
     let total_items = bf.items.len();
     check_cancelled(cancel)?;
@@ -727,7 +726,7 @@ fn convert_billfish_library(
         progress,
         Some(if total_items == 0 { 100.0 } else { 8.0 }),
         format!(
-            "已创建 {} 个文件夹层级，开始转换 {} 项 Billfish 素材...",
+            "已创建 {} 个文件夹，开始转换 {} 项素材...",
             outcome.folders_created, total_items
         ),
     );
@@ -800,18 +799,17 @@ fn convert_billfish_library(
             progress,
             Some(pct.min(98.0)),
             format!(
-                "正在转换为{}：{}/{}（已转换 {}，标签 {}）",
+                "正在转换为{}：{}/{}（已完成 {}）",
                 target_kind.display_name(),
                 processed,
                 total_items,
-                outcome.assets_converted,
-                outcome.tags_created
+                outcome.assets_converted
             ),
         );
 
         if chunk_cancelled || cancel.is_some_and(|t| t.load(Ordering::Relaxed)) {
             let _ = db.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            return Err(MiaoError::Cancelled("已中止素材库转换".into()));
+            return Err(MiaoError::Cancelled("已取消素材库转换".into()));
         }
     }
 
@@ -824,8 +822,8 @@ fn convert_billfish_library(
         progress,
         Some(100.0),
         format!(
-            "转换完成：{} 个文件夹、{} 项素材、{} 个标签",
-            outcome.folders_created, outcome.assets_converted, outcome.tags_created
+            "转换完成：{} 个文件夹、{} 项素材",
+            outcome.folders_created, outcome.assets_converted
         ),
     );
     Ok(outcome)

@@ -69,15 +69,13 @@ fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkE
     let include_deleted = opt_bool(&ctx.options, "includeDeleted", false);
 
     if source_dir.is_empty() {
-        return Err(SdkError::custom(
-            "请先选择要转换的源素材库目录（支持 Eagle *.library 或 Billfish 素材库目录）",
-        ));
+        return Err(SdkError::custom("请先选择要转换的 Eagle 或 Billfish 素材库文件夹"));
     }
     if output_parent_dir.is_empty() {
-        return Err(SdkError::custom("请先选择转换后的保存路径"));
+        return Err(SdkError::custom("请先选择保存位置"));
     }
 
-    ctx.host.report_progress(Some(1.0), "正在识别源素材库格式...");
+    ctx.host.report_progress(Some(1.0), "正在识别素材库...");
     let inspect: InspectResult = ctx.host.call_typed(
         "library.inspectExternal",
         json!({ "sourcePath": source_dir }),
@@ -85,7 +83,7 @@ fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkE
 
     if !inspect.supported {
         let msg = if inspect.message.is_empty() {
-            format!("当前版本暂不支持 {} 素材库转换", format_display_name(&inspect.format))
+            format!("暂不支持转换 {} 素材库", format_display_name(&inspect.format))
         } else {
             inspect.message
         };
@@ -99,7 +97,7 @@ fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkE
     ctx.host.report_progress(
         Some(3.0),
         format!(
-            "已识别 {} 素材库「{}」：{} 个文件夹，约 {} 项素材，开始转换...",
+            "已识别 {} 素材库「{}」（{} 个文件夹，{} 项素材），开始转换...",
             source_label, inspect.library_name, inspect.folder_count, inspect.estimated_item_count
         ),
     );
@@ -116,19 +114,12 @@ fn handle_convert_library(ctx: &mut ActionContext) -> Result<ActionOutcome, SdkE
 
     let report: ConvertResult = ctx.host.call_typed("library.convertExternal", params)?;
     let kind_label = if report.target_kind == "indexed" { "索引库" } else { "托管库" };
-    let multi_note = if report.multi_folder_assets > 0 {
-        format!("（含 {} 项多文件夹引用）", report.multi_folder_assets)
-    } else {
-        String::new()
-    };
     let summary = format!(
-        "已将 {} 素材库「{}」转换为 MiaoPic {}：{} 个文件夹、{} 项素材{} → {}",
-        format_display_name(&report.source_format),
-        report.library_name,
+        "已转为 MiaoPic {}「{}」：{} 个文件夹、{} 项素材，保存在 {}",
         kind_label,
+        report.library_name,
         report.folders_created,
         report.assets_converted,
-        multi_note,
         report.output_dir
     );
 

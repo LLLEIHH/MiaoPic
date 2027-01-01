@@ -456,7 +456,7 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: !pCard.isL3 && pCard.pPerms.length > 0
                 spacing: 6
-                MText { text: "声明权限"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                MText { text: "所需权限"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
                 Flow {
                     Layout.fillWidth: true
                     spacing: 4
