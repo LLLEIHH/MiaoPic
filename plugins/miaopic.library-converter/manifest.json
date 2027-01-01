@@ -7,7 +7,7 @@
   "author": "MiaoPic 官方",
   "license": "GPL-3.0",
   "apiVersion": "1.0",
-  "minAppVersion": ">=1.0.2",
+  "minAppVersion": ">=1.0.3",
   "runtime": "native",
   "main": "bin/miaopic-plugin-library-converter",
   "timeoutMs": 3600000,

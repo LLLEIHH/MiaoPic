@@ -37,7 +37,7 @@ int main(int argc, char* argv[]) {
     QGuiApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("MiaoPic"));
     app.setApplicationName(QStringLiteral("MiaoPicSmokeTest"));
-    app.setApplicationVersion(QStringLiteral("1.0.2"));
+    app.setApplicationVersion(QStringLiteral("1.0.3"));
 
     QQuickWindow::setTextRenderType(QQuickWindow::QtTextRendering);
 #ifdef Q_OS_WIN
@@ -434,7 +434,7 @@ int main(int argc, char* argv[]) {
                                                     QStringLiteral("updateSourceChips"));
                                                 if (verPill == nullptr ||
                                                     verPill->property("label").toString() !=
-                                                        QStringLiteral("v1.0.2") ||
+                                                        QStringLiteral("v1.0.3") ||
                                                     autoSw == nullptr || chkBtn == nullptr ||
                                                     srcChips == nullptr) {
                                                     qWarning()
