@@ -381,8 +381,14 @@ Item {
         if (!lightbox.useVideoPipeline || !videoStageItem.hasFrame) return
         if (videoStageItem.playing) videoStageItem.pause()
         const fn = lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
+        if (videoStageItem.promptAndSaveCurrentFrame(fn, lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg)) {
+            return
+        }
         const suggested = videoStageItem.suggestedFrameSaveUrl(fn, saveFrameDialog.currentFolder)
         if (suggested.toString().length > 0) {
+            const s = suggested.toString()
+            const slash = s.lastIndexOf("/")
+            if (slash > 8) saveFrameDialog.currentFolder = s.slice(0, slash)
             saveFrameDialog.selectedFile = suggested
         }
         saveFrameDialog.open()

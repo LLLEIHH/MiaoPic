@@ -13,6 +13,15 @@
 #include <QStandardPaths>
 #include <rhi/qrhi.h>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -625,6 +634,161 @@ QUrl VideoPlayerItem::suggestedFrameSaveUrl(const QString& videoFileName,
         baseDir = QDir::homePath();
     }
     return QUrl::fromLocalFile(QDir(baseDir).filePath(fileName));
+}
+
+bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bool mirrorX,
+                                                bool mirrorY, int userRotationDeg) {
+#ifdef Q_OS_WIN
+    std::shared_ptr<const DecodedVideoFrame> frame = m_engine ? m_engine->currentFrame() : nullptr;
+    if (!frame) {
+        std::lock_guard<std::mutex> lk(m_frameMu);
+        frame = m_latestFrame;
+    }
+    if (!frame) {
+        if (auto* shell = AppShellController::singletonSlot()) {
+            shell->showToast(QStringLiteral("视频尚未解码首帧，无法保存"), QStringLiteral("info"));
+        }
+        return true;
+    }
+
+    static QString s_lastSavedDir;
+    QString initialDir = s_lastSavedDir;
+    if (initialDir.isEmpty() || !QFileInfo(initialDir).isDir()) {
+        initialDir = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
+    }
+    if (initialDir.isEmpty() || !QFileInfo(initialDir).isDir()) {
+        initialDir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    }
+    if (initialDir.isEmpty() || !QFileInfo(initialDir).isDir()) {
+        initialDir = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    }
+    if (initialDir.isEmpty() || !QFileInfo(initialDir).isDir()) {
+        initialDir = QDir::homePath();
+    }
+
+    const QString bareFileName = suggestedFrameFileName(videoFileName);
+
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const bool needCoUninit = SUCCEEDED(coHr);
+
+    IFileSaveDialog* dlg = nullptr;
+    const HRESULT createHr =
+        CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
+    if (FAILED(createHr) || dlg == nullptr) {
+        if (needCoUninit) CoUninitialize();
+        return false;
+    }
+
+    dlg->SetTitle(L"\u4fdd\u5b58\u5f53\u524d\u89c6\u9891\u5e27");  // 保存当前视频帧
+
+    DWORD opts = 0;
+    if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        // 严格分离 SetFolder + SetFileName，并启用 FOS_NOTESTFILECREATE / 关闭 FOS_NOREADONLYRETURN，
+        // 避免 comdlg32 合成探针文件被安全软件或路径解析误拦截为“没有权限在此位置中保存文件”；
+        // 真实写盘由后续 TransferController::saveRawImageToFile 执行并精准上报系统错误。
+        opts |= FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR |
+                FOS_NOTESTFILECREATE;
+        opts &= ~FOS_NOREADONLYRETURN;
+        dlg->SetOptions(opts);
+    }
+
+    static const COMDLG_FILTERSPEC kPngFilters[] = {
+        {L"PNG \u56fe\u50cf (*.png)", L"*.png"},
+    };
+    dlg->SetFileTypes(1, kPngFilters);
+    dlg->SetFileTypeIndex(1);
+    dlg->SetDefaultExtension(L"png");
+
+    if (!initialDir.isEmpty()) {
+        const std::wstring nativeDir = QDir::toNativeSeparators(initialDir).toStdWString();
+        IShellItem* folderItem = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(nativeDir.c_str(), nullptr,
+                                                  IID_PPV_ARGS(&folderItem))) &&
+            folderItem != nullptr) {
+            dlg->SetFolder(folderItem);
+            folderItem->Release();
+        }
+    }
+
+    // Microsoft IFileDialog::SetFileName 规范：仅传纯文件名，严禁带盘符或目录分隔符
+    const std::wstring bareNameW = bareFileName.toStdWString();
+    dlg->SetFileName(bareNameW.c_str());
+
+    HWND ownerHwnd = nullptr;
+    if (QQuickWindow* win = window(); win != nullptr) {
+        ownerHwnd = reinterpret_cast<HWND>(win->winId());
+    }
+
+    QString chosenPath;
+    const HRESULT showHr = dlg->Show(ownerHwnd);
+    if (SUCCEEDED(showHr)) {
+        IShellItem* resultItem = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&resultItem)) && resultItem != nullptr) {
+            PWSTR pszPath = nullptr;
+            if (SUCCEEDED(resultItem->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) &&
+                pszPath != nullptr) {
+                chosenPath = QString::fromWCharArray(pszPath);
+                CoTaskMemFree(pszPath);
+            }
+            resultItem->Release();
+        }
+    }
+
+    dlg->Release();
+    if (needCoUninit) CoUninitialize();
+
+    if (chosenPath.trimmed().isEmpty()) {
+        return true;  // 用户取消
+    }
+
+    const QString cleanPath = AppPaths::toCleanLocalPath(chosenPath);
+    const QString savedDir = QFileInfo(cleanPath).absolutePath();
+    if (!savedDir.isEmpty() && QFileInfo(savedDir).isDir()) {
+        s_lastSavedDir = savedDir;
+    }
+
+    // 直接使用弹窗前锁定的 frame 快照执行异步编码与写盘
+    UiAsync::runOnPool(
+        nullptr, this,
+        [frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
+            std::vector<uint8_t> rgba;
+            uint32_t w = 0, h = 0;
+            if (!VideoDecoderEngine::convertFrameToRgba8(*frame, mirrorX, mirrorY, userRotationDeg,
+                                                         rgba, w, h) ||
+                rgba.empty() || w == 0 || h == 0) {
+                return {};
+            }
+            QImage img(static_cast<int>(w), static_cast<int>(h), QImage::Format_RGBA8888);
+            const size_t rowBytes = static_cast<size_t>(w) * 4u;
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(img.scanLine(static_cast<int>(y)),
+                            rgba.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
+            }
+            return img;
+        },
+        [this, cleanPath](QImage img) {
+            if (img.isNull()) {
+                if (auto* shell = AppShellController::singletonSlot()) {
+                    shell->showToast(QStringLiteral("保存当前帧失败"), QStringLiteral("error"));
+                }
+                emit captureCompleted(false, QStringLiteral("保存当前帧失败"));
+                return;
+            }
+            if (auto* tc = TransferController::singletonSlot()) {
+                tc->saveRawImageToFile(img, cleanPath);
+            } else {
+                img.save(cleanPath, "PNG");
+            }
+            emit captureCompleted(true, cleanPath);
+        });
+    return true;
+#else
+    Q_UNUSED(videoFileName);
+    Q_UNUSED(mirrorX);
+    Q_UNUSED(mirrorY);
+    Q_UNUSED(userRotationDeg);
+    return false;
+#endif
 }
 
 QImage VideoPlayerItem::grabCurrentFrameImage(bool mirrorX, bool mirrorY,

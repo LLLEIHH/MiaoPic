@@ -518,7 +518,8 @@ void TransferController::saveRawImageToFile(const QImage& img, const QString& lo
                 const QString detail = res.errorText.trimmed().isEmpty()
                                            ? QStringLiteral("请检查目标目录写权限")
                                            : res.errorText.trimmed();
-                showToast(QStringLiteral("保存当前帧失败（%1）").arg(detail),
+                showToast(QStringLiteral("保存当前帧失败（%1 · %2）")
+                              .arg(detail, QDir::toNativeSeparators(finalPath)),
                           QStringLiteral("error"));
             }
         });

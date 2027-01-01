@@ -519,6 +519,10 @@ target_link_libraries(miaopic_controllers PUBLIC
     miaopic_video
 )
 
+if(WIN32)
+    target_link_libraries(miaopic_controllers PUBLIC ole32 uuid shell32)
+endif()
+
 if(MSVC)
     target_compile_options(miaopic_controllers PRIVATE /W4 /utf-8)
 else()

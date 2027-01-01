@@ -121,6 +121,13 @@ public:
     Q_INVOKABLE QUrl suggestedFrameSaveUrl(const QString& videoFileName,
                                            const QUrl& preferredFolderUrl = QUrl()) const;
 
+    /// Windows 下直接调用原生 IFileSaveDialog（严格分离 SetFolder + SetFileName 并启用 FOS_NOTESTFILECREATE，
+    /// 彻底规避 Qt Quick FileDialog.selectedFile 传全路径触发的“没有权限在此位置中保存文件”误报）；
+    /// 返回 true 表示已由平台原生保存流程接管，false 表示由 QML FileDialog 兜底。
+    Q_INVOKABLE bool promptAndSaveCurrentFrame(const QString& videoFileName,
+                                               bool mirrorX = false, bool mirrorY = false,
+                                               int userRotationDeg = 0);
+
     /// 截取当前帧并直接入库至指定文件夹（记录 `asset_lineage(relation_type = "video_frame")` 血缘）。
     Q_INVOKABLE void captureToLibrary(const QString& sourceAssetId, const QString& videoFileName,
                                       const QString& targetFolderId = QString(),
