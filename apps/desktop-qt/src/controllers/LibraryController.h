@@ -51,6 +51,7 @@ struct AssetCardRecord {
     int thumbRevision = 1;
     QString stackId;
     int stackCount = 0;
+    QString stackTitle;
     QString provenanceType;
 };
 
@@ -278,6 +279,7 @@ public:
     [[nodiscard]] int cardNaturalHeightForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].naturalHeight : 0; }
     [[nodiscard]] QString cardStackIdForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].stackId : QString(); }
     [[nodiscard]] int cardStackCountForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].stackCount : 0; }
+    [[nodiscard]] QString cardStackTitleForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].stackTitle : QString(); }
     [[nodiscard]] QString cardProvenanceForIndex(uint32_t i) const override { return i < m_assets.size() ? m_assets[i].provenanceType : QString(); }
     void fillCardSnapshot(uint32_t itemIndex, MasonryCardSnapshot& out) const override;
     void prewarmThumbnailIndices(const std::vector<uint32_t>& indices, int requestedEdge,

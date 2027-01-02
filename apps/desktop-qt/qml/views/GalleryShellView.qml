@@ -571,6 +571,7 @@ Item {
         onRequestPinnedPreview: (aid) => galleryRoot.requestContextAction("pin", aid)
         onRequestEditTags: (ids) => galleryRoot.requestContextAction("editTags", ids)
         onRequestRename: (ids) => galleryRoot.requestContextAction("rename", ids)
+        onRequestRenameStack: (sid, title) => galleryRoot.requestContextAction("renameStack", { id: sid, title: title })
         onRequestConvertFormat: (ids, fmt) => galleryRoot.requestContextAction("convertFormat", { ids: ids, format: fmt })
         onRequestBoardRefs: (aid) => galleryRoot.requestContextAction("boardRefs", aid)
         onRequestCreateBoardForAssets: (ids) => galleryRoot.requestContextAction("createBoard", ids)

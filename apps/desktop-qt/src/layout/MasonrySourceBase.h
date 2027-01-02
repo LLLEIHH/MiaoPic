@@ -32,6 +32,7 @@ struct MasonryCardSnapshot {
     int naturalHeight = 0;
     QString stackId;
     int stackCount = 0;
+    QString stackTitle;
     QString provenance;
 };
 
@@ -67,6 +68,7 @@ public:
     [[nodiscard]] virtual int cardNaturalHeightForIndex(uint32_t) const { return 0; }
     [[nodiscard]] virtual QString cardStackIdForIndex(uint32_t) const { return {}; }
     [[nodiscard]] virtual int cardStackCountForIndex(uint32_t) const { return 0; }
+    [[nodiscard]] virtual QString cardStackTitleForIndex(uint32_t) const { return {}; }
     [[nodiscard]] virtual QString cardProvenanceForIndex(uint32_t) const { return {}; }
 
     /// 一次性填充卡片全量属性快照；子类可覆写为单次数组下标直读。
@@ -88,6 +90,7 @@ public:
         out.naturalHeight = cardNaturalHeightForIndex(itemIndex);
         out.stackId = cardStackIdForIndex(itemIndex);
         out.stackCount = cardStackCountForIndex(itemIndex);
+        out.stackTitle = cardStackTitleForIndex(itemIndex);
         out.provenance = cardProvenanceForIndex(itemIndex);
     }
 

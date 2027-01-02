@@ -19,6 +19,7 @@ MModal {
     signal requestCompare(var assetIds)
     signal requestLocateAsset(string assetId)
     signal requestOpenLightbox(var items, int index)
+    signal requestRenameStack(string stackId, string currentTitle)
 
     readonly property var stackMeta: (stackDetail && stackDetail.stack) ? stackDetail.stack : ({})
     readonly property var stackItems: (stackDetail && stackDetail.items) ? stackDetail.items : []
@@ -182,6 +183,13 @@ MModal {
                 onSelected: (v) => drawerModal.activeTab = String(v)
             }
             Item { Layout.fillWidth: true }
+            MButton {
+                objectName: "stackDrawerRenameBtn"
+                text: drawerModal.customTitle.length > 0 ? "重命名" : "命名"
+                compact: true; variant: "ghost"
+                enabled: !LibraryController.readOnly && drawerModal.stackId.length > 0
+                onClicked: drawerModal.requestRenameStack(drawerModal.stackId, drawerModal.customTitle)
+            }
             MButton {
                 visible: drawerModal.stackItems.length >= 2
                 text: "并排对比"; compact: true

@@ -14,7 +14,7 @@ namespace miaopic {
 
 namespace {
 
-constexpr std::array<const char*, 27> kCardPropNames = {
+constexpr std::array<const char*, 28> kCardPropNames = {
     "cardHydrating",     "cardIndex",         "cardFooterHeight", "isHovered",
     "isSelected",        "cardInViewport",    "cardLodSettled",
     "cardFastScrolling", "cardTransitioning", "cardTitle",        "cardSubtitle",
@@ -22,7 +22,7 @@ constexpr std::array<const char*, 27> kCardPropNames = {
     "cardDurationMs",    "cardColorBadge",
     "cardRating",        "cardExt",           "cardColors",       "cardThumbRevision",
     "cardNaturalWidth",  "cardNaturalHeight", "cardStackId",      "cardStackCount",
-    "cardProvenance",    "cardImageUrl",
+    "cardStackTitle",    "cardProvenance",    "cardImageUrl",
 };
 
 }  // namespace
@@ -710,6 +710,7 @@ void MasonryViewportItem::applyCardData(QQuickItem* item, const LayoutCard& card
     set(CardProp::NaturalHeight, snap.naturalHeight);
     set(CardProp::StackId, snap.stackId);
     set(CardProp::StackCount, snap.stackCount);
+    set(CardProp::StackTitle, snap.stackTitle);
     set(CardProp::Provenance, snap.provenance);
     set(CardProp::ImageUrl, snap.thumbnailUrl);
 

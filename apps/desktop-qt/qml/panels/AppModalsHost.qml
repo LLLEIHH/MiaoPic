@@ -39,6 +39,7 @@ Item {
     readonly property bool compareOpen: ctxOverlays.compareOpen
     readonly property bool modalAboveStackDrawer: pluginActionDialog.open || AiMcpController.confirmOpen
         || commandPalette.open || LibraryController.lockConflictOpen || ctxOverlays.anyModalOpen
+        || folderActionModal.open
         || AiMcpController.diffPreviewOpen || AiMcpController.suggestedTagsModalOpen
     readonly property bool stackDrawerPreviewReady: AiMcpController.stackDrawerOpen
         && !host.stackDrawerPausedForLightbox && !host.modalAboveStackDrawer
@@ -164,6 +165,7 @@ Item {
         if (commandPalette.open) { commandPalette.closePalette(); return true }
         if (LibraryController.lockConflictOpen) { LibraryController.dismissLockConflict(); return true }
         if (ctxOverlays.dismissTop()) return true
+        if (folderActionModal.open) { folderActionModal.open = false; return true }
         if (AiMcpController.diffPreviewOpen) { AiMcpController.setDiffPreviewOpen(false); return true }
         if (AiMcpController.suggestedTagsModalOpen) { AiMcpController.setSuggestedTagsModalOpen(false); return true }
         if (AiMcpController.cullingModalOpen) { AiMcpController.setCullingModalOpen(false); return true }
@@ -179,7 +181,6 @@ Item {
         if (host.folderDissolveConfirmOpen) { host.folderDissolveConfirmOpen = false; return true }
         if (indexedFolderActionModal.open) { indexedFolderActionModal.cancelAndClose(); return true }
         if (folderColorPickerModal.open) { folderColorPickerModal.open = false; return true }
-        if (folderActionModal.open) { folderActionModal.open = false; return true }
         if (host.libraryManagerModalOpen) { host.libraryManagerModalOpen = false; return true }
         if (host.importModalOpen) { host.importModalOpen = false; return true }
         if (host.pluginModalOpen) { host.pluginModalOpen = false; return true }
@@ -415,10 +416,15 @@ Item {
     ModalLoader {
         id: folderActionModal
         objectName: "folderActionModal"
-        z: 12
+        z: 34
         property bool open: false
         shown: open
-        onOpenChanged: if (!open && item && item.open) item.open = false
+        onOpenChanged: {
+            if (!open && item && item.open) item.open = false
+            if (!open && AiMcpController.stackDrawerOpen && !host.stackDrawerPausedForLightbox && stackDrawerLoader.item) {
+                Qt.callLater(() => { if (stackDrawerLoader.item) stackDrawerLoader.item.forceActiveFocus() })
+            }
+        }
         function openAction(mode: string, id: string, initialText: string, queryText: string): void {
             open = true; if (item) item.openAction(mode, id, initialText, queryText); if (!item || !item.open) open = false
         }
@@ -615,6 +621,7 @@ Item {
                 onResized: (w, h) => { host.stackDrawerWidth = w; host.stackDrawerHeight = h }
                 onRequestCompare: (ids) => host.openCompare(ids)
                 onRequestLocateAsset: (aid) => LibraryController.locateAssetInLibrary(aid)
+                onRequestRenameStack: (sid, title) => host.openFolderAction("renameStack", sid, title, "")
                 onRequestOpenLightbox: (items, idx) => {
                     host.stackDrawerPausedForLightbox = true
                     host.openStackLightboxRequested(items, idx)

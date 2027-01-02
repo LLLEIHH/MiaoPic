@@ -68,6 +68,20 @@ fn create_collapse_expand_and_switch_cover() {
     let cover_card = collapsed.iter().find(|c| c.id == "a2").unwrap();
     assert_eq!(cover_card.stack_id.as_deref(), Some(stack.id.as_str()));
     assert_eq!(cover_card.stack_count, 3);
+    assert_eq!(cover_card.stack_title, "角色草图叠");
+
+    // 重命名素材叠，并验证折叠/平铺卡片均携带最新名称，且支持清空名称
+    let renamed = rename_stack(db.conn(), &stack.id, "  新角色概念  ").unwrap();
+    assert_eq!(renamed.title, "新角色概念");
+    let after_rename = query::query_assets(db.conn(), &AssetQuery { collapse_stacks: false, ..Default::default() }).unwrap();
+    for mid in ["a1", "a2", "a3"] {
+        let card = after_rename.iter().find(|c| c.id == mid).unwrap();
+        assert_eq!(card.stack_title, "新角色概念");
+    }
+    let cleared = rename_stack(db.conn(), &stack.id, "   ").unwrap();
+    assert_eq!(cleared.title, "");
+    let after_clear = query::query_assets(db.conn(), &AssetQuery { collapse_stacks: true, ..Default::default() }).unwrap();
+    assert_eq!(after_clear.iter().find(|c| c.id == "a2").unwrap().stack_title, "");
 
     // 切换封面为 a3
     let updated = set_stack_cover(db.conn(), &stack.id, &ids[2]).unwrap();

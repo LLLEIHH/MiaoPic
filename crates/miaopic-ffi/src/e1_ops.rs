@@ -112,7 +112,7 @@ struct StackMutatePayload {
     title: Option<String>,
 }
 
-/// 执行素材叠变更（`create` / `add` / `remove` / `dissolve` / `set_cover`）。
+/// 执行素材叠变更（`create` / `add` / `remove` / `dissolve` / `set_cover` / `rename`）。
 pub fn stack_mutate_sync(db_path: &Path, read_only: bool, payload_json: &str) -> MiaoFfiResult {
     if effective_read_only(db_path, read_only) {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "只读素材库禁止修改素材叠");
@@ -163,6 +163,12 @@ pub fn stack_mutate_sync(db_path: &Path, read_only: bool, payload_json: &str) ->
                 let cid = p.cover_asset_id.as_deref().filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| miaopic_core::MiaoError::InvalidArgs("缺少 coverAssetId".into()))?;
                 let info = stacks::set_stack_cover(conn, sid, cid)?;
+                Ok(json!({ "stack": info }))
+            }
+            "rename" | "set_title" | "settitle" => {
+                let sid = p.stack_id.as_deref().filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| miaopic_core::MiaoError::InvalidArgs("缺少 stackId".into()))?;
+                let info = stacks::rename_stack(conn, sid, p.title.as_deref().unwrap_or(""))?;
                 Ok(json!({ "stack": info }))
             }
             other => Err(miaopic_core::MiaoError::InvalidArgs(format!("未知叠放操作: {other}"))),

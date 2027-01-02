@@ -28,6 +28,7 @@ Item {
     property int cardNaturalHeight: 0
     property string cardStackId: ""
     property int cardStackCount: 0
+    property string cardStackTitle: ""
     property string cardProvenance: ""
     property bool cardLodSettled: true
     property bool cardInViewport: true
@@ -50,6 +51,10 @@ Item {
         && (LibraryController.collapseStacks
             ? LibraryController.expandedStackIds.indexOf(card.cardStackId) < 0
             : LibraryController.collapsedStackIds.indexOf(card.cardStackId) >= 0)
+    readonly property string displayStackTitle: {
+        const t = card.cardStackTitle ? card.cardStackTitle.trim() : ""
+        return (t.length > 0 && t !== "素材叠详情") ? t : ""
+    }
     readonly property bool isHdrAsset: card.cardHdrType.length > 0 && card.cardHdrType !== "none"
     readonly property bool isVideoAsset: card.cardMediaKind === "video"
         || ["MP4", "M4V", "MOV", "MKV", "WEBM", "AVI", "WMV", "FLV", "TS", "M2TS", "MTS", "MPG", "MPEG", "OGV", "3GP"].indexOf(card.cardExt.toUpperCase()) >= 0
@@ -325,15 +330,47 @@ Item {
                     Row {
                         spacing: 4
                         Rectangle {
+                            id: stackBadgePill
+                            objectName: "stackBadgePill"
+                            readonly property bool hasName: card.displayStackTitle.length > 0
+                            readonly property real rightBadgeReserve: (card.cardRating > 0 ? 34 : 0)
+                                + ((card.isHdrAsset || card.cardColorBadge.length > 0) && !card.cardOffline ? 44 : 0)
+                                + ((card.cardProvenance === "ai_generated" && !card.cardOffline) ? 28 : 0)
+                            readonly property real maxPillWidth: Math.max(44, mediaArea.width - 14 - rightBadgeReserve - 6)
+                            readonly property real padX: showName ? 14 : 12
+                            readonly property real itemSpacing: showName ? 4 : 3
+                            readonly property real maxNameWidth: Math.max(0, maxPillWidth - 14 - 11 - 8 - stackCountText.implicitWidth)
+                            readonly property bool showName: hasName && maxNameWidth >= 14
                             visible: card.cardStackCount > 1 && card.cardStackId.length > 0
-                            width: stackBadgeRow.implicitWidth + 12; height: 20; radius: Math.round(height * 0.5)
+                            width: Math.min(maxPillWidth, stackBadgeRow.implicitWidth + padX)
+                            height: 20; radius: Math.round(height * 0.5)
                             color: stackBadgeMouse.containsMouse ? Theme.accent : Theme.glassBadge
                             Behavior on color { ColorAnimation { duration: Theme.animMicro } }
                             Row {
                                 id: stackBadgeRow
-                                anchors.centerIn: parent; spacing: 3
-                                MIcon { anchors.verticalCenter: parent.verticalCenter; name: "layers"; size: 11; color: stackBadgeMouse.containsMouse ? Theme.textOnAccent : Theme.accentText }
+                                anchors.centerIn: parent
+                                spacing: stackBadgePill.itemSpacing
+                                MIcon {
+                                    objectName: "stackBadgeIcon"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    name: "layers"; size: 11
+                                    color: stackBadgeMouse.containsMouse ? Theme.textOnAccent : Theme.accentText
+                                }
                                 MText {
+                                    id: stackTitleText
+                                    objectName: "stackBadgeTitleText"
+                                    visible: stackBadgePill.showName
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: visible ? Math.min(implicitWidth, stackBadgePill.maxNameWidth) : 0
+                                    text: card.displayStackTitle
+                                    color: stackBadgeMouse.containsMouse ? Theme.textOnAccent : Theme.textPrimary
+                                    fontSize: Theme.fontSize2xs
+                                    fontWeight: Theme.weightEmphasis
+                                    elideRight: true
+                                }
+                                MText {
+                                    id: stackCountText
+                                    objectName: "stackBadgeCountText"
                                     anchors.verticalCenter: parent.verticalCenter
                                     text: String(card.cardStackCount)
                                     color: stackBadgeMouse.containsMouse ? Theme.textOnAccent : Theme.accentText
@@ -346,9 +383,10 @@ Item {
                             }
                             MTooltip {
                                 visible: stackBadgeMouse.containsMouse
-                                text: card.isCollapsedStack
-                                    ? ("堆叠素材（已收拢 " + card.cardStackCount + " 项）· 点击查看详情")
-                                    : ("所属堆叠素材（" + card.cardStackCount + " 项）· 点击查看详情")
+                                text: (card.displayStackTitle.length > 0 ? (card.displayStackTitle + " · ") : "")
+                                    + (card.isCollapsedStack
+                                        ? ("堆叠素材（已收拢 " + card.cardStackCount + " 项）· 点击查看详情")
+                                        : ("所属堆叠素材（" + card.cardStackCount + " 项）· 点击查看详情"))
                             }
                         }
                         Rectangle {

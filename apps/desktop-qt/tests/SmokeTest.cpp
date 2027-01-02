@@ -1387,8 +1387,9 @@ int main(int argc, char* argv[]) {
                                                     QCoreApplication::processEvents();
                                                 }
 
-                                                // 6) 验证堆叠素材右键就地展开/收拢 + 堆叠素材窗口（标题文案、非封面图注册、边缘拖拽缩放、选中后空格大图预览与关闭恢复）
+                                                // 6) 验证堆叠素材右键就地展开/收拢 + 命名与左上角胶囊排版 + 堆叠素材窗口（标题文案、非封面图注册、边缘拖拽缩放、选中后空格大图预览与关闭恢复）
                                                 bool stackInlineCtxOk = false;
+                                                bool stackRenameOk = false;
                                                 bool stackTitleOk = false;
                                                 bool stackMediaRegOk = false;
                                                 bool stackResizeOk = false;
@@ -1668,6 +1669,242 @@ int main(int argc, char* argv[]) {
                                                                            .arg(collapsedInlineOk
                                                                                     ? 1
                                                                                     : 0);
+
+                                                                // 6b) 右键命名堆叠素材，并校验左上角胶囊严格按「图标 + 名称 + 张数」排版
+                                                                if (collapsedInlineOk) {
+                                                                    auto findQuickRec = [](auto&& self,
+                                                                                           QQuickItem* r,
+                                                                                           const QString& n) -> QQuickItem* {
+                                                                        if (!r) return nullptr;
+                                                                        if (r->objectName() == n) {
+                                                                            return r;
+                                                                        }
+                                                                        for (QQuickItem* ch :
+                                                                             r->childItems()) {
+                                                                            if (auto* h = self(
+                                                                                    self, ch, n)) {
+                                                                                return h;
+                                                                            }
+                                                                        }
+                                                                        return nullptr;
+                                                                    };
+                                                                    sendClick(cardCenterScene(0),
+                                                                              Qt::RightButton);
+                                                                    QObject* renItem = findMenuObj(
+                                                                        QStringLiteral(
+                                                                            "ctxRenameStackItem"));
+                                                                    const bool renMenuOk =
+                                                                        isMenuOpen(assetMenu) &&
+                                                                        renItem != nullptr &&
+                                                                        renItem->property("visible")
+                                                                            .toBool() &&
+                                                                        renItem->property("text")
+                                                                            .toString() ==
+                                                                            QStringLiteral(
+                                                                                "命名堆叠素材…");
+                                                                    bool modalSubmitOk = false;
+                                                                    bool pillLayoutOk = false;
+                                                                    bool renameLabelUpdatedOk = false;
+                                                                    if (renMenuOk) {
+                                                                        QMetaObject::invokeMethod(
+                                                                            renItem, "triggered");
+                                                                        closeAssetMenu();
+                                                                        QObject* folderModalLoader =
+                                                                            smokeWin->findChild<QObject*>(
+                                                                                QStringLiteral(
+                                                                                    "folderActionModal"));
+                                                                        QElapsedTimer modWait;
+                                                                        modWait.start();
+                                                                        while (
+                                                                            folderModalLoader &&
+                                                                            (!folderModalLoader
+                                                                                  ->property("open")
+                                                                                  .toBool() ||
+                                                                             folderModalLoader
+                                                                                     ->property(
+                                                                                         "item")
+                                                                                     .value<QObject*>() ==
+                                                                                 nullptr) &&
+                                                                            modWait.elapsed() <
+                                                                                1500) {
+                                                                            QCoreApplication::
+                                                                                processEvents(
+                                                                                    QEventLoop::
+                                                                                        AllEvents,
+                                                                                    16);
+                                                                        }
+                                                                        QObject* actionItem =
+                                                                            folderModalLoader
+                                                                                ? folderModalLoader
+                                                                                      ->property(
+                                                                                          "item")
+                                                                                      .value<QObject*>()
+                                                                                : nullptr;
+                                                                        QObject* nameField =
+                                                                            actionItem
+                                                                                ? actionItem
+                                                                                      ->findChild<QObject*>(
+                                                                                          QStringLiteral(
+                                                                                              "folderActionNameInput"))
+                                                                                : nullptr;
+                                                                        if (!nameField) {
+                                                                            nameField = findQuickRec(
+                                                                                findQuickRec,
+                                                                                qobject_cast<QQuickItem*>(
+                                                                                    actionItem),
+                                                                                QStringLiteral(
+                                                                                    "folderActionNameInput"));
+                                                                        }
+                                                                        if (actionItem &&
+                                                                            nameField) {
+                                                                            nameField->setProperty(
+                                                                                "text",
+                                                                                QStringLiteral(
+                                                                                    "角色草图"));
+                                                                            QMetaObject::invokeMethod(
+                                                                                actionItem,
+                                                                                "submit");
+                                                                            QElapsedTimer renWait;
+                                                                            renWait.start();
+                                                                            while (
+                                                                                qmlLibraryCtrl
+                                                                                        ->assetById(
+                                                                                            idA)
+                                                                                        .value(
+                                                                                            QStringLiteral(
+                                                                                                "stackTitle"))
+                                                                                        .toString() !=
+                                                                                    QStringLiteral(
+                                                                                        "角色草图") &&
+                                                                                renWait.elapsed() <
+                                                                                    3000) {
+                                                                                QCoreApplication::
+                                                                                    processEvents(
+                                                                                        QEventLoop::
+                                                                                            AllEvents,
+                                                                                        20);
+                                                                            }
+                                                                            modalSubmitOk =
+                                                                                qmlLibraryCtrl
+                                                                                    ->assetById(idA)
+                                                                                    .value(
+                                                                                        QStringLiteral(
+                                                                                            "stackTitle"))
+                                                                                    .toString() ==
+                                                                                QStringLiteral(
+                                                                                    "角色草图");
+                                                                        }
+                                                                        if (modalSubmitOk) {
+                                                                            QElapsedTimer paintWait;
+                                                                            paintWait.start();
+                                                                            while (
+                                                                                paintWait
+                                                                                    .elapsed() <
+                                                                                120) {
+                                                                                QCoreApplication::
+                                                                                    processEvents(
+                                                                                        QEventLoop::
+                                                                                            AllEvents,
+                                                                                        16);
+                                                                            }
+                                                                            auto* iconIt =
+                                                                                findQuickRec(
+                                                                                    findQuickRec,
+                                                                                    viewport,
+                                                                                    QStringLiteral(
+                                                                                        "stackBadgeIcon"));
+                                                                            auto* titleIt =
+                                                                                findQuickRec(
+                                                                                    findQuickRec,
+                                                                                    viewport,
+                                                                                    QStringLiteral(
+                                                                                        "stackBadgeTitleText"));
+                                                                            auto* countIt =
+                                                                                findQuickRec(
+                                                                                    findQuickRec,
+                                                                                    viewport,
+                                                                                    QStringLiteral(
+                                                                                        "stackBadgeCountText"));
+                                                                            if (iconIt && titleIt &&
+                                                                                countIt) {
+                                                                                const qreal ix =
+                                                                                    iconIt
+                                                                                        ->mapToScene(
+                                                                                            QPointF(
+                                                                                                0,
+                                                                                                0))
+                                                                                        .x();
+                                                                                const qreal tx =
+                                                                                    titleIt
+                                                                                        ->mapToScene(
+                                                                                            QPointF(
+                                                                                                0,
+                                                                                                0))
+                                                                                        .x();
+                                                                                const qreal cx =
+                                                                                    countIt
+                                                                                        ->mapToScene(
+                                                                                            QPointF(
+                                                                                                0,
+                                                                                                0))
+                                                                                        .x();
+                                                                                pillLayoutOk =
+                                                                                    titleIt
+                                                                                        ->isVisible() &&
+                                                                                    titleIt
+                                                                                            ->property(
+                                                                                                "text")
+                                                                                            .toString() ==
+                                                                                        QStringLiteral(
+                                                                                            "角色草图") &&
+                                                                                    countIt
+                                                                                            ->property(
+                                                                                                "text")
+                                                                                            .toString() ==
+                                                                                        QStringLiteral(
+                                                                                            "2") &&
+                                                                                    ix < tx &&
+                                                                                    tx < cx;
+                                                                            }
+                                                                            sendClick(
+                                                                                cardCenterScene(0),
+                                                                                Qt::RightButton);
+                                                                            renameLabelUpdatedOk =
+                                                                                isMenuOpen(
+                                                                                    assetMenu) &&
+                                                                                renItem
+                                                                                        ->property(
+                                                                                            "text")
+                                                                                        .toString() ==
+                                                                                    QStringLiteral(
+                                                                                        "重命名堆叠素材…");
+                                                                            closeAssetMenu();
+                                                                        }
+                                                                    } else {
+                                                                        closeAssetMenu();
+                                                                    }
+                                                                    stackRenameOk =
+                                                                        renMenuOk &&
+                                                                        modalSubmitOk &&
+                                                                        pillLayoutOk &&
+                                                                        renameLabelUpdatedOk;
+                                                                    qInfo().noquote()
+                                                                        << QStringLiteral(
+                                                                               "[Smoke StackRename] "
+                                                                               "menu=%1 submit=%2 "
+                                                                               "pill=%3 updated=%4")
+                                                                               .arg(renMenuOk ? 1
+                                                                                              : 0)
+                                                                               .arg(modalSubmitOk
+                                                                                        ? 1
+                                                                                        : 0)
+                                                                               .arg(pillLayoutOk
+                                                                                        ? 1
+                                                                                        : 0)
+                                                                               .arg(renameLabelUpdatedOk
+                                                                                        ? 1
+                                                                                        : 0);
+                                                                }
                                                             }
 
                                                             qmlAiMcpCtrl->openStackDrawer(
@@ -1692,7 +1929,8 @@ int main(int argc, char* argv[]) {
                                                                         .toString();
                                                                 stackTitleOk =
                                                                     modalTitle.startsWith(
-                                                                        QStringLiteral("堆叠素材")) &&
+                                                                        QStringLiteral(
+                                                                            "堆叠素材 · 角色草图")) &&
                                                                     !modalTitle.contains(
                                                                         QStringLiteral("衍生血缘叠")) &&
                                                                     !modalTitle.contains(
@@ -1947,6 +2185,7 @@ int main(int argc, char* argv[]) {
                                                                              tallCleanupOk &&
                                                                              inspActionsOk &&
                                                                              stackInlineCtxOk &&
+                                                                             stackRenameOk &&
                                                                              stackTitleOk &&
                                                                              stackMediaRegOk &&
                                                                              stackResizeOk &&
@@ -1957,8 +2196,9 @@ int main(int argc, char* argv[]) {
                                                            "lbOpen=%2 assetBlocked=%3 "
                                                            "folderBlocked=%4 maxImg=%5 "
                                                            "hudRestored=%6 maxVid=%7 "
-                                                           "stackCtx=%8 stackTitle=%9 stackReg=%10 "
-                                                           "stackResize=%11 stackSpace=%12")
+                                                           "stackCtx=%8 stackRen=%9 "
+                                                           "stackTitle=%10 stackReg=%11 "
+                                                           "stackResize=%12 stackSpace=%13")
                                                            .arg(galleryMenuOpened ? 1 : 0)
                                                            .arg(lbOpened ? 1 : 0)
                                                            .arg(assetMenuBlocked ? 1 : 0)
@@ -1967,6 +2207,7 @@ int main(int argc, char* argv[]) {
                                                            .arg(topHudHitRestored ? 1 : 0)
                                                            .arg(lbVideoMaxOk ? 1 : 0)
                                                            .arg(stackInlineCtxOk ? 1 : 0)
+                                                           .arg(stackRenameOk ? 1 : 0)
                                                            .arg(stackTitleOk ? 1 : 0)
                                                            .arg(stackMediaRegOk ? 1 : 0)
                                                            .arg(stackResizeOk ? 1 : 0)

@@ -14,6 +14,7 @@ Item {
     signal requestPinnedPreview(string assetId)
     signal requestEditTags(var assetIds)
     signal requestRename(var assetIds)
+    signal requestRenameStack(string stackId, string currentTitle)
     signal requestConvertFormat(var assetIds, string targetFormat)
     signal requestBoardRefs(string assetId)
     signal requestCreateBoardForAssets(var assetIds)
@@ -38,12 +39,17 @@ Item {
         ? String(primaryMeta.stackId) : ""
     readonly property int primaryStackCount: (primaryMeta && primaryMeta.stackCount !== undefined)
         ? Number(primaryMeta.stackCount) : 0
+    readonly property string primaryStackTitle: {
+        const t = (primaryMeta && primaryMeta.stackTitle) ? String(primaryMeta.stackTitle).trim() : ""
+        return (t.length > 0 && t !== "素材叠详情") ? t : ""
+    }
     readonly property bool stackOpsSupported: !ctxRoot.inTrashView && !LibraryController.similarActive
     readonly property bool primaryStackCollapsed: ctxRoot.stackOpsSupported
         && ctxRoot.primaryStackId.length > 0 && ctxRoot.primaryStackCount > 1
         && (LibraryController.collapseStacks
             ? LibraryController.expandedStackIds.indexOf(ctxRoot.primaryStackId) < 0
             : LibraryController.collapsedStackIds.indexOf(ctxRoot.primaryStackId) >= 0)
+    property bool allSelectedInSameStack: false
     property bool allSelectedInSameExpandedStack: false
     readonly property bool isOffline: Boolean(primaryMeta && primaryMeta.isOffline === true)
     readonly property bool isIndexedMode: LibraryController.libraryMode === "indexed"
@@ -61,23 +67,24 @@ Item {
         ctxRoot.primaryMeta = hitIdx >= 0 ? LibraryController.assetAt(hitIdx) : LibraryController.assetById(ids[0])
         ctxRoot.currentRating = (ctxRoot.primaryMeta && ctxRoot.primaryMeta.rating !== undefined)
             ? Number(ctxRoot.primaryMeta.rating) : 0
-        let sameExpanded = false
+        let sameStack = false
         const pSid = (ctxRoot.primaryMeta && ctxRoot.primaryMeta.stackId)
             ? String(ctxRoot.primaryMeta.stackId) : ""
         const pCnt = (ctxRoot.primaryMeta && ctxRoot.primaryMeta.stackCount !== undefined)
             ? Number(ctxRoot.primaryMeta.stackCount) : 0
-        if (ctxRoot.stackOpsSupported && ids.length > 0 && pSid.length > 0 && pCnt > 1
-            && !LibraryController.isStackCollapsed(pSid)) {
-            sameExpanded = true
+        if (ids.length > 0 && pSid.length > 0 && pCnt > 1) {
+            sameStack = true
             for (let i = 0; i < ids.length; ++i) {
                 const m = LibraryController.assetById(ids[i])
                 if (!m || !m.stackId || String(m.stackId) !== pSid) {
-                    sameExpanded = false
+                    sameStack = false
                     break
                 }
             }
         }
-        ctxRoot.allSelectedInSameExpandedStack = sameExpanded
+        ctxRoot.allSelectedInSameStack = sameStack
+        ctxRoot.allSelectedInSameExpandedStack = sameStack && ctxRoot.stackOpsSupported
+            && !LibraryController.isStackCollapsed(pSid)
         const exts = AssetContextController.extensionsForAssetIds(ids)
         ctxRoot.pluginActions = PluginController.contextMenuActionsFor(exts, ids.length)
         ctxRoot.recentBoardList = AssetContextController.recentBoards(5)
@@ -279,6 +286,16 @@ Item {
             leadingIconName: "layers"
             text: "堆叠素材 (" + ctxRoot.primaryStackCount + " 项)"
             onTriggered: { LibraryController.collapseStackInline(ctxRoot.primaryStackId); ctxRoot.requestClearSelection() }
+        }
+        MContextMenuItem {
+            objectName: "ctxRenameStackItem"
+            visible: !ctxRoot.inTrashView
+                && ctxRoot.primaryStackId.length > 0 && ctxRoot.primaryStackCount > 1
+                && (ctxRoot.isSingle || ctxRoot.allSelectedInSameStack)
+            enabled: ctxRoot.canWrite
+            leadingIconName: "edit"
+            text: ctxRoot.primaryStackTitle.length > 0 ? "重命名堆叠素材…" : "命名堆叠素材…"
+            onTriggered: ctxRoot.requestRenameStack(ctxRoot.primaryStackId, ctxRoot.primaryStackTitle)
         }
         Item {
             visible: !ctxRoot.inTrashView

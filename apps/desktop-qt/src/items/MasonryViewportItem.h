@@ -144,7 +144,7 @@ private:
         Hydrating, Index, FooterHeight, IsHovered, IsSelected,
         InViewport, LodSettled, FastScrolling, Transitioning, Title, Subtitle, Offline, AssetId,
         HdrType, MediaKind, DurationMs, ColorBadge, Rating, Ext, Colors, ThumbRevision, NaturalWidth, NaturalHeight,
-        StackId, StackCount, Provenance, ImageUrl, Count,
+        StackId, StackCount, StackTitle, Provenance, ImageUrl, Count,
     };
     static constexpr size_t kCardPropCount = static_cast<size_t>(CardProp::Count);
 

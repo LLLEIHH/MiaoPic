@@ -14,6 +14,7 @@ MModal {
     property string initialQuery: ""
 
     readonly property bool isSmartCreate: actionModal.actionMode === "createSmartFolder"
+    readonly property bool isStackRename: actionModal.actionMode === "renameStack"
     readonly property var titleMap: ({
         renameFolder: "重命名文件夹",
         renameTag: "重命名标签",
@@ -43,6 +44,14 @@ MModal {
 
     function submit(): void {
         const val = nameInput.text.trim(), m = actionModal.actionMode, tid = actionModal.targetId
+        if (m === "renameStack") {
+            if (tid.length === 0) return
+            if (val.length === 0 && actionModal.initialValue.length === 0) return
+            AiMcpController.renameStack(tid, val)
+            actionModal.open = false
+            actionModal.closed()
+            return
+        }
         if (val.length === 0) return
         if (m === "createFolder") OrganizeController.createFolder(tid, val, "", tid.length > 0)
         else if (m === "renameFolder") OrganizeController.renameFolder(tid, val)
@@ -66,7 +75,9 @@ MModal {
         actionModal.closed()
     }
 
-    title: actionModal.titleMap[actionModal.actionMode] || (actionModal.targetId.length > 0 ? "新建子文件夹" : "新建文件夹")
+    title: actionModal.isStackRename
+        ? (actionModal.initialValue.length > 0 ? "重命名堆叠素材" : "命名堆叠素材")
+        : (actionModal.titleMap[actionModal.actionMode] || (actionModal.targetId.length > 0 ? "新建子文件夹" : "新建文件夹"))
     dialogWidth: isSmartCreate ? 420 : 380
 
     ColumnLayout {
@@ -75,7 +86,10 @@ MModal {
         MText { visible: actionModal.isSmartCreate; text: "名称"; color: Theme.textSecondary; fontSize: Theme.fontSizeXs }
         MTextField {
             id: nameInput
-            placeholder: actionModal.isSmartCreate ? "例如：高星暖黄海报…" : "输入名称…"
+            objectName: "folderActionNameInput"
+            placeholder: actionModal.isSmartCreate
+                ? "例如：高星暖黄海报…"
+                : (actionModal.isStackRename ? "输入堆叠素材名称（留空可清除）…" : "输入名称…")
             onAccepted: actionModal.submit()
         }
 
@@ -95,9 +109,14 @@ MModal {
         Item { Layout.fillWidth: true }
         MButton { text: "取消"; compact: true; pill: true; variant: "ghost"; onClicked: { actionModal.open = false; actionModal.closed() } }
         MButton {
-            text: actionModal.actionMode.indexOf("rename") === 0 ? "重命名" : (actionModal.isSmartCreate ? "保存" : "创建")
+            objectName: "folderActionSubmitBtn"
+            text: actionModal.isStackRename
+                ? "保存"
+                : (actionModal.actionMode.indexOf("rename") === 0 ? "重命名" : (actionModal.isSmartCreate ? "保存" : "创建"))
             compact: true; pill: true; variant: "primary"
-            enabled: nameInput.text.trim().length > 0 && (!actionModal.isSmartCreate || queryInput.text.trim().length > 0)
+            enabled: actionModal.isStackRename
+                ? (nameInput.text.trim().length > 0 || actionModal.initialValue.length > 0)
+                : (nameInput.text.trim().length > 0 && (!actionModal.isSmartCreate || queryInput.text.trim().length > 0))
             onClicked: actionModal.submit()
         }
     }

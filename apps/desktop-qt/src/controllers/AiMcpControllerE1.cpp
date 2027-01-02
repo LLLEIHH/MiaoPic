@@ -194,6 +194,48 @@ void AiMcpController::setStackCover(const QString& stackId, const QString& cover
         dbUtf8.constData(), m_library->readOnly(), body.constData());
 }
 
+void AiMcpController::renameStack(const QString& stackId, const QString& title) {
+    const QString sid = stackId.trimmed();
+    if (sid.isEmpty() || !m_engine || !m_engine->engineHandle().isValid() || !m_library ||
+        !m_library->libraryOpen()) {
+        return;
+    }
+    if (m_library->readOnly()) {
+        showToast(QStringLiteral("只读素材库禁止重命名堆叠素材"), QStringLiteral("error"));
+        return;
+    }
+    const QString cleanTitle = title.trimmed();
+    const QJsonObject payload{
+        {QStringLiteral("action"), QStringLiteral("rename")},
+        {QStringLiteral("stackId"), sid},
+        {QStringLiteral("title"), cleanTitle},
+    };
+    const QByteArray dbUtf8 = m_library->currentDbPath().toUtf8();
+    const QByteArray body = JsonUtil::toCompact(payload);
+    const QString curStackId = m_activeStackDetail.value(QStringLiteral("stack"))
+                                   .toMap()
+                                   .value(QStringLiteral("id"))
+                                   .toString();
+    dispatchForLibrary(
+        m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_mutate_async,
+        [this, sid, curStackId, cleanTitle](const FfiCallResult& res) {
+            if (!res.isOk()) {
+                showToast(QStringLiteral("重命名堆叠素材失败：") + res.message,
+                          QStringLiteral("error"));
+                return;
+            }
+            showToast(cleanTitle.isEmpty() ? QStringLiteral("已清除堆叠素材名称")
+                                           : QStringLiteral("已命名堆叠素材：%1").arg(cleanTitle),
+                      QStringLiteral("ok"));
+            if (m_library) m_library->notifyDataMutated();
+            if (m_organize && !m_organize->activeDetailAssetId().isEmpty()) {
+                m_organize->loadAssetDetail(m_organize->activeDetailAssetId());
+            }
+            if (m_stackDrawerOpen && curStackId == sid) openStackDrawer(sid);
+        },
+        dbUtf8.constData(), m_library->readOnly(), body.constData());
+}
+
 void AiMcpController::removeAssetsFromStacks(const QStringList& assetIds) {
     if (assetIds.isEmpty() || !m_engine || !m_engine->engineHandle().isValid() || !m_library ||
         !m_library->libraryOpen()) {

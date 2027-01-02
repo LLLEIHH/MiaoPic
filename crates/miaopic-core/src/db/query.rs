@@ -53,6 +53,8 @@ pub struct AssetCard {
     pub stack_id: Option<String>,
     #[serde(default)]
     pub stack_count: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stack_title: String,
     #[serde(default)]
     pub provenance_type: String,
 }
@@ -399,6 +401,7 @@ pub fn map_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetCard> {
         top_colors: Vec::new(),
         stack_id: None,
         stack_count: 0,
+        stack_title: String::new(),
         provenance_type: String::new(),
     })
 }

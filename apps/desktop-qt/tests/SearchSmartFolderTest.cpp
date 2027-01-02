@@ -266,7 +266,25 @@ void SearchSmartFolderTest::stackCollapseAcrossAllViewsSearchAndLocate() {
     const QString stackId = coverCard.value(QStringLiteral("stackId")).toString();
     QVERIFY(!stackId.isEmpty());
     QCOMPARE(coverCard.value(QStringLiteral("stackCount")).toInt(), 2);
+    QCOMPARE(coverCard.value(QStringLiteral("stackTitle")).toString(), QStringLiteral("测试堆叠"));
     QCOMPARE(lib.indexForAssetId(id2), -1);
+
+    // 重命名堆叠素材并校验折叠与展开卡片均同步更新，再清空后恢复空名
+    ai.renameStack(stackId, QStringLiteral("角色定稿"));
+    QTRY_COMPARE_WITH_TIMEOUT(
+        lib.assetById(id1).value(QStringLiteral("stackTitle")).toString(),
+        QStringLiteral("角色定稿"), 5000);
+    lib.expandStackInline(stackId);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 3, 5000);
+    QCOMPARE(lib.assetById(id1).value(QStringLiteral("stackTitle")).toString(),
+             QStringLiteral("角色定稿"));
+    QCOMPARE(lib.assetById(id2).value(QStringLiteral("stackTitle")).toString(),
+             QStringLiteral("角色定稿"));
+    lib.collapseStackInline(stackId);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 2, 5000);
+    ai.renameStack(stackId, QString());
+    QTRY_VERIFY_WITH_TIMEOUT(
+        lib.assetById(id1).value(QStringLiteral("stackTitle")).toString().isEmpty(), 5000);
 
     // 模拟重开库后收拢态快照仅注册封面 s1、未注册被收拢的非封面成员 s2；
     // 打开堆叠素材窗口后，所有成员（含非封面 s2）都必须完成 MediaRegistry 注册并具备缩略图/预览 URL

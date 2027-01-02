@@ -191,6 +191,7 @@ public:
     Q_INVOKABLE void createStack(const QStringList& assetIds, const QString& title = QString());
     Q_INVOKABLE void dissolveStack(const QString& stackId);
     Q_INVOKABLE void setStackCover(const QString& stackId, const QString& coverAssetId);
+    Q_INVOKABLE void renameStack(const QString& stackId, const QString& title);
     Q_INVOKABLE void removeAssetsFromStacks(const QStringList& assetIds);
     Q_INVOKABLE void setAssetProvenance(const QString& assetId, const QString& provenanceType);
     Q_INVOKABLE void rescanAiMetadata(const QStringList& assetIds = QStringList());

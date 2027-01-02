@@ -114,6 +114,7 @@ Window {
         else if (act === "pin") modalsHost.openPinnedPreview(String(payload))
         else if (act === "editTags") AppShellController.inspectorOpen = true
         else if (act === "rename") modalsHost.openRename(payload)
+        else if (act === "renameStack") modalsHost.openFolderAction("renameStack", String(payload.id || ""), String(payload.title || ""), "")
         else if (act === "convertFormat") modalsHost.openConvertFormat(payload.ids, String(payload.format || "webp"))
         else if (act === "boardRefs") modalsHost.openBoardRefs(String(payload))
         else if (act === "createBoard") modalsHost.openCreateBoardWithAssets(payload)

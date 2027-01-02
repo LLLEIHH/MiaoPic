@@ -388,6 +388,24 @@ pub fn set_stack_cover(
         .ok_or_else(|| MiaoError::AssetNotFound(format!("素材叠 {stack_id} 不存在")))
 }
 
+/// 修改素材叠名称（允许传入空串以清除自定义名称）。
+pub fn rename_stack(conn: &Connection, stack_id: &str, title: &str) -> MiaoResult<StackInfo> {
+    let sid = stack_id.trim();
+    if sid.is_empty() {
+        return Err(MiaoError::InvalidArgs("缺少 stack_id".into()));
+    }
+    let clean_title = title.trim();
+    let updated = conn.execute(
+        "UPDATE asset_stacks SET title = ?2, updated_at = ?3 WHERE id = ?1",
+        params![sid, clean_title, now_ms()],
+    )?;
+    if updated == 0 {
+        return Err(MiaoError::AssetNotFound(format!("素材叠 {sid} 不存在")));
+    }
+    get_stack_info(conn, sid)?
+        .ok_or_else(|| MiaoError::AssetNotFound(format!("素材叠 {sid} 不存在")))
+}
+
 /// 衍生血缘自动入叠钩子：当 `parent -> child` 血缘边写入时，确保二者自动处于同一 `lineage` 叠中。
 pub fn ensure_lineage_stack(
     conn: &Connection,
@@ -525,7 +543,7 @@ pub(crate) fn enrich_cards_meta(conn: &Connection, cards: &mut [AssetCard]) -> M
 
     let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
     let mut asset_to_stack: HashMap<String, String> = HashMap::new();
-    let mut stack_counts: HashMap<String, i64> = HashMap::new();
+    let mut stack_meta: HashMap<String, (String, i64)> = HashMap::new();
     let mut prov_map: HashMap<String, String> = HashMap::new();
 
     for chunk in ids.chunks(SQL_IN_CHUNK) {
@@ -570,17 +588,18 @@ pub(crate) fn enrich_cards_meta(conn: &Connection, cards: &mut [AssetCard]) -> M
             let binds: Vec<&dyn rusqlite::ToSql> =
                 chunk.iter().map(|sid| sid as &dyn rusqlite::ToSql).collect();
             let mut cnt_stmt = conn.prepare(&format!(
-                "SELECT si.stack_id, COUNT(*)
-                 FROM asset_stack_items si
-                 JOIN assets a ON a.id = si.asset_id
-                 WHERE si.stack_id IN ({ph}) AND a.is_trashed = 0
-                 GROUP BY si.stack_id"
+                "SELECT s.id, COALESCE(s.title, ''), COUNT(a.id)
+                 FROM asset_stacks s
+                 JOIN asset_stack_items si ON si.stack_id = s.id
+                 JOIN assets a ON a.id = si.asset_id AND a.is_trashed = 0
+                 WHERE s.id IN ({ph})
+                 GROUP BY s.id"
             ))?;
             for row in cnt_stmt.query_map(binds.as_slice(), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
             })? {
-                let (sid, cnt) = row?;
-                stack_counts.insert(sid, cnt);
+                let (sid, title, cnt) = row?;
+                stack_meta.insert(sid, (title.trim().to_string(), cnt));
             }
         }
     }
@@ -588,7 +607,10 @@ pub(crate) fn enrich_cards_meta(conn: &Connection, cards: &mut [AssetCard]) -> M
     for card in cards.iter_mut() {
         if let Some(sid) = asset_to_stack.get(&card.id) {
             card.stack_id = Some(sid.clone());
-            card.stack_count = stack_counts.get(sid).copied().unwrap_or(0);
+            if let Some((title, cnt)) = stack_meta.get(sid) {
+                card.stack_count = *cnt;
+                card.stack_title = title.clone();
+            }
         }
         if let Some(prov) = prov_map.get(&card.id) {
             card.provenance_type = prov.clone();

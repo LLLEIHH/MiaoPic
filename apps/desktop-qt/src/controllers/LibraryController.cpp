@@ -747,6 +747,7 @@ std::shared_ptr<LibraryController::ParsedSnapshotData> LibraryController::parseS
         rec.topColors = JsonUtil::toStringList(a.value(QStringLiteral("topColors")).toArray());
         rec.stackId = s("stackId");
         rec.stackCount = iv("stackCount");
+        rec.stackTitle = s("stackTitle");
         rec.provenanceType = s("provenanceType");
         if (viewMode != QStringLiteral("grid")) ratios.push_back(rec.aspectRatio);
         out->assetMediaEntries.append(

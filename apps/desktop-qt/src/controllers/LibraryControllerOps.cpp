@@ -432,6 +432,7 @@ void LibraryController::fillCardSnapshot(uint32_t itemIndex, MasonryCardSnapshot
     out.naturalHeight = rec.naturalHeight;
     out.stackId = rec.stackId;
     out.stackCount = rec.stackCount;
+    out.stackTitle = rec.stackTitle;
     out.provenance = rec.provenanceType;
 }
 
@@ -504,6 +505,7 @@ QVariantMap LibraryController::assetAt(int index) const {
         {QStringLiteral("topColors"), r.topColors},
         {QStringLiteral("stackId"), r.stackId},
         {QStringLiteral("stackCount"), r.stackCount},
+        {QStringLiteral("stackTitle"), r.stackTitle},
         {QStringLiteral("thumbUrl"),
          r.isOffline ? QString()
                      : QStringLiteral("image://miaopic-thumb/asset/%1?rev=%2")
