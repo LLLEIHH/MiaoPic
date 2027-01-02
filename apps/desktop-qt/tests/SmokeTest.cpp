@@ -1013,8 +1013,6 @@ int main(int argc, char* argv[]) {
 
                                                     auto* lbWinChrome = lbItem->findChild<QQuickItem*>(
                                                         QStringLiteral("lightboxWindowChrome"));
-                                                    auto* lbCapBtns = lbItem->findChild<QQuickItem*>(
-                                                        QStringLiteral("lightboxWindowCaptionButtons"));
                                                     auto* lbBottomMaxBtn =
                                                         lbItem->findChild<QQuickItem*>(
                                                             QStringLiteral(
@@ -1022,8 +1020,8 @@ int main(int argc, char* argv[]) {
                                                     const bool topHudHitYielded =
                                                         topHud &&
                                                         !topHud->property("hitTestActive").toBool();
-                                                    if (lbWinChrome && lbCapBtns &&
-                                                        lbBottomMaxBtn && topHudHitYielded) {
+                                                    if (!lbWinChrome && lbBottomMaxBtn &&
+                                                        topHudHitYielded) {
                                                         const bool wasMax =
                                                             qmlShellCtrl->windowMaximized();
                                                         QMetaObject::invokeMethod(
@@ -1039,9 +1037,6 @@ int main(int argc, char* argv[]) {
                                                         const bool toggledOnce =
                                                             qmlShellCtrl->windowMaximized() !=
                                                                 wasMax &&
-                                                            lbCapBtns->property("maximized")
-                                                                    .toBool() ==
-                                                                qmlShellCtrl->windowMaximized() &&
                                                             lbBottomMaxBtn->property("iconName")
                                                                     .toString() ==
                                                                 (qmlShellCtrl->windowMaximized()
@@ -1355,7 +1350,7 @@ int main(int argc, char* argv[]) {
                                                         lbItem->findChild<QQuickItem*>(
                                                             QStringLiteral(
                                                                 "lightboxBottomMaximizeBtn"));
-                                                    if (inVideoMode && lbWinChromeV &&
+                                                    if (inVideoMode && !lbWinChromeV &&
                                                         lbBottomMaxV) {
                                                         const bool wasMaxV =
                                                             qmlShellCtrl->windowMaximized();

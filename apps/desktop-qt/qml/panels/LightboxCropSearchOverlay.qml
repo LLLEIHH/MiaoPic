@@ -199,7 +199,7 @@ Item {
             right: parent.right
             rightMargin: AppShellController.inspectorOpen ? (Theme.inspectorWidth + 24) : 18
             top: parent.top
-            topMargin: Theme.topHudHeight + 8
+            topMargin: 18
             bottom: parent.bottom
             bottomMargin: 92
         }
