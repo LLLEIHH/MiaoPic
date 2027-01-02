@@ -982,8 +982,12 @@ int main(int argc, char* argv[]) {
                                                 sendClick(sidebarRowPt, Qt::RightButton);
                                                 const bool folderMenuBlocked = !isMenuOpen(ctxMenu);
 
-                                                // 2b) 验证小图（120×90）100% 物理像素缩放不卡死在 1.0x
+                                                // 2b) 验证小图（120×90）100% 物理像素缩放不卡死在 1.0x，以及大图/视频灯箱窗口最大化与还原
                                                 bool smallActualOk = false;
+                                                bool lbMaxControlsOk = false;
+                                                bool lbVideoMaxOk = false;
+                                                auto* topHud = smokeWin->findChild<QQuickItem*>(
+                                                    QStringLiteral("topSearchHud"));
                                                 auto* lbItem = qobject_cast<QQuickItem*>(
                                                     lightboxLoader->property("item")
                                                         .value<QObject*>());
@@ -1006,10 +1010,64 @@ int main(int argc, char* argv[]) {
                                                         qAbs(smallPhysW - 120.0) < 1.5 &&
                                                         qAbs(smallPhysH - 90.0) < 1.5 &&
                                                         smallPct == 100;
+
+                                                    auto* lbWinChrome = lbItem->findChild<QQuickItem*>(
+                                                        QStringLiteral("lightboxWindowChrome"));
+                                                    auto* lbCapBtns = lbItem->findChild<QQuickItem*>(
+                                                        QStringLiteral("lightboxWindowCaptionButtons"));
+                                                    auto* lbBottomMaxBtn =
+                                                        lbItem->findChild<QQuickItem*>(
+                                                            QStringLiteral(
+                                                                "lightboxBottomMaximizeBtn"));
+                                                    const bool topHudHitYielded =
+                                                        topHud &&
+                                                        !topHud->property("hitTestActive").toBool();
+                                                    if (lbWinChrome && lbCapBtns &&
+                                                        lbBottomMaxBtn && topHudHitYielded) {
+                                                        const bool wasMax =
+                                                            qmlShellCtrl->windowMaximized();
+                                                        QMetaObject::invokeMethod(
+                                                            lbItem, "toggleWindowMaximize");
+                                                        QElapsedTimer maxWait;
+                                                        maxWait.start();
+                                                        while (qmlShellCtrl->windowMaximized() ==
+                                                                   wasMax &&
+                                                               maxWait.elapsed() < 1500) {
+                                                            QCoreApplication::processEvents(
+                                                                QEventLoop::AllEvents, 16);
+                                                        }
+                                                        const bool toggledOnce =
+                                                            qmlShellCtrl->windowMaximized() !=
+                                                                wasMax &&
+                                                            lbCapBtns->property("maximized")
+                                                                    .toBool() ==
+                                                                qmlShellCtrl->windowMaximized() &&
+                                                            lbBottomMaxBtn->property("iconName")
+                                                                    .toString() ==
+                                                                (qmlShellCtrl->windowMaximized()
+                                                                     ? QStringLiteral("win-restore")
+                                                                     : QStringLiteral("win-max"));
+                                                        QMetaObject::invokeMethod(
+                                                            lbItem, "toggleWindowMaximize");
+                                                        maxWait.restart();
+                                                        while (qmlShellCtrl->windowMaximized() !=
+                                                                   wasMax &&
+                                                               maxWait.elapsed() < 1500) {
+                                                            QCoreApplication::processEvents(
+                                                                QEventLoop::AllEvents, 16);
+                                                        }
+                                                        lbMaxControlsOk =
+                                                            toggledOnce &&
+                                                            qmlShellCtrl->windowMaximized() ==
+                                                                wasMax;
+                                                    }
                                                 }
 
                                                 QMetaObject::invokeMethod(lightboxLoader, "close");
                                                 QCoreApplication::processEvents();
+                                                const bool topHudHitRestored =
+                                                    topHud &&
+                                                    topHud->property("hitTestActive").toBool();
 
                                                 // 3) 验证详情面板已移除“大图/复制/拖出”按钮，“在文件夹中显示”与“默认应用打开”位于星级同行，且与“打开链接”图标不同
                                                 auto* inspPanel = smokeWin->findChild<QQuickItem*>(
@@ -1262,6 +1320,75 @@ int main(int argc, char* argv[]) {
                                                     tallCleanupOk =
                                                         (lbItem->property("hiResActiveEdge")
                                                              .toInt() == 0);
+
+                                                    // 4b) 验证视频播放灯箱模式同样具备窗口最大化与还原能力
+                                                    QVariantMap videoMeta{
+                                                        {QStringLiteral("id"),
+                                                         QStringLiteral("smoke_video_max_check")},
+                                                        {QStringLiteral("fileName"),
+                                                         QStringLiteral("demo_clip.mp4")},
+                                                        {QStringLiteral("ext"),
+                                                         QStringLiteral("MP4")},
+                                                        {QStringLiteral("mediaKind"),
+                                                         QStringLiteral("video")},
+                                                        {QStringLiteral("isVideo"), true},
+                                                        {QStringLiteral("absPath"),
+                                                         smokePngPath},
+                                                        {QStringLiteral("naturalWidth"), 1920},
+                                                        {QStringLiteral("naturalHeight"), 1080},
+                                                        {QStringLiteral("dimensions"),
+                                                         QStringLiteral("1920×1080 px")},
+                                                        {QStringLiteral("isOffline"), false},
+                                                    };
+                                                    QMetaObject::invokeMethod(
+                                                        lbItem, "openStandalone",
+                                                        Q_ARG(QVariant,
+                                                              QVariant::fromValue(videoMeta)));
+                                                    QCoreApplication::processEvents();
+                                                    const bool inVideoMode =
+                                                        lbItem->property("useVideoPipeline")
+                                                            .toBool();
+                                                    auto* lbWinChromeV =
+                                                        lbItem->findChild<QQuickItem*>(
+                                                            QStringLiteral("lightboxWindowChrome"));
+                                                    auto* lbBottomMaxV =
+                                                        lbItem->findChild<QQuickItem*>(
+                                                            QStringLiteral(
+                                                                "lightboxBottomMaximizeBtn"));
+                                                    if (inVideoMode && lbWinChromeV &&
+                                                        lbBottomMaxV) {
+                                                        const bool wasMaxV =
+                                                            qmlShellCtrl->windowMaximized();
+                                                        QMetaObject::invokeMethod(
+                                                            lbItem, "toggleWindowMaximize");
+                                                        QElapsedTimer vMaxWait;
+                                                        vMaxWait.start();
+                                                        while (qmlShellCtrl->windowMaximized() ==
+                                                                   wasMaxV &&
+                                                               vMaxWait.elapsed() < 1500) {
+                                                            QCoreApplication::processEvents(
+                                                                QEventLoop::AllEvents, 16);
+                                                        }
+                                                        const bool vToggled =
+                                                            qmlShellCtrl->windowMaximized() !=
+                                                            wasMaxV;
+                                                        QMetaObject::invokeMethod(
+                                                            lbItem, "toggleWindowMaximize");
+                                                        vMaxWait.restart();
+                                                        while (qmlShellCtrl->windowMaximized() !=
+                                                                   wasMaxV &&
+                                                               vMaxWait.elapsed() < 1500) {
+                                                            QCoreApplication::processEvents(
+                                                                QEventLoop::AllEvents, 16);
+                                                        }
+                                                        lbVideoMaxOk =
+                                                            vToggled &&
+                                                            qmlShellCtrl->windowMaximized() ==
+                                                                wasMaxV;
+                                                    }
+                                                    QMetaObject::invokeMethod(lightboxLoader,
+                                                                              "close");
+                                                    QCoreApplication::processEvents();
                                                 }
 
                                                 const bool lightboxGuardOk = galleryMenuOpened &&
@@ -1269,6 +1396,9 @@ int main(int argc, char* argv[]) {
                                                                              assetMenuBlocked &&
                                                                              folderMenuBlocked &&
                                                                              smallActualOk &&
+                                                                             lbMaxControlsOk &&
+                                                                             topHudHitRestored &&
+                                                                             lbVideoMaxOk &&
                                                                              tallActualOk &&
                                                                              tallHiResDecodedOk &&
                                                                              tallCleanupOk &&
@@ -1277,11 +1407,15 @@ int main(int argc, char* argv[]) {
                                                     << QStringLiteral(
                                                            "[Smoke Lightbox] galleryMenu=%1 "
                                                            "lbOpen=%2 assetBlocked=%3 "
-                                                           "folderBlocked=%4")
+                                                           "folderBlocked=%4 maxImg=%5 "
+                                                           "hudRestored=%6 maxVid=%7")
                                                            .arg(galleryMenuOpened ? 1 : 0)
                                                            .arg(lbOpened ? 1 : 0)
                                                            .arg(assetMenuBlocked ? 1 : 0)
-                                                           .arg(folderMenuBlocked ? 1 : 0);
+                                                           .arg(folderMenuBlocked ? 1 : 0)
+                                                           .arg(lbMaxControlsOk ? 1 : 0)
+                                                           .arg(topHudHitRestored ? 1 : 0)
+                                                           .arg(lbVideoMaxOk ? 1 : 0);
                                                 if (!lightboxGuardOk) {
                                                     QCoreApplication::exit(15);
                                                     return;

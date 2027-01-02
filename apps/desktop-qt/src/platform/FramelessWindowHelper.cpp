@@ -532,6 +532,16 @@ bool FramelessWindowHelper::handleWin32Message(void* rawHwnd, unsigned int msg, 
             syncQtCustomMargins(HIWORD(wParam));
             return false;
 
+        case WM_NCMOUSEMOVE:
+            if (wParam == HTCAPTION || wParam == HTMAXBUTTON) {
+                const quint64 nowTick = GetTickCount64();
+                if (nowTick - m_lastNcMoveNotifyTick >= 80u) {
+                    m_lastNcMoveNotifyTick = nowTick;
+                    emit nonClientMouseMoved();
+                }
+            }
+            return false;
+
         case WM_NCMOUSELEAVE:
             m_maxButtonPressed = false;
             setMaxHovered(false);

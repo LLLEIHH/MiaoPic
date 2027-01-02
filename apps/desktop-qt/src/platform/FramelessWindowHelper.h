@@ -27,8 +27,14 @@ public:
     void attach(QQuickWindow* window);
     void detach();
 
-    void setTitleBarHeight(double h) { m_titleBarHeight = h > 0.0 ? h : 40.0; }
-    void setMaximizeButtonRect(const QRectF& r) { m_maximizeBtnRect = r; }
+    void setTitleBarHeight(double h) { m_titleBarHeight = h >= 0.0 ? h : 0.0; }
+    void setMaximizeButtonRect(const QRectF& r) {
+        m_maximizeBtnRect = r;
+        if (!m_maximizeBtnRect.isValid()) {
+            m_maxButtonPressed = false;
+            setMaxHovered(false);
+        }
+    }
     void setInteractiveRects(const QVector<QRectF>& rects) { m_interactiveRects = rects; }
     void setDarkMode(bool dark);
     void setBackdropBlurEnabled(bool enabled);
@@ -47,6 +53,7 @@ signals:
     void maximizeHoveredChanged(bool hovered);
     void nativeMaximizedChanged(bool maximized);
     void nonClientMousePressed();
+    void nonClientMouseMoved();
     void backdropBlurActiveChanged(bool active);
 
 private:
@@ -76,6 +83,7 @@ private:
     bool m_backdropBlurActive = false;
     double m_titleBarHeight = 40.0;
     double m_resizeBorder = 5.0;
+    quint64 m_lastNcMoveNotifyTick = 0;
     QRectF m_maximizeBtnRect;
     QVector<QRectF> m_interactiveRects;
 };

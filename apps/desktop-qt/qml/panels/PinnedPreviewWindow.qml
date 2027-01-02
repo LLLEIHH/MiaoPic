@@ -11,8 +11,38 @@ Window {
     property real imgZoom: 1.0
     property real winOpacity: 1.0
     property var cachedMeta: ({})
+    property bool maximizedState: false
+    property var normalGeometry: null
 
     readonly property var meta: pinWin.cachedMeta
+
+    function toggleMaximize(): void {
+        if (!pinWin.maximizedState) {
+            pinWin.normalGeometry = { x: pinWin.x, y: pinWin.y, width: pinWin.width, height: pinWin.height }
+            const avail = AppShellController.windowAvailableGeometry(pinWin)
+            if (avail && Number(avail.width) >= pinWin.minimumWidth && Number(avail.height) >= pinWin.minimumHeight) {
+                pinWin.x = Number(avail.x)
+                pinWin.y = Number(avail.y)
+                pinWin.width = Number(avail.width)
+                pinWin.height = Number(avail.height)
+                pinWin.maximizedState = true
+                return
+            }
+            pinWin.showMaximized()
+            pinWin.maximizedState = true
+            return
+        }
+        pinWin.maximizedState = false
+        if (pinWin.visibility === Window.Maximized) {
+            pinWin.showNormal()
+        }
+        if (pinWin.normalGeometry) {
+            pinWin.x = Number(pinWin.normalGeometry.x)
+            pinWin.y = Number(pinWin.normalGeometry.y)
+            pinWin.width = Number(pinWin.normalGeometry.width)
+            pinWin.height = Number(pinWin.normalGeometry.height)
+        }
+    }
 
     function resolveAssetMeta(id: string): var {
         if (!id || id.length === 0) return ({})
@@ -27,6 +57,8 @@ Window {
     }
 
     onClosing: {
+        pinWin.maximizedState = false
+        pinWin.normalGeometry = null
         pinWin.assetId = ""
         pinWin.cachedMeta = ({})
     }
@@ -73,25 +105,64 @@ Window {
         sequences: [StandardKey.Cancel]
         onActivated: pinWin.close()
     }
+    Shortcut {
+        sequence: ShortcutRegistry.seqToggleMaximize
+        context: Qt.WindowShortcut
+        enabled: !AppShellController.shortcutRecording
+        onActivated: pinWin.toggleMaximize()
+    }
 
     Rectangle {
         id: frame
         anchors.fill: parent
         color: Theme.bgCanvas
-        border.width: 1
+        border.width: pinWin.maximizedState ? 0 : 1
         border.color: Theme.borderStrong
 
         ColumnLayout {
             anchors.fill: parent
             spacing: 0
 
-            // 极简拖拽标题栏
+            // 极简拖拽标题栏（支持双击最大化/还原与最大化态拖拽还原）
             Rectangle {
                 Layout.fillWidth: true
                 implicitHeight: 32
                 color: Theme.bgChrome
 
-                MouseArea { anchors.fill: parent; onPressed: pinWin.startSystemMove() }
+                MouseArea {
+                    anchors.fill: parent
+                    property real pressX: 0
+                    property real pressY: 0
+                    property bool dragStarted: false
+                    onPressed: (m) => {
+                        if (m.button !== Qt.LeftButton) return
+                        pressX = m.x
+                        pressY = m.y
+                        dragStarted = false
+                    }
+                    onPositionChanged: (m) => {
+                        if (!pressed || dragStarted) return
+                        if (Math.abs(m.x - pressX) >= 4 || Math.abs(m.y - pressY) >= 4) {
+                            dragStarted = true
+                            if (pinWin.maximizedState && pinWin.normalGeometry) {
+                                const ratioX = pinWin.width > 0 ? Math.max(0.1, Math.min(0.9, pressX / pinWin.width)) : 0.5
+                                const nw = Number(pinWin.normalGeometry.width)
+                                const nh = Number(pinWin.normalGeometry.height)
+                                const gx = pinWin.x + m.x
+                                const gy = pinWin.y + m.y
+                                pinWin.maximizedState = false
+                                pinWin.width = nw
+                                pinWin.height = nh
+                                pinWin.x = Math.round(gx - nw * ratioX)
+                                pinWin.y = Math.round(gy - pressY)
+                            }
+                            pinWin.startSystemMove()
+                        }
+                    }
+                    onDoubleClicked: (m) => {
+                        if (m.button === Qt.LeftButton) pinWin.toggleMaximize()
+                    }
+                }
 
                 RowLayout {
                     anchors { fill: parent; leftMargin: 8; rightMargin: 6 }
@@ -115,6 +186,17 @@ Window {
                         onClicked: pinWin.winOpacity = pinWin.winOpacity > 0.9 ? 0.72 : (pinWin.winOpacity > 0.6 ? 0.45 : 1.0)
                         MTooltip { visible: opacityToggleBtn.hovered; text: "循环切换窗口透明度 (100% / 72% / 45%)" }
                     }
+                    MIconButton {
+                        objectName: "pinnedPreviewMaxBtn"
+                        iconName: pinWin.maximizedState ? "win-restore" : "win-max"
+                        iconSize: 12
+                        circular: true
+                        active: pinWin.maximizedState
+                        tooltipText: (pinWin.maximizedState ? "还原窗口 (" : "最大化窗口 (")
+                            + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleMaximize) + ")"
+                        buttonSize: 24
+                        onClicked: pinWin.toggleMaximize()
+                    }
                     MIconButton { iconName: "close"; iconSize: 12; circular: true; tooltipText: "关闭置顶窗口 (Esc)"; buttonSize: 24; onClicked: pinWin.close() }
                 }
             }
@@ -136,7 +218,7 @@ Window {
 
                 MouseArea {
                     anchors.fill: parent
-                    onPressed: pinWin.startSystemMove()
+                    onPressed: if (!pinWin.maximizedState) pinWin.startSystemMove()
                     onDoubleClicked: pinWin.imgZoom = 1.0
                     onWheel: (w) => {
                         const f = w.angleDelta.y > 0 ? 1.15 : (1.0 / 1.15)
@@ -146,7 +228,7 @@ Window {
             }
         }
 
-        // 无边框置顶窗口八向边缘缩放热区（避免 `Qt.FramelessWindowHint` 下无法拉伸窗口）
+        // 无边框置顶窗口八向边缘缩放热区（避免 `Qt.FramelessWindowHint` 下无法拉伸窗口；最大化时自动停用）
         Repeater {
             model: [
                 { l: true,  r: false, t: false, b: false, cur: Qt.SizeHorCursor,   edges: Qt.LeftEdge },
@@ -164,6 +246,8 @@ Window {
                 readonly property bool isCorner: (edgeZone.modelData.l || edgeZone.modelData.r) && (edgeZone.modelData.t || edgeZone.modelData.b)
                 readonly property int edgeSize: isCorner ? 8 : 6
 
+                visible: !pinWin.maximizedState
+                enabled: !pinWin.maximizedState
                 x: edgeZone.modelData.l ? 0 : (edgeZone.modelData.r ? frame.width - edgeSize : 8)
                 y: edgeZone.modelData.t ? 0 : (edgeZone.modelData.b ? frame.height - edgeSize : 8)
                 width: (edgeZone.modelData.l || edgeZone.modelData.r) ? edgeSize : Math.max(0, frame.width - 16)

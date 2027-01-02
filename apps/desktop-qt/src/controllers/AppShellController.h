@@ -217,6 +217,8 @@ public:
     Q_INVOKABLE void setTitleBarHeight(double h) { m_frameless.setTitleBarHeight(h); }
     Q_INVOKABLE void setMaximizeButtonRect(double x, double y, double w, double h) { m_frameless.setMaximizeButtonRect(QRectF(x, y, w, h)); }
     Q_INVOKABLE void setTitleBarInteractiveRects(const QVariantList& rects);
+    /// 返回目标窗口所在屏幕的可用工作区（自动避让任务栏并兼容多屏 DPI），供无边框衍生窗实现窗口最大化/还原。
+    Q_INVOKABLE QVariantMap windowAvailableGeometry(QObject* windowObj) const;
 
     // 独立白板窗口管理、Win32 无边框/置顶、跨窗命中与几何持久化
     void setBoardDetached(bool detached);
@@ -348,6 +350,7 @@ signals:
     void windowStateChanged();
     void windowDprChanged();
     void maxButtonHoveredChanged();
+    void nonClientMouseMoved();
     void textEngineSummaryChanged();
     void toastChanged();
     void dockNoticeChanged();

@@ -12,6 +12,8 @@ Item {
     property bool open: false
     property bool closing: false
     property int currentIndex: -1
+    property Item windowRoot: null
+    property bool modalOccluded: false
     property bool occludedByOverlay: false
     property real revealProgress: 0.0
     property var heroRect: null
@@ -140,15 +142,27 @@ Item {
     property string pendingSaveFrameFormat: "auto"
     readonly property bool anyNativeHdrWindowActive: hdrStageItem.nativeHdrWindowActive || videoStageItem.nativeHdrWindowActive
     readonly property real inspectorReserve: AppShellController.inspectorOpen ? Theme.inspectorWidth : 0
-    // 原生 HDR 子视口底部固定预留底栏安全区（与 barVisible 解耦），杜绝 1.8s 闲置淡隐/鼠标移动反复重建 DXGI SwapChain 且绝不遮挡底栏
+    readonly property real topChromeReserve: 48
+    readonly property bool hdrVideoNativeReserve: lightbox.useVideoPipeline && videoStageItem.isHdrVideo && HdrDisplayMonitor.effectiveHdrOutput
+    // 原生 HDR 子视口顶部与底部均固定预留安全区（与 barVisible 解耦），
+    // 杜绝 1.8s 闲置淡隐/鼠标移动反复重建 DXGI SwapChain，且绝不遮挡顶部窗控三键/标题拖拽区与底栏
+    readonly property real hdrTopReserve: (lightbox.useHdrGpuPipeline || lightbox.hdrVideoNativeReserve) ? lightbox.topChromeReserve : 0
     readonly property real hdrBottomReserve: lightbox.useHdrGpuPipeline
         ? 116
-        : ((lightbox.useVideoPipeline && videoStageItem.isHdrVideo && HdrDisplayMonitor.effectiveHdrOutput) ? 146 : 0)
-    readonly property real stageCenterY: (stageArea.height - lightbox.hdrBottomReserve) * 0.5
+        : (lightbox.hdrVideoNativeReserve ? 146 : 0)
+    readonly property real stageCenterY: lightbox.hdrTopReserve + (stageArea.height - lightbox.hdrTopReserve - lightbox.hdrBottomReserve) * 0.5
     readonly property real availW: Math.max(120, stageArea.width - inspectorReserve - 32)
     readonly property real availH: Math.max(120, stageArea.height - (lightbox.useVideoPipeline
-        ? (lightbox.filmstripOpen ? 246 : 190)
-        : (lightbox.filmstripOpen ? 168 : (lightbox.useHdrGpuPipeline ? 132 : 124))))
+        ? (lightbox.filmstripOpen
+            ? (lightbox.hdrVideoNativeReserve ? 264 : 246)
+            : (lightbox.hdrVideoNativeReserve ? 210 : 190))
+        : (lightbox.filmstripOpen
+            ? (lightbox.useHdrGpuPipeline ? 216 : 168)
+            : (lightbox.useHdrGpuPipeline ? 180 : 124))))
+    readonly property bool titleDragAllowed: lightbox.open && !lightbox.closing
+        && !lightbox.modalOccluded
+        && lightbox.zoomScale <= 1.01
+        && !lightbox.annotateMode && !lightbox.eyedropperMode && !lightbox.cropSearchMode
     readonly property int effectiveNaturalW: {
         if (lightbox.useVideoPipeline && videoStageItem.naturalWidth > 0) return videoStageItem.naturalWidth
         if (lightbox.naturalW > 0) return lightbox.naturalW
@@ -327,6 +341,45 @@ Item {
     function rotateCcw(): void { lightbox.rotationDeg = (lightbox.rotationDeg + 270) % 360 }
     function cycleGrid(): void { lightbox.gridMode = (lightbox.gridMode + 1) % 5 }
     function wakeChrome(): void { lightbox.barVisible = true; barIdleTimer.restart() }
+    function toggleWindowMaximize(): void { AppShellController.toggleMaximizeWindow(); lightbox.wakeChrome() }
+
+    function syncHitTestRegions(): void {
+        if (!lightbox.open || lightbox.closing) return
+        if (lightbox.modalOccluded) {
+            AppShellController.setTitleBarHeight(0)
+            AppShellController.setMaximizeButtonRect(0, 0, 0, 0)
+            AppShellController.setTitleBarInteractiveRects([])
+            return
+        }
+        const refRoot = lightbox.windowRoot ? lightbox.windowRoot : lightbox
+        const maxPos = topCaptionButtons.maxButton.mapToItem(refRoot, 0, 0)
+        AppShellController.setMaximizeButtonRect(
+            maxPos.x, maxPos.y, topCaptionButtons.maxButton.width, topCaptionButtons.maxButton.height)
+
+        if (!lightbox.titleDragAllowed) {
+            AppShellController.setTitleBarHeight(0)
+            AppShellController.setTitleBarInteractiveRects([])
+            return
+        }
+
+        AppShellController.setTitleBarHeight(lightbox.topChromeReserve)
+        const items = [topCaptionButtons.minButton, topCaptionButtons.closeButton, animControlBar]
+        const rects = []
+        for (let i = 0; i < items.length; ++i) {
+            const it = items[i]
+            if (!it || !it.visible || it.width <= 0 || it.height <= 0) continue
+            const p = it.mapToItem(refRoot, 0, 0)
+            rects.push({ x: p.x, y: p.y, w: it.width, h: it.height })
+        }
+        AppShellController.setTitleBarInteractiveRects(rects)
+    }
+
+    onOpenChanged: if (lightbox.open) { Qt.callLater(() => lightbox.syncHitTestRegions()); hitSyncTimer.restart() }
+    onClosingChanged: if (lightbox.closing) hitSyncTimer.stop()
+    onModalOccludedChanged: if (lightbox.open) { Qt.callLater(() => lightbox.syncHitTestRegions()); hitSyncTimer.restart() }
+    onTitleDragAllowedChanged: if (lightbox.open) hitSyncTimer.restart()
+    onWidthChanged: if (lightbox.open) hitSyncTimer.restart()
+    onHeightChanged: if (lightbox.open) hitSyncTimer.restart()
 
     function toggleEyedropper(): void {
         lightbox.eyedropperMode = !lightbox.eyedropperMode
@@ -680,7 +733,25 @@ Item {
     }
     Timer {
         id: barIdleTimer; interval: 1800; repeat: false
-        onTriggered: if (lightbox.open && !bottomBar.hovered && !filmstrip.hovered && !hdrControlBar.hovered && !videoControlBar.hovered && !videoStageItem.scrubbing && !lightbox.annotateMode && !lightbox.eyedropperMode && !lightbox.cropSearchMode) lightbox.barVisible = false
+        onTriggered: if (lightbox.open && !bottomBar.hovered && !filmstrip.hovered && !hdrControlBar.hovered && !videoControlBar.hovered && !topWinHover.hovered && !AppShellController.maxButtonHovered && !videoStageItem.scrubbing && !lightbox.annotateMode && !lightbox.eyedropperMode && !lightbox.cropSearchMode) lightbox.barVisible = false
+    }
+    Timer {
+        id: hitSyncTimer; interval: 35; repeat: false
+        onTriggered: lightbox.syncHitTestRegions()
+    }
+    Connections {
+        target: AppShellController
+        function onWindowStateChanged(): void {
+            if (!lightbox.open) return
+            hitSyncTimer.restart()
+            lightbox.wakeChrome()
+        }
+        function onMaxButtonHoveredChanged(): void {
+            if (lightbox.open && AppShellController.maxButtonHovered) lightbox.wakeChrome()
+        }
+        function onNonClientMouseMoved(): void {
+            if (lightbox.open && !lightbox.modalOccluded) lightbox.wakeChrome()
+        }
     }
 
     FileDialog {
@@ -872,7 +943,7 @@ Item {
                     && !lightbox.occludedByOverlay && !bottomBar.popupOpen && !videoControlBar.popupOpen && !lightbox.filmstripOpen
                     && !lightbox.eyedropperMode && !lightbox.annotateMode && !lightbox.cropSearchMode && lightbox.gridMode === 0
                     && lightbox.rotationDeg === 0 && lightbox.bgMode !== 3
-                viewportStageRect: Qt.rect(lightbox.x, lightbox.y, Math.max(0, stageArea.width - lightbox.inspectorReserve), Math.max(0, stageArea.height - lightbox.hdrBottomReserve))
+                viewportStageRect: Qt.rect(lightbox.x, lightbox.y + lightbox.hdrTopReserve, Math.max(0, stageArea.width - lightbox.inspectorReserve), Math.max(0, stageArea.height - lightbox.hdrTopReserve - lightbox.hdrBottomReserve))
                 imageTargetRect: Qt.rect(lightbox.x + lightbox.targetFrameX, lightbox.y + lightbox.targetFrameY, lightbox.targetFrameW, lightbox.targetFrameH)
                 visible: lightbox.videoActiveShowing && !nativeHdrWindowActive
                 onViewportHovered: lightbox.wakeChrome()
@@ -960,7 +1031,7 @@ Item {
                     && !lightbox.occludedByOverlay && !bottomBar.popupOpen && !lightbox.filmstripOpen
                     && !lightbox.eyedropperMode && !lightbox.annotateMode && !lightbox.cropSearchMode && lightbox.gridMode === 0
                     && lightbox.rotationDeg === 0 && lightbox.bgMode !== 3
-                viewportStageRect: Qt.rect(lightbox.x, lightbox.y, Math.max(0, stageArea.width - lightbox.inspectorReserve), Math.max(0, stageArea.height - lightbox.hdrBottomReserve))
+                viewportStageRect: Qt.rect(lightbox.x, lightbox.y + lightbox.hdrTopReserve, Math.max(0, stageArea.width - lightbox.inspectorReserve), Math.max(0, stageArea.height - lightbox.hdrTopReserve - lightbox.hdrBottomReserve))
                 imageTargetRect: Qt.rect(lightbox.x + lightbox.targetFrameX, lightbox.y + lightbox.targetFrameY, lightbox.targetFrameW, lightbox.targetFrameH)
                 visible: lightbox.useHdrGpuPipeline && status === "ready" && !nativeHdrWindowActive
                 onViewportHovered: lightbox.wakeChrome()
@@ -1211,9 +1282,12 @@ Item {
         }
 
         GlassSurface {
+            id: animControlBar
             visible: lightbox.animActiveShowing && lightbox.barVisible
-            anchors { left: parent.left; leftMargin: 18; top: parent.top; topMargin: 16 }
+            anchors { left: parent.left; leftMargin: 18; top: parent.top; topMargin: 9 }
             z: 20; cornerRadius: 17; implicitHeight: 34; implicitWidth: animBarRow.implicitWidth + 20
+            onVisibleChanged: if (lightbox.open) hitSyncTimer.restart()
+            onWidthChanged: if (lightbox.open) hitSyncTimer.restart()
             enableBackdropBlur: false
             tintColor: Theme.glassHud
             borderColor: Theme.borderHud
@@ -1283,6 +1357,62 @@ Item {
                 onClicked: lightbox.next()
             }
             MTooltip { visible: nextNavMouse.containsMouse; text: "下一张 (→)" }
+        }
+    }
+
+    // 顶部右上角无边框窗口控制胶囊（最小化 / 最大化还原 + Win11 Snap Layout / 关闭窗口，大图预览与视频播放共用）
+    Item {
+        id: topWindowChrome
+        objectName: "lightboxWindowChrome"
+        readonly property bool videoPlayingIdle: lightbox.useVideoPipeline && videoStageItem.playing && !lightbox.barVisible
+        readonly property bool chromeHot: lightbox.barVisible || topWinHover.hovered || AppShellController.maxButtonHovered
+        readonly property real targetOpacity: lightbox.open
+            ? (chromeHot ? 1.0 : (videoPlayingIdle ? 0.0 : 0.55))
+            : 0.0
+
+        anchors { top: parent.top; right: parent.right; topMargin: 8; rightMargin: 8 }
+        z: 30
+        width: topWinCapsule.implicitWidth
+        height: topWinCapsule.implicitHeight
+        visible: lightbox.open || lightbox.closing
+        opacity: lightbox.chromeRevealOpacity * topWindowChrome.targetOpacity
+        Behavior on opacity { NumberAnimation { duration: topWindowChrome.chromeHot ? Theme.animFast : Theme.animExit; easing.type: Easing.OutCubic } }
+
+        onXChanged: if (lightbox.open) hitSyncTimer.restart()
+        onWidthChanged: if (lightbox.open) hitSyncTimer.restart()
+
+        GlassSurface {
+            id: topWinCapsule
+            anchors.fill: parent
+            implicitWidth: topCaptionButtons.implicitWidth + 6
+            implicitHeight: topCaptionButtons.implicitHeight + 6
+            enableBackdropBlur: false
+            tintColor: Theme.glassHud
+            borderColor: Theme.borderHud
+            cornerRadius: Theme.radiusMd
+            enableShadow: true
+            enableHighlight: true
+            shadowOffsetY: Theme.isDark ? 6.0 : 4.0
+            shadowBlur: Theme.isDark ? 14.0 : 10.0
+        }
+
+        HoverHandler {
+            id: topWinHover
+            onHoveredChanged: if (hovered) lightbox.wakeChrome()
+        }
+
+        WindowCaptionButtons {
+            id: topCaptionButtons
+            objectName: "lightboxWindowCaptionButtons"
+            anchors.centerIn: parent
+            buttonWidth: 34
+            buttonHeight: 30
+            iconSize: 13
+            maximized: AppShellController.windowMaximized
+            maxHovered: AppShellController.maxButtonHovered
+            onMinimizeRequested: AppShellController.minimizeWindow()
+            onToggleMaximizeRequested: lightbox.toggleWindowMaximize()
+            onCloseRequested: AppShellController.closeWindow()
         }
     }
 

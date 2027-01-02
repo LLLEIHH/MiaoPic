@@ -69,6 +69,7 @@ Item {
     }
     Shortcut { sequence: ShortcutRegistry.seqToggleSidebarAlt; enabled: scRoot.galleryOk; onActivated: AppShellController.toggleSidebar() }
     Shortcut { sequence: ShortcutRegistry.seqToggleInspector; enabled: scRoot.baseOk; onActivated: AppShellController.toggleInspector() }
+    Shortcut { sequence: ShortcutRegistry.seqToggleMaximize; enabled: scRoot.baseOk; onActivated: AppShellController.toggleMaximizeWindow() }
     Shortcut {
         sequence: ShortcutRegistry.seqToggleFilterBar
         enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen)

@@ -10,6 +10,7 @@ Item {
 
     property Item backdropSource: null
     property Item windowRoot: null
+    property bool hitTestActive: true
     property bool scrollThrottled: false
     property bool backdropFrozen: false
 
@@ -68,7 +69,7 @@ Item {
     function runClipboardImageSearch(): void { omniBar.runClipboardImageSearch() }
 
     function syncHitTestRegions(): void {
-        if (!hudRoot.windowRoot) return
+        if (!hudRoot.hitTestActive || !hudRoot.windowRoot) return
         AppShellController.setTitleBarHeight(hudRoot.y + hudRoot.height + 2)
         const maxPos = captionButtons.maxButton.mapToItem(hudRoot.windowRoot, 0, 0)
         AppShellController.setMaximizeButtonRect(maxPos.x, maxPos.y, captionButtons.maxButton.width, captionButtons.maxButton.height)
@@ -125,15 +126,23 @@ Item {
     implicitHeight: Theme.topHudHeight
     height: Theme.topHudHeight
 
-    onXChanged: syncTimer.restart()
-    onYChanged: syncTimer.restart()
-    onWidthChanged: syncTimer.restart()
-    Component.onCompleted: syncTimer.restart()
+    onXChanged: if (hudRoot.hitTestActive) syncTimer.restart()
+    onYChanged: if (hudRoot.hitTestActive) syncTimer.restart()
+    onWidthChanged: if (hudRoot.hitTestActive) syncTimer.restart()
+    onHitTestActiveChanged: {
+        if (hudRoot.hitTestActive) {
+            syncTimer.restart()
+            Qt.callLater(() => hudRoot.syncHitTestRegions())
+        } else {
+            syncTimer.stop()
+        }
+    }
+    Component.onCompleted: if (hudRoot.hitTestActive) syncTimer.restart()
 
     Connections {
         target: AppShellController
-        function onWindowStateChanged(): void { syncTimer.restart() }
-        function onSidebarChanged(): void { syncTimer.restart() }
+        function onWindowStateChanged(): void { if (hudRoot.hitTestActive) syncTimer.restart() }
+        function onSidebarChanged(): void { if (hudRoot.hitTestActive) syncTimer.restart() }
     }
 
     Timer { id: syncTimer; interval: 35; repeat: false; onTriggered: hudRoot.syncHitTestRegions() }

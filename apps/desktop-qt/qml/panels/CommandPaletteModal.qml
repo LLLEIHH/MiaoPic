@@ -58,6 +58,7 @@ MGlassSplitModal {
         list.push({ id: "toggleFilterBar", icon: "filter", title: "视觉筛选条", meta: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleFilterBar), badge: "筛选", kw: "格式 画幅 分辨率 星级" })
         list.push({ id: "toggleHue", icon: "palette", title: "色相探索条", meta: "", badge: "筛选", kw: "颜色 主色调 色系" })
         list.push({ id: "toggleTheme", icon: Theme.isDark ? "sun" : "moon", title: Theme.isDark ? "切换浅色主题" : "切换深色主题", meta: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleTheme), badge: "外观", kw: "深色 浅色 暗黑 明亮 主题" })
+        list.push({ id: "toggleMaximize", icon: AppShellController.windowMaximized ? "win-restore" : "win-max", title: AppShellController.windowMaximized ? "还原窗口" : "最大化窗口", meta: ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleMaximize), badge: "窗口", kw: "最大化 还原 缩放 全屏 maximize restore" })
         if (libOpen && !readOnly) {
             list.push({ id: "import", icon: "import", title: "导入素材", meta: "", badge: "导入", kw: "图片 文件夹 Eagle" })
             if (LibraryController.libraryKind === "indexed") {

@@ -507,6 +507,7 @@ Window {
                     objectName: "topSearchHud"
                     visible: !lightbox.fullyOpaque && !modalsHost.compareOpen
                     enabled: !lightbox.open
+                    hitTestActive: !lightbox.open && !modalsHost.compareOpen
                     anchors { top: parent.top; left: parent.left; right: parent.right }
                     z: 30
                     backdropSource: stageBackdrop
@@ -846,7 +847,9 @@ Window {
             sourceComponent: Component {
                 LightboxOverlay {
                     anchors.fill: parent
-                    occludedByOverlay: root.anyModalOpen || topSearchHud.omniFocused || toastBanner.visible
+                    windowRoot: shellRoot
+                    modalOccluded: root.anyModalOpen || topSearchHud.omniFocused
+                    occludedByOverlay: modalOccluded || toastBanner.visible
                     onRequestClose: lightbox.close()
                     onCloseFinished: if (!lightbox.open) lightboxUnloadTimer.restart()
                     onOpenPluginStoreRequested: (pid) => modalsHost.openPluginStore(pid)
@@ -943,6 +946,13 @@ Window {
                 lightbox.open ? "lightbox" : (AppShellController.activePage === "board" ? "board" : "gallery"),
                 galleryView.selectedAssetIds
             )
+            onCompareOpenChanged: {
+                if (compareOpen && !lightbox.open) {
+                    AppShellController.setTitleBarHeight(0)
+                    AppShellController.setMaximizeButtonRect(0, 0, 0, 0)
+                    AppShellController.setTitleBarInteractiveRects([])
+                }
+            }
         }
 
         // 卡片拖拽跟随提示胶囊（原生 OS QDrag 进行中由高 DPI 缩略图随行预览替代，避免双重浮层）

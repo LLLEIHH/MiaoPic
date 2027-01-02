@@ -49,6 +49,7 @@ QtObject {
     readonly property string seqToggleSidebarAlt:  AppShellController.resolveShortcut("seqToggleSidebarAlt", "[", AppShellController.shortcutRevision)
     readonly property string seqToggleInspector:   AppShellController.resolveShortcut("seqToggleInspector", "I", AppShellController.shortcutRevision)
     readonly property string seqToggleFilterBar:   AppShellController.resolveShortcut("seqToggleFilterBar", "F", AppShellController.shortcutRevision)
+    readonly property string seqToggleMaximize:    AppShellController.resolveShortcut("seqToggleMaximize", "F11", AppShellController.shortcutRevision)
     readonly property string seqEscape:            "Escape"
 
     // ---- 画廊选择 / 编辑 / 传输 ----
@@ -124,6 +125,7 @@ QtObject {
         { id: "seqToggleSidebar",     group: "全局与导航", scope: "global",           defaultKey: "B",            key: seqToggleSidebar,     title: "收起侧边栏 / 切换灯箱背景", desc: "画廊与白板开关侧栏，灯箱切换背景", editable: true },
         { id: "seqToggleSidebarAlt",  group: "全局与导航", scope: "gallery",          defaultKey: "[",            key: seqToggleSidebarAlt,  title: "收起侧边栏（备选）", desc: "", editable: true },
         { id: "seqToggleInspector",   group: "全局与导航", scope: "global",           defaultKey: "I",            key: seqToggleInspector,   title: "开关属性检查器", desc: "", editable: true },
+        { id: "seqToggleMaximize",    group: "全局与导航", scope: "global",           defaultKey: "F11",          key: seqToggleMaximize,    title: "最大化 / 还原窗口", desc: "画廊、大图预览、视频播放及独立窗口均支持", editable: true },
         { id: "seqEscape",            group: "全局与导航", scope: "global",           defaultKey: "Escape",       key: seqEscape,            title: "关闭弹窗 / 退出灯箱 / 取消选择", desc: "系统保留，不可修改", editable: false },
 
         // 2. 画廊与素材管理

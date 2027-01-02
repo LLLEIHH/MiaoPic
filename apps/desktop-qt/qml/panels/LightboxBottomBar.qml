@@ -272,6 +272,16 @@ Item {
                     onClicked: AppShellController.toggleInspector()
                 }
                 MIconButton {
+                    objectName: "lightboxBottomMaximizeBtn"
+                    iconName: AppShellController.windowMaximized ? "win-restore" : "win-max"
+                    iconSize: 13
+                    tooltipText: (AppShellController.windowMaximized ? "还原窗口 (" : "最大化窗口 (")
+                        + ShortcutRegistry.formatDisplay(ShortcutRegistry.seqToggleMaximize) + ")"
+                    buttonSize: 28; circular: true
+                    active: AppShellController.windowMaximized
+                    onClicked: AppShellController.toggleMaximizeWindow()
+                }
+                MIconButton {
                     iconName: "close"; tooltipText: barRoot.isVideo ? "关闭 (Esc)" : "关闭 (Space / Esc)"; buttonSize: 28; circular: true
                     onClicked: barRoot.closeClicked()
                 }

@@ -137,6 +137,8 @@ AppShellController::AppShellController(QObject* parent)
             &AppShellController::windowStateChanged);
     connect(&m_frameless, &FramelessWindowHelper::nonClientMousePressed, this,
             &AppShellController::blurActiveTextInput);
+    connect(&m_frameless, &FramelessWindowHelper::nonClientMouseMoved, this,
+            &AppShellController::nonClientMouseMoved);
     connect(&m_frameless, &FramelessWindowHelper::backdropBlurActiveChanged, this,
             &AppShellController::windowGlassActiveChanged);
     connect(&m_boardFrameless, &FramelessWindowHelper::maximizeHoveredChanged, this,
@@ -846,6 +848,36 @@ void AppShellController::raiseMainWindow() {
 
 void AppShellController::setTitleBarInteractiveRects(const QVariantList& rects) {
     m_frameless.setInteractiveRects(parseInteractiveRectList(rects));
+}
+
+QVariantMap AppShellController::windowAvailableGeometry(QObject* windowObj) const {
+    const auto* win = qobject_cast<const QWindow*>(windowObj);
+    const QScreen* screen = nullptr;
+    if (win != nullptr) {
+        screen = win->screen();
+        if (screen == nullptr) {
+            const QPoint center = win->geometry().center();
+            for (const QScreen* candidate : QGuiApplication::screens()) {
+                if (candidate != nullptr && candidate->geometry().contains(center)) {
+                    screen = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    if (screen == nullptr) {
+        screen = (m_window && m_window->screen()) ? m_window->screen()
+                                                  : QGuiApplication::primaryScreen();
+    }
+    const QRect avail = (screen != nullptr && screen->availableGeometry().isValid())
+                            ? screen->availableGeometry()
+                            : QRect(0, 0, 1440, 900);
+    return QVariantMap{
+        {QStringLiteral("x"), avail.x()},
+        {QStringLiteral("y"), avail.y()},
+        {QStringLiteral("width"), avail.width()},
+        {QStringLiteral("height"), avail.height()},
+    };
 }
 
 void AppShellController::setBoardDetached(bool detached) {

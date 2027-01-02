@@ -279,6 +279,39 @@ private slots:
 
         ctrl.toggleMaximizeWindow();
         QTRY_VERIFY_WITH_TIMEOUT(!ctrl.windowMaximized(), 2000);
+
+        const QVariantMap avail = ctrl.windowAvailableGeometry(&win);
+        QVERIFY(avail.value(QStringLiteral("width")).toInt() >= 320);
+        QVERIFY(avail.value(QStringLiteral("height")).toInt() >= 240);
+
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName().compare(QStringLiteral("windows"), Qt::CaseInsensitive) == 0) {
+            const auto hwnd = reinterpret_cast<HWND>(win.winId());
+            const double dpr = win.devicePixelRatio() > 0.0 ? win.devicePixelRatio() : 1.0;
+            auto hitTestLogical = [hwnd, dpr](double lx, double ly) -> LRESULT {
+                POINT pt{qRound(lx * dpr), qRound(ly * dpr)};
+                ClientToScreen(hwnd, &pt);
+                return SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+            };
+
+            ctrl.setTitleBarHeight(48.0);
+            ctrl.setMaximizeButtonRect(860.0, 8.0, 34.0, 30.0);
+            QCOMPARE(hitTestLogical(300.0, 20.0), static_cast<LRESULT>(HTCAPTION));
+            QCOMPARE(hitTestLogical(876.0, 20.0), static_cast<LRESULT>(HTMAXBUTTON));
+            QVERIFY(ctrl.maxButtonHovered());
+
+            // 缩放态/创意工具态将标题栏拖拽高度置 0 时，顶部空白不再触发 HTCAPTION，但最大化按钮仍保持 HTMAXBUTTON
+            ctrl.setTitleBarHeight(0.0);
+            QCOMPARE(hitTestLogical(300.0, 20.0), static_cast<LRESULT>(HTCLIENT));
+            QCOMPARE(hitTestLogical(876.0, 20.0), static_cast<LRESULT>(HTMAXBUTTON));
+
+            // 模态弹窗遮挡清空最大化按钮热区后，悬停态立即归零且不再命中 HTMAXBUTTON
+            ctrl.setMaximizeButtonRect(0.0, 0.0, 0.0, 0.0);
+            QVERIFY(!ctrl.maxButtonHovered());
+            QCOMPARE(hitTestLogical(876.0, 20.0), static_cast<LRESULT>(HTCLIENT));
+        }
+#endif
+
         ctrl.attachWindow(nullptr);
     }
 

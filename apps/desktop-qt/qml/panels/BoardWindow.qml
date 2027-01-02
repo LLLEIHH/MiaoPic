@@ -150,6 +150,7 @@ Window {
         includeStandaloneEditShortcuts: true
         onBoardAction: (act) => detachedBoardView.handleBoardAction(act)
     }
+    Shortcut { sequence: ShortcutRegistry.seqToggleMaximize; context: Qt.WindowShortcut; enabled: !AppShellController.shortcutRecording && !boardWin.editingText; onActivated: AppShellController.toggleMaximizeBoardWindow() }
     Shortcut { sequence: ShortcutRegistry.seqEscape; context: Qt.WindowShortcut; enabled: !AppShellController.shortcutRecording; onActivated: boardWin.handleBoardEscape() }
 
     Item {

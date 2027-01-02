@@ -520,6 +520,7 @@ Item {
                     else if (act === "toggleFilterBar") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; AppShellController.toggleFilterBar() }
                     else if (act === "toggleHue") { if (host.lightboxOpen) host.closeLightboxRequested(); AppShellController.activePage = "gallery"; AppShellController.toggleHueExplorer() }
                     else if (act === "toggleTheme") Theme.toggleTheme()
+                    else if (act === "toggleMaximize") AppShellController.toggleMaximizeWindow()
                     else if (act === "import") host.importModalOpen = true
                     else if (act === "rescanIndexedDisk") ImportController.rescanIndexedLibrary(false)
                     else if (act === "libraryManager") host.libraryManagerModalOpen = true
