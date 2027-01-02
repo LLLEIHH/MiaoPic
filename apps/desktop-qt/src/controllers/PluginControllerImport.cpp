@@ -8,6 +8,7 @@
 #include "controllers/EngineController.h"
 #include "controllers/LibraryController.h"
 #include "miaopic_ffi.h"
+#include "video/VideoRuntimeLoader.h"
 
 namespace miaopic {
 
@@ -23,6 +24,9 @@ void PluginController::onStorePluginInstalled(const QString& pluginId) {
     }
     if (!m_userPluginsDir.isEmpty() && !m_userDirs.contains(m_userPluginsDir)) {
         m_userDirs.append(m_userPluginsDir);
+    }
+    if (pluginId == QLatin1String(kVideoEnginePluginId)) {
+        syncVideoEngineFromDirs();
     }
     refreshPluginsInternal(false);
 }
@@ -47,8 +51,10 @@ void PluginController::inspectPluginSource(const QString& pathOrUrl) {
                 showToast(res.message, QStringLiteral("error"));
                 return;
             }
-            emit pluginInspectCompleted(true, JsonUtil::parseObject(res.payloadJsonUtf8).toVariantMap(),
-                                        {});
+            const QVariantMap preview = JsonUtil::parseObject(res.payloadJsonUtf8).toVariantMap();
+            m_lastInspectedPluginId =
+                preview.value(QStringLiteral("manifest")).toMap().value(QStringLiteral("id")).toString();
+            emit pluginInspectCompleted(true, preview, {});
         },
         [this](const FfiCallResult& sub) { emit pluginInspectCompleted(false, {}, sub.message); },
         JsonUtil::toCompact(req).constData());
@@ -66,6 +72,14 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
         return;
     }
 
+    const QString videoPid = QLatin1String(kVideoEnginePluginId);
+    const bool unloadedVideo =
+        overwrite && (m_lastInspectedPluginId == videoPid ||
+                      localPath.contains(videoPid, Qt::CaseInsensitive));
+    if (unloadedVideo) {
+        prepareUnloadVideoEngine();
+    }
+
     adjustImportOps(+1);
     QJsonObject req = baseRootsPayload();
     req.insert(QStringLiteral("sourcePath"), localPath);
@@ -74,9 +88,10 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
 
     FfiAsync::dispatchOrFail(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_import_async,
-        [this](const FfiCallResult& res) {
+        [this, unloadedVideo, videoPid](const FfiCallResult& res) {
             adjustImportOps(-1);
             if (!res.isOk()) {
+                if (unloadedVideo) syncVideoEngineRuntime();
                 showToast(res.message, QStringLiteral("error"));
                 emit pluginImportCompleted(false, {}, res.message);
                 return;
@@ -91,6 +106,9 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
 
             if (!pid.isEmpty() && m_disabledIds.remove(pid)) saveDisabledIds();
             if (!m_userDirs.contains(m_userPluginsDir)) m_userDirs.append(m_userPluginsDir);
+            if (pid == videoPid || unloadedVideo) {
+                syncVideoEngineFromDirs();
+            }
 
             QString toast;
             if (replaced && !prevVer.isEmpty()) {
@@ -110,8 +128,9 @@ void PluginController::importPlugin(const QString& pathOrUrl, bool overwrite) {
             refreshPluginsInternal(false);
             emit pluginImportCompleted(true, report, {});
         },
-        [this](const FfiCallResult& sub) {
+        [this, unloadedVideo](const FfiCallResult& sub) {
             adjustImportOps(-1);
+            if (unloadedVideo) syncVideoEngineRuntime();
             emit pluginImportCompleted(false, {}, sub.message);
         },
         JsonUtil::toCompact(req).constData());
@@ -129,6 +148,11 @@ void PluginController::uninstallPlugin(const QString& pluginId, bool cleanupData
         return;
     }
 
+    const bool isVideoEngine = (pluginId == QLatin1String(kVideoEnginePluginId));
+    if (isVideoEngine) {
+        prepareUnloadVideoEngine();
+    }
+
     const uint64_t epoch = m_library != nullptr ? m_library->libraryEpoch() : 0;
     adjustUninstallOps(+1);
     const QJsonObject req{
@@ -138,9 +162,10 @@ void PluginController::uninstallPlugin(const QString& pluginId, bool cleanupData
     };
     FfiAsync::dispatchOrFail(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_uninstall_async,
-        [this, epoch, pluginId](const FfiCallResult& res) {
+        [this, epoch, pluginId, isVideoEngine](const FfiCallResult& res) {
             adjustUninstallOps(-1);
             if (!res.isOk()) {
+                if (isVideoEngine) syncVideoEngineRuntime();
                 showToast(res.message, QStringLiteral("error"));
                 emit pluginUninstallCompleted(pluginId, false, res.message);
                 return;
@@ -155,8 +180,9 @@ void PluginController::uninstallPlugin(const QString& pluginId, bool cleanupData
             }
             emit pluginUninstallCompleted(pluginId, true, msg);
         },
-        [this, pluginId](const FfiCallResult& sub) {
+        [this, pluginId, isVideoEngine](const FfiCallResult& sub) {
             adjustUninstallOps(-1);
+            if (isVideoEngine) syncVideoEngineRuntime();
             emit pluginUninstallCompleted(pluginId, false, sub.message);
         },
         FfiAsync::cStrOrNull(currentDbPath().toUtf8()), JsonUtil::toCompact(req).constData());

@@ -2,7 +2,7 @@
 //!
 //! 安全防线：
 //! - 严禁 Zip Slip（拦截 `..`、绝对路径、盘符、反斜杠越界、NUL 字节）；
-//! - 限制单包最大条目数（2000）与解压总字节数（128 MB），防御 Zip Bomb；
+//! - 限制单包最大条目数（2000）与解压总字节数（256 MB），防御 Zip Bomb；
 //! - 拒绝符号链接（Unix mode `0o120000`）与重复/大小写冲突路径；
 //! - 支持标准 Stored (0) 与 Deflate (8) 两种压缩方法。
 
@@ -21,7 +21,7 @@ const SIG_CENTRAL_DIR: u32 = 0x0201_4b50;
 const SIG_EOCD: u32 = 0x0605_4b50;
 
 pub const MAX_ZIP_ENTRIES: usize = 2_000;
-pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_ZIP_PATH_DEPTH: usize = 32;
 
 fn zip_err(msg: impl Into<String>) -> MiaoError {
@@ -146,7 +146,11 @@ impl SafeZipArchive {
 
     pub fn open(path: &Path) -> MiaoResult<Self> {
         let meta = fs::metadata(path).map_err(|e| zip_err(format!("读取插件包失败: {e}")))?;
-        ensure_zip!(meta.len() <= MAX_ZIP_UNCOMPRESSED_BYTES, "插件压缩包体积过大（上限 128 MB）");
+        ensure_zip!(
+            meta.len() <= MAX_ZIP_UNCOMPRESSED_BYTES,
+            "插件压缩包体积过大（上限 {} MB）",
+            MAX_ZIP_UNCOMPRESSED_BYTES / (1024 * 1024)
+        );
         let bytes = fs::read(path).map_err(|e| zip_err(format!("读取插件包字节失败: {e}")))?;
         Self::from_bytes(bytes)
     }
@@ -233,7 +237,11 @@ impl SafeZipArchive {
             }
             let content = self.read_entry(entry)?;
             total_bytes = total_bytes.saturating_add(content.len() as u64);
-            ensure_zip!(total_bytes <= MAX_ZIP_UNCOMPRESSED_BYTES, "解压总体积超过 128 MB 上限");
+            ensure_zip!(
+                total_bytes <= MAX_ZIP_UNCOMPRESSED_BYTES,
+                "解压总体积超过 {} MB 上限",
+                MAX_ZIP_UNCOMPRESSED_BYTES / (1024 * 1024)
+            );
             fs::write(&target, &content)
                 .map_err(|e| MiaoError::Unknown(format!("写入插件文件失败: {e}")))?;
             #[cfg(unix)]

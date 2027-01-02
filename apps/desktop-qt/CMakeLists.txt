@@ -13,68 +13,71 @@ else()
     set(_miaopic_stage_dir "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
-# ---- FFmpeg LGPL-shared 视频解码与音频引擎动态库（miaopic_video.dll） ----
+# ---- FFmpeg LGPL-shared 视频解码与音频引擎动态库（miaopic_video.dll，独立插件产物） ----
+# 主程序 MiaoPic.exe 通过 VideoRuntimeLoader 纯 C ABI v2 按需动态加载插件目录中的 miaopic_video.dll，
+# 零链接期耦合；仅在本地存在 FFmpeg SDK 时顺带编译 miaopic_video 供开发调试、单测与插件打包。
 set(MIAOPIC_FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg-win64"
     CACHE PATH "Path to FFmpeg LGPL-shared SDK (include/, lib/, bin/)")
-if(NOT EXISTS "${MIAOPIC_FFMPEG_ROOT}/include/libavformat/avformat.h")
-    message(FATAL_ERROR
-        "未找到 FFmpeg LGPL-shared SDK：${MIAOPIC_FFMPEG_ROOT}。\n"
-        "请先运行：powershell -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg-win.ps1")
-endif()
-
-add_library(miaopic_video SHARED
-    src/video/MiaopicVideoAbi.h
-    src/video/MiaopicVideoInternal.h
-    src/video/MiaopicVideoProbe.cpp
-    src/video/WasapiAudioOutput.h
-    src/video/WasapiAudioOutput.cpp
-    src/video/VideoDecoderEngine.h
-    src/video/VideoDecoderEngine.cpp
-    third_party/sonic/sonic.h
-    third_party/sonic/sonic.c
-)
-target_compile_definitions(miaopic_video PRIVATE MIAOPIC_VIDEO_EXPORTS)
-target_include_directories(miaopic_video
-    PUBLIC
-        "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    PRIVATE
-        "${MIAOPIC_FFMPEG_ROOT}/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sonic"
-)
-target_link_directories(miaopic_video PRIVATE "${MIAOPIC_FFMPEG_ROOT}/lib")
-target_link_libraries(miaopic_video PRIVATE
-    avformat
-    avcodec
-    avutil
-    swscale
-    swresample
-)
-if(WIN32)
-    target_link_libraries(miaopic_video PRIVATE ole32 uuid)
-endif()
-if(MSVC)
-    target_compile_options(miaopic_video PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8> $<$<COMPILE_LANGUAGE:C>:/W2 /utf-8>)
-else()
-    target_compile_options(miaopic_video PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
-endif()
-
-# 同步 5 个核心 FFmpeg LGPL 运行时 DLL（剔除未使用的 avdevice / avfilter）至运行输出目录
-file(GLOB _miaopic_ffmpeg_dlls
-    "${MIAOPIC_FFMPEG_ROOT}/bin/avcodec-*.dll"
-    "${MIAOPIC_FFMPEG_ROOT}/bin/avformat-*.dll"
-    "${MIAOPIC_FFMPEG_ROOT}/bin/avutil-*.dll"
-    "${MIAOPIC_FFMPEG_ROOT}/bin/swscale-*.dll"
-    "${MIAOPIC_FFMPEG_ROOT}/bin/swresample-*.dll"
-)
 set(_miaopic_ffmpeg_copy_cmds "")
-foreach(_ff_dll IN LISTS _miaopic_ffmpeg_dlls)
-    list(APPEND _miaopic_ffmpeg_copy_cmds
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_ff_dll}" "${_miaopic_stage_dir}"
+set(_miaopic_stage_extra_deps "")
+if(EXISTS "${MIAOPIC_FFMPEG_ROOT}/include/libavformat/avformat.h")
+    add_library(miaopic_video SHARED
+        src/video/MiaopicVideoAbi.h
+        src/video/MiaopicVideoInternal.h
+        src/video/MiaopicVideoProbe.cpp
+        src/video/WasapiAudioOutput.h
+        src/video/WasapiAudioOutput.cpp
+        src/video/VideoDecoderEngine.h
+        src/video/VideoDecoderEngine.cpp
+        third_party/sonic/sonic.h
+        third_party/sonic/sonic.c
     )
-endforeach()
+    target_compile_definitions(miaopic_video PRIVATE MIAOPIC_VIDEO_EXPORTS)
+    target_include_directories(miaopic_video
+        PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        PRIVATE
+            "${MIAOPIC_FFMPEG_ROOT}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sonic"
+    )
+    target_link_directories(miaopic_video PRIVATE "${MIAOPIC_FFMPEG_ROOT}/lib")
+    target_link_libraries(miaopic_video PRIVATE
+        avformat
+        avcodec
+        avutil
+        swscale
+        swresample
+    )
+    if(WIN32)
+        target_link_libraries(miaopic_video PRIVATE ole32 uuid)
+    endif()
+    if(MSVC)
+        target_compile_options(miaopic_video PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8> $<$<COMPILE_LANGUAGE:C>:/W2 /utf-8>)
+    else()
+        target_compile_options(miaopic_video PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+    endif()
+
+    # 开发态同步 5 个核心 FFmpeg LGPL 运行时 DLL 至构建目录以支持本地调试与 VideoPlaybackTest（生产打包脚本不携带）
+    file(GLOB _miaopic_ffmpeg_dlls
+        "${MIAOPIC_FFMPEG_ROOT}/bin/avcodec-*.dll"
+        "${MIAOPIC_FFMPEG_ROOT}/bin/avformat-*.dll"
+        "${MIAOPIC_FFMPEG_ROOT}/bin/avutil-*.dll"
+        "${MIAOPIC_FFMPEG_ROOT}/bin/swscale-*.dll"
+        "${MIAOPIC_FFMPEG_ROOT}/bin/swresample-*.dll"
+    )
+    foreach(_ff_dll IN LISTS _miaopic_ffmpeg_dlls)
+        list(APPEND _miaopic_ffmpeg_copy_cmds
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_ff_dll}" "${_miaopic_stage_dir}"
+        )
+    endforeach()
+    list(APPEND _miaopic_stage_extra_deps miaopic_video)
+else()
+    message(STATUS
+        "未检测到 FFmpeg SDK (${MIAOPIC_FFMPEG_ROOT})，跳过可选插件库 miaopic_video 构建（主程序无需 FFmpeg 即可正常编译与运行）。")
+endif()
 
 add_custom_target(miaopic_stage_runtime ALL
-    DEPENDS miaopic_ffi_build miaopic_video
+    DEPENDS miaopic_ffi_build ${_miaopic_stage_extra_deps}
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_miaopic_stage_dir}"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${MIAOPIC_FFI_DLL}"
@@ -86,7 +89,7 @@ add_custom_target(miaopic_stage_runtime ALL
         "${MIAOPIC_AI_WORKER}"
         "${_miaopic_stage_dir}"
     ${_miaopic_ffmpeg_copy_cmds}
-    COMMENT "Staging miaopic_ffi.dll, FFmpeg LGPL DLLs, miaopic-mcp and miaopic-ai-worker into runtime output directory"
+    COMMENT "Staging miaopic_ffi.dll, miaopic-mcp, miaopic-ai-worker (and optional dev FFmpeg plugin DLLs) into runtime output directory"
 )
 
 # 公共桥接与确定性布局索引静态库（无 GUI 依赖，供主程序与测试复用）
@@ -440,6 +443,8 @@ qt_add_qml_module(miaopic_controllers
         src/items/AnimatedImageItem.cpp
         src/items/VideoPlayerItem.h
         src/items/VideoPlayerItem.cpp
+        src/video/VideoRuntimeLoader.h
+        src/video/VideoRuntimeLoader.cpp
     QML_FILES
         qml/Main.qml
         qml/theme/Theme.qml
@@ -516,7 +521,6 @@ target_link_libraries(miaopic_controllers PUBLIC
     Qt6::QuickControls2
     Qt6::QuickDialogs2
     miaopic_providers
-    miaopic_video
 )
 
 if(WIN32)

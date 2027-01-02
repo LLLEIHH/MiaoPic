@@ -7,7 +7,9 @@
 extern "C" {
 #endif
 
-#if defined(_WIN32)
+#if defined(MIAOPIC_VIDEO_DYNAMIC_LOAD)
+#define MIAOPIC_VIDEO_API
+#elif defined(_WIN32)
 #if defined(MIAOPIC_VIDEO_EXPORTS)
 #define MIAOPIC_VIDEO_API __declspec(dllexport)
 #else
@@ -17,12 +19,20 @@ extern "C" {
 #define MIAOPIC_VIDEO_API __attribute__((visibility("default")))
 #endif
 
-#define MIAOPIC_VIDEO_ABI_VERSION 1u
+/* ABI v2：向后完全兼容 v1 的 probe / extract_frame_rgba / free_buffer，
+ * 新增纯 C 不透明句柄视频播控接口，使主程序与 miaopic_video.dll 彻底零链接耦合、支持插件商店按需热加载。
+ */
+#define MIAOPIC_VIDEO_ABI_VERSION 2u
 
 enum MiaoVideoColorMatrix {
     MIAOPIC_VIDEO_MATRIX_BT709 = 0,
     MIAOPIC_VIDEO_MATRIX_BT601 = 1,
     MIAOPIC_VIDEO_MATRIX_BT2020 = 2
+};
+
+enum MiaoVideoFrameFormat {
+    MIAOPIC_VIDEO_FMT_NV12 = 0,
+    MIAOPIC_VIDEO_FMT_RGBA8_PREMUL = 1
 };
 
 typedef struct MiaoVideoProbeInfo {
@@ -47,6 +57,54 @@ typedef struct MiaoVideoProbeInfo {
     char     color_trc[32];
 } MiaoVideoProbeInfo;
 
+typedef struct MiaoVideoPlayer MiaoVideoPlayer;
+
+typedef struct MiaoVideoFrameView {
+    uint8_t        format;               /* MiaoVideoFrameFormat */
+    uint8_t        color_matrix;         /* MiaoVideoColorMatrix */
+    uint8_t        color_full_range;     /* 0 / 1 */
+    uint8_t        hdr_transfer;         /* 0 = SDR, 1 = PQ (ST.2084), 2 = HLG */
+    uint8_t        color_primaries;      /* 0 = BT.709, 1 = BT.2020, 2 = Display-P3 */
+    uint8_t        _pad[3];
+    uint32_t       width;                /* 原始编码像素宽（展示旋转前） */
+    uint32_t       height;               /* 原始编码像素高（展示旋转前） */
+    int32_t        display_rotation_deg; /* 0 / 90 / 180 / 270 */
+    int64_t        pts_ms;
+    int64_t        duration_ms;
+    int64_t        frame_index;
+    const uint8_t* plane0;
+    size_t         plane0_size;
+    uint32_t       stride0;
+    const uint8_t* plane1;
+    size_t         plane1_size;
+    uint32_t       stride1;
+} MiaoVideoFrameView;
+
+typedef struct MiaoVideoStateSnapshot {
+    uint8_t            open;
+    uint8_t            playing;
+    uint8_t            eof;
+    uint8_t            scrubbing;
+    uint8_t            muted;
+    uint8_t            loop;
+    uint8_t            _pad[2];
+    double             volume;
+    double             speed;
+    int64_t            position_ms;
+    int64_t            duration_ms;
+    int64_t            current_frame;
+    int64_t            frame_count;
+    double             fps;
+    MiaoVideoProbeInfo info;
+    char               error_message[256];
+} MiaoVideoStateSnapshot;
+
+typedef void (*MiaoVideoFrameCallback)(const MiaoVideoFrameView* frame, void* user_data);
+typedef void (*MiaoVideoStateCallback)(const MiaoVideoStateSnapshot* state, void* user_data);
+typedef void (*MiaoVideoErrorCallback)(const char* error_utf8, void* user_data);
+
+/* ---- ABI v1（元信息探测与代表帧抽取，Rust 与 C++ 共用） ---- */
+
 MIAOPIC_VIDEO_API uint32_t miaopic_video_abi_version(void);
 
 /* 仅探测容器与流元信息（零像素解码），返回 0 成功，非 0 失败。 */
@@ -70,6 +128,52 @@ MIAOPIC_VIDEO_API int32_t miaopic_video_extract_frame_rgba(
     size_t* out_len);
 
 MIAOPIC_VIDEO_API void miaopic_video_free_buffer(uint8_t* ptr);
+
+/* ---- ABI v2（纯 C 不透明句柄播控引擎，零 C++ ABI 耦合） ---- */
+
+MIAOPIC_VIDEO_API MiaoVideoPlayer* miaopic_video_player_create(
+    MiaoVideoFrameCallback on_frame,
+    MiaoVideoStateCallback on_state,
+    MiaoVideoErrorCallback on_error,
+    void* user_data);
+
+MIAOPIC_VIDEO_API void miaopic_video_player_destroy(MiaoVideoPlayer* player);
+
+MIAOPIC_VIDEO_API void miaopic_video_player_open(
+    MiaoVideoPlayer* player,
+    const char* path_utf8,
+    uint8_t auto_play);
+
+MIAOPIC_VIDEO_API void miaopic_video_player_close(MiaoVideoPlayer* player);
+MIAOPIC_VIDEO_API void miaopic_video_player_play(MiaoVideoPlayer* player);
+MIAOPIC_VIDEO_API void miaopic_video_player_pause(MiaoVideoPlayer* player);
+MIAOPIC_VIDEO_API void miaopic_video_player_toggle_play(MiaoVideoPlayer* player);
+
+MIAOPIC_VIDEO_API void miaopic_video_player_set_speed(MiaoVideoPlayer* player, double speed);
+MIAOPIC_VIDEO_API void miaopic_video_player_set_volume(MiaoVideoPlayer* player, double volume);
+MIAOPIC_VIDEO_API void miaopic_video_player_set_muted(MiaoVideoPlayer* player, uint8_t muted);
+MIAOPIC_VIDEO_API void miaopic_video_player_set_loop(MiaoVideoPlayer* player, uint8_t loop);
+
+MIAOPIC_VIDEO_API void miaopic_video_player_begin_scrub(MiaoVideoPlayer* player);
+MIAOPIC_VIDEO_API void miaopic_video_player_scrub_to_ms(MiaoVideoPlayer* player, int64_t target_ms);
+MIAOPIC_VIDEO_API void miaopic_video_player_end_scrub(MiaoVideoPlayer* player, int64_t target_ms);
+MIAOPIC_VIDEO_API void miaopic_video_player_seek_accurate_ms(MiaoVideoPlayer* player, int64_t target_ms);
+
+MIAOPIC_VIDEO_API void miaopic_video_player_step_forward(MiaoVideoPlayer* player);
+MIAOPIC_VIDEO_API void miaopic_video_player_step_backward(MiaoVideoPlayer* player);
+
+/* 将一帧 MiaoVideoFrameView 按原始全分辨率转换为非预乘 RGBA8（已应用容器旋正 + 用户镜像/旋转）。
+ * 成功返回 0，*out_rgba 须调用 miaopic_video_free_buffer 释放。
+ */
+MIAOPIC_VIDEO_API int32_t miaopic_video_convert_frame_to_rgba8(
+    const MiaoVideoFrameView* frame,
+    uint8_t mirror_x,
+    uint8_t mirror_y,
+    int32_t user_rotation_deg,
+    uint8_t** out_rgba,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    size_t* out_len);
 
 #ifdef __cplusplus
 }

@@ -15,6 +15,8 @@ Item {
     property bool preferencesModalOpen: false
     property string preferencesModalTab: "appearance"
     property bool pluginModalOpen: false
+    property string pluginModalInitialSection: "all"
+    property string pluginModalFocusPluginId: ""
     property bool syncModalOpen: false
     property bool importModalOpen: false
     property bool duplicateStudioOpen: false
@@ -88,6 +90,22 @@ Item {
     function openPreferences(tabId: string): void {
         host.preferencesModalTab = tabId && tabId.length > 0 ? tabId : "appearance"
         host.preferencesModalOpen = true
+    }
+
+    function openPluginManager(): void {
+        host.pluginModalInitialSection = "all"
+        host.pluginModalFocusPluginId = ""
+        host.pluginModalOpen = true
+    }
+
+    function openPluginStore(focusPluginId: string): void {
+        const pid = focusPluginId ? String(focusPluginId).trim() : ""
+        host.pluginModalInitialSection = "store"
+        host.pluginModalFocusPluginId = pid
+        host.pluginModalOpen = true
+        if (pluginModalLoader.item && typeof pluginModalLoader.item.openStoreForPlugin === "function") {
+            pluginModalLoader.item.openStoreForPlugin(pid)
+        }
     }
 
     function openCommandPalette(): void { commandPalette.openPalette() }
@@ -401,7 +419,13 @@ Item {
                 open: pluginModalLoader.shown
                 backdropSource: host.backdropSource
                 selectedAssetIds: host.selectedAssetIds
-                onClosed: host.pluginModalOpen = false
+                initialSection: host.pluginModalInitialSection
+                focusPluginId: host.pluginModalFocusPluginId
+                onClosed: {
+                    host.pluginModalOpen = false
+                    host.pluginModalInitialSection = "all"
+                    host.pluginModalFocusPluginId = ""
+                }
             }
         }
     }

@@ -1,18 +1,21 @@
-//! FFmpeg 视频桥接宿主（按需动态加载随主程序分发的 `miaopic_video.dll`）。
+//! FFmpeg 视频桥接宿主（按需热加载插件或同级目录中的 `miaopic_video.dll`）。
 //!
-//! 复用主程序同级 `miaopic_video.dll`（动态链接纯 LGPL FFmpeg 8.1），
-//! 为 Rust 核心提供零整文件读入的视频元信息探针与代表帧抽取（供导入、缩略图、主色调、pHash、视觉向量与预览复用）。
+//! 优先从插件商店安装的 `miaopic-video-ffmpeg` 插件目录动态加载 `miaopic_video.dll`（纯 LGPL FFmpeg 8.1），
+//! 开发态回退到可执行目录/构建目录；支持运行期热重载与安全卸载（卸载/更新插件时同步释放 DLL 句柄避免 Windows 文件锁）。
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock};
 
 use libloading::Library;
+use parking_lot::RwLock;
 
 use crate::error::{MiaoError, MiaoResult};
 
 use super::decode::DecodedImage;
+
+pub const VIDEO_ENGINE_PLUGIN_ID: &str = "miaopic-video-ffmpeg";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -79,8 +82,8 @@ type ExtractFrameFn = unsafe extern "C" fn(
 type FreeBufFn = unsafe extern "C" fn(*mut u8);
 
 struct VideoBridge {
-    // 进程常驻不卸载（避免 FFmpeg 内部线程池 TLS 卸载竞态）
-    _lib: &'static Library,
+    // 由 CALL_GATE + Arc 联合托管生命周期：卸载时等待全部在途调用结束后同步 FreeLibrary
+    _lib: Library,
     probe: ProbeFn,
     extract_frame: ExtractFrameFn,
     free_buffer: FreeBufFn,
@@ -88,6 +91,20 @@ struct VideoBridge {
 
 unsafe impl Send for VideoBridge {}
 unsafe impl Sync for VideoBridge {}
+
+#[derive(Default)]
+struct VideoBridgeState {
+    bridge: Option<Arc<VideoBridge>>,
+    loaded_path: Option<PathBuf>,
+    configured_dir: Option<PathBuf>,
+    disabled: bool,
+    attempted_lazy: bool,
+}
+
+/// 锁顺序恒定：`CALL_GATE` -> `BRIDGE_STATE`，彻底杜绝死锁与 FreeLibrary UAF。
+static CALL_GATE: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
+static BRIDGE_STATE: LazyLock<RwLock<VideoBridgeState>> =
+    LazyLock::new(|| RwLock::new(VideoBridgeState::default()));
 
 /// 探测到的视频流元信息（宽高已应用容器 Display Matrix 旋转校正）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,92 +172,251 @@ fn dll_file_name() -> &'static str {
     }
 }
 
-fn candidate_library_paths() -> Vec<PathBuf> {
+fn push_candidate(out: &mut Vec<PathBuf>, p: PathBuf) {
+    if !out.iter().any(|existing| existing == &p) {
+        out.push(p);
+    }
+}
+
+fn candidate_library_paths(configured_dir: Option<&Path>) -> Vec<PathBuf> {
     let name = dll_file_name();
     let mut out = Vec::new();
+
+    if let Some(dir) = configured_dir {
+        if dir.is_file() {
+            push_candidate(&mut out, dir.to_path_buf());
+        } else if !dir.as_os_str().is_empty() {
+            push_candidate(&mut out, dir.join(name));
+        }
+    }
 
     if let Ok(explicit) = std::env::var("MIAOPIC_VIDEO_DLL") {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
-            out.push(p);
+            push_candidate(&mut out, p);
         } else if p.is_dir() {
-            out.push(p.join(name));
+            push_candidate(&mut out, p.join(name));
+        }
+    }
+
+    // 独立工具进程（如 miaopic-mcp）未显式注入插件路径时，回退探测用户插件目录下的官方视频引擎插件
+    if let Ok(env_plugins) = std::env::var("MIAOPIC_PLUGINS_DIR") {
+        let trimmed = env_plugins.trim();
+        if !trimmed.is_empty() {
+            push_candidate(&mut out, PathBuf::from(trimmed).join(VIDEO_ENGINE_PLUGIN_ID).join(name));
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            let base = PathBuf::from(trimmed);
+            push_candidate(
+                &mut out,
+                base.join("MiaoPic")
+                    .join("MiaoPic")
+                    .join("plugins")
+                    .join(VIDEO_ENGINE_PLUGIN_ID)
+                    .join(name),
+            );
+            push_candidate(
+                &mut out,
+                base.join("MiaoPic").join("plugins").join(VIDEO_ENGINE_PLUGIN_ID).join(name),
+            );
         }
     }
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            out.push(dir.join(name));
+            push_candidate(&mut out, dir.join(name));
             if let Some(parent) = dir.parent() {
-                out.push(parent.join(name));
+                push_candidate(&mut out, parent.join(name));
             }
         }
     }
 
     if let Ok(cwd) = std::env::current_dir() {
-        out.push(cwd.join(name));
-        out.push(cwd.join("build/windows-msvc/apps/desktop-qt").join(name));
-        out.push(cwd.join("build/windows-msvc-release/apps/desktop-qt").join(name));
+        push_candidate(&mut out, cwd.join(name));
+        push_candidate(&mut out, cwd.join("build/windows-msvc/apps/desktop-qt").join(name));
+        push_candidate(&mut out, cwd.join("build/windows-msvc-release/apps/desktop-qt").join(name));
     }
 
     // Rust workspace 单元测试从 crates/miaopic-core 或 crates/miaopic-ffi 启动时回溯仓库根
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
-        out.push(repo_root.join("build/windows-msvc/apps/desktop-qt").join(name));
-        out.push(repo_root.join("build/windows-msvc-release/apps/desktop-qt").join(name));
+        push_candidate(&mut out, repo_root.join("build/windows-msvc/apps/desktop-qt").join(name));
+        push_candidate(
+            &mut out,
+            repo_root.join("build/windows-msvc-release/apps/desktop-qt").join(name),
+        );
     }
 
-    out.push(PathBuf::from(name));
+    push_candidate(&mut out, PathBuf::from(name));
     out
 }
 
-fn load_video_bridge() -> Option<&'static VideoBridge> {
-    static BRIDGE: OnceLock<Option<VideoBridge>> = OnceLock::new();
-    BRIDGE
-        .get_or_init(|| {
-            for cand in candidate_library_paths() {
-                if !cand.is_file() && cand.components().count() > 1 {
-                    continue;
-                }
-                let lib_res = unsafe { Library::new(&cand) };
-                let Ok(lib) = lib_res else { continue };
-                let leaked: &'static Library = Box::leak(Box::new(lib));
-                unsafe {
-                    let Ok(abi_fn) = leaked.get::<AbiVersionFn>(b"miaopic_video_abi_version\0") else {
-                        continue;
-                    };
-                    if abi_fn() != 1 {
-                        continue;
-                    }
-                    let Ok(probe) = leaked.get::<ProbeFn>(b"miaopic_video_probe\0") else {
-                        continue;
-                    };
-                    let Ok(extract_frame) =
-                        leaked.get::<ExtractFrameFn>(b"miaopic_video_extract_frame_rgba\0")
-                    else {
-                        continue;
-                    };
-                    let Ok(free_buffer) =
-                        leaked.get::<FreeBufFn>(b"miaopic_video_free_buffer\0")
-                    else {
-                        continue;
-                    };
-                    return Some(VideoBridge {
-                        _lib: leaked,
-                        probe: *probe,
-                        extract_frame: *extract_frame,
-                        free_buffer: *free_buffer,
-                    });
-                }
+unsafe fn open_library_with_sibling_deps(cand: &Path) -> Option<Library> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::Library as WinLibrary;
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+        const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+
+        if cand.is_absolute() {
+            if let Ok(wl) = WinLibrary::load_with_flags(
+                cand,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            ) {
+                return Some(Library::from(wl));
             }
-            None
-        })
-        .as_ref()
+            if let Ok(wl) = WinLibrary::load_with_flags(cand, LOAD_WITH_ALTERED_SEARCH_PATH) {
+                return Some(Library::from(wl));
+            }
+        }
+        Library::new(cand).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        Library::new(cand).ok()
+    }
+}
+
+fn try_load_bridge_from(configured_dir: Option<&Path>) -> Option<(Arc<VideoBridge>, PathBuf)> {
+    for cand in candidate_library_paths(configured_dir) {
+        if !cand.is_file() && cand.components().count() > 1 {
+            continue;
+        }
+        let Some(lib) = (unsafe { open_library_with_sibling_deps(&cand) }) else {
+            continue;
+        };
+        let resolved = unsafe {
+            let Ok(abi_fn) = lib.get::<AbiVersionFn>(b"miaopic_video_abi_version\0") else {
+                continue;
+            };
+            let abi = abi_fn();
+            if abi != 1 && abi != 2 {
+                continue;
+            }
+            let Ok(probe) = lib.get::<ProbeFn>(b"miaopic_video_probe\0") else {
+                continue;
+            };
+            let Ok(extract_frame) =
+                lib.get::<ExtractFrameFn>(b"miaopic_video_extract_frame_rgba\0")
+            else {
+                continue;
+            };
+            let Ok(free_buffer) = lib.get::<FreeBufFn>(b"miaopic_video_free_buffer\0") else {
+                continue;
+            };
+            (*probe, *extract_frame, *free_buffer)
+        };
+        return Some((
+            Arc::new(VideoBridge {
+                _lib: lib,
+                probe: resolved.0,
+                extract_frame: resolved.1,
+                free_buffer: resolved.2,
+            }),
+            cand,
+        ));
+    }
+    None
+}
+
+fn acquire_video_bridge_locked() -> Option<Arc<VideoBridge>> {
+    {
+        let st = BRIDGE_STATE.read();
+        if st.disabled {
+            return None;
+        }
+        if let Some(b) = &st.bridge {
+            return Some(Arc::clone(b));
+        }
+        if st.attempted_lazy {
+            return None;
+        }
+    }
+
+    let mut st = BRIDGE_STATE.write();
+    if st.disabled {
+        return None;
+    }
+    if let Some(b) = &st.bridge {
+        return Some(Arc::clone(b));
+    }
+    if st.attempted_lazy {
+        return None;
+    }
+    st.attempted_lazy = true;
+    let cfg_dir = st.configured_dir.clone();
+    if let Some((bridge, path)) = try_load_bridge_from(cfg_dir.as_deref()) {
+        st.loaded_path = Some(path);
+        st.bridge = Some(Arc::clone(&bridge));
+        return Some(bridge);
+    }
+    None
+}
+
+/// 同步配置并热重载 Rust 视频桥接运行时（供插件安装/启用/停用/卸载时联动调用）。
+pub fn configure_video_runtime(plugin_dir: Option<&Path>, enabled: bool) -> (bool, Option<PathBuf>) {
+    let _drain = CALL_GATE.write();
+    let mut st = BRIDGE_STATE.write();
+    let next_dir = plugin_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    if !enabled {
+        st.disabled = true;
+        st.configured_dir = next_dir;
+        st.bridge = None;
+        st.loaded_path = None;
+        st.attempted_lazy = false;
+        return (false, None);
+    }
+
+    st.disabled = false;
+    let dir_changed = st.configured_dir != next_dir;
+    st.configured_dir = next_dir;
+
+    if !dir_changed && st.bridge.is_some() {
+        return (true, st.loaded_path.clone());
+    }
+
+    // 路径变更或尚未加载时先彻底释放旧句柄再加载新目录，防止新旧版本 DLL 混用
+    st.bridge = None;
+    st.loaded_path = None;
+    st.attempted_lazy = true;
+    let cfg_dir = st.configured_dir.clone();
+    if let Some((bridge, path)) = try_load_bridge_from(cfg_dir.as_deref()) {
+        st.loaded_path = Some(path.clone());
+        st.bridge = Some(bridge);
+        return (true, Some(path));
+    }
+    (false, None)
+}
+
+/// 立即等待全部在途视频探测/抽帧调用结束并卸载 `miaopic_video.dll`（卸载/更新插件前调用以释放 Windows 文件锁）。
+pub fn unload_video_bridge() {
+    let _drain = CALL_GATE.write();
+    let mut st = BRIDGE_STATE.write();
+    st.bridge = None;
+    st.loaded_path = None;
+    st.attempted_lazy = false;
+}
+
+/// 查询当前 Rust 视频桥接是否可用及实际加载的动态库路径。
+pub fn video_bridge_status() -> (bool, Option<PathBuf>) {
+    let _call = CALL_GATE.read();
+    let avail = acquire_video_bridge_locked().is_some();
+    let st = BRIDGE_STATE.read();
+    (avail, st.loaded_path.clone())
 }
 
 /// 检查当前运行环境是否成功加载 `miaopic_video` FFmpeg 桥接库。
 pub fn is_video_bridge_available() -> bool {
-    load_video_bridge().is_some()
+    let _call = CALL_GATE.read();
+    acquire_video_bridge_locked().is_some()
 }
 
 fn path_to_utf8_cstring(path: &Path) -> MiaoResult<CString> {
@@ -252,8 +428,11 @@ fn path_to_utf8_cstring(path: &Path) -> MiaoResult<CString> {
 
 /// 探测视频容器与流元信息（零像素解码）。
 pub fn probe_video(path: &Path) -> MiaoResult<VideoProbeInfo> {
-    let bridge = load_video_bridge().ok_or_else(|| {
-        MiaoError::DecodeFailed("未找到视频解码组件 miaopic_video.dll（请检查 FFmpeg 运行时）".into())
+    let _call = CALL_GATE.read();
+    let bridge = acquire_video_bridge_locked().ok_or_else(|| {
+        MiaoError::DecodeFailed(
+            "未安装或未启用视频播放引擎插件（miaopic-video-ffmpeg），请在插件商店中安装".into(),
+        )
     })?;
     let c_path = path_to_utf8_cstring(path)?;
     let mut raw = RawVideoProbeInfo::default();
@@ -275,8 +454,11 @@ pub fn extract_video_frame_rgba(
     target_ms: i64,
     max_edge: u32,
 ) -> MiaoResult<(DecodedImage, VideoProbeInfo)> {
-    let bridge = load_video_bridge().ok_or_else(|| {
-        MiaoError::DecodeFailed("未找到视频解码组件 miaopic_video.dll（请检查 FFmpeg 运行时）".into())
+    let _call = CALL_GATE.read();
+    let bridge = acquire_video_bridge_locked().ok_or_else(|| {
+        MiaoError::DecodeFailed(
+            "未安装或未启用视频播放引擎插件（miaopic-video-ffmpeg），请在插件商店中安装".into(),
+        )
     })?;
     let c_path = path_to_utf8_cstring(path)?;
     let mut raw = RawVideoProbeInfo::default();

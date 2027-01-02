@@ -34,7 +34,7 @@ Rectangle {
     readonly property string pHomepage: String(storeData.homepage || storeData.repository || "")
     readonly property string pSha256: String(storeData.packageSha256 || "")
     readonly property real pSizeBytes: Number(storeData.packageSize || 0)
-    readonly property string pRuntimeLabel: ({ python: "Python", node: "Node.js" })[String(storeData.runtime || "")] || "Native"
+    readonly property string pRuntimeLabel: ({ python: "Python", node: "Node.js", "native-library": "原生引擎" })[String(storeData.runtime || "")] || "Native"
     readonly property var pPerms: storeData.permissions ? storeData.permissions : []
     readonly property var pHighRiskPerms: storeData.highRiskPerms ? storeData.highRiskPerms : []
     readonly property bool pHasHighRisk: storeData.hasHighRiskPerms === true && pHighRiskPerms.length > 0
@@ -59,18 +59,22 @@ Rectangle {
     readonly property string cardIconName: {
         const declared = String(storeData.icon || "").trim()
         const allowed = ["import", "export", "package", "puzzle", "smart", "code", "search",
-                         "cpu", "globe", "download", "zap", "layers", "palette", "sync", "tag"]
+                         "cpu", "globe", "download", "zap", "layers", "palette", "sync", "tag",
+                         "video", "play"]
         if (declared.length > 0 && allowed.indexOf(declared) >= 0) return declared
         const cat = String(storeData.category || "").toLowerCase()
+        if (cat === "media" || sCard.pid.indexOf("video") >= 0) return "video"
         if (cat === "import-export" || sCard.pid.indexOf("convert") >= 0) return "import"
         if (cat === "ai" || cat === "metadata" || sCard.pid.indexOf("exif") >= 0 || sCard.pid.indexOf("ai") >= 0) return "smart"
         const rt = String(storeData.runtime || "")
+        if (rt === "native-library") return "cpu"
         if (rt === "python" || rt === "node") return "code"
         return "package"
     }
 
     readonly property string categoryLabel: {
         const cat = String(storeData.category || "").toLowerCase()
+        if (cat === "media") return "媒体解码"
         if (cat === "import-export") return "导入迁移"
         if (cat === "ai" || cat === "metadata") return "元信息 / AI"
         if (cat === "workflow" || cat === "utility") return "效率工具"

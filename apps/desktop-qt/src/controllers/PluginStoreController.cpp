@@ -16,6 +16,7 @@
 #include "controllers/PluginController.h"
 #include "controllers/UpdateController.h"
 #include "miaopic_ffi.h"
+#include "video/VideoRuntimeLoader.h"
 
 namespace miaopic {
 
@@ -463,6 +464,11 @@ void PluginStoreController::installPlugin(const QString& pluginId) {
         {QStringLiteral("binDirs"), JsonUtil::nonEmptyStringArray(m_plugins->binDirs())},
     };
 
+    const bool isVideoEngine = (pid == QLatin1String(kVideoEnginePluginId));
+    if (isVideoEngine) {
+        m_plugins->prepareUnloadVideoEngine();
+    }
+
     m_downloadedBytes = 0;
     m_totalBytes = expectedSize;
     emit progressChanged();
@@ -470,12 +476,15 @@ void PluginStoreController::installPlugin(const QString& pluginId) {
 
     FfiAsync::dispatchOrFail(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_plugin_store_install_async,
-        [this, pid](const FfiCallResult& res) {
+        [this, pid, isVideoEngine](const FfiCallResult& res) {
             setTransferState(false);
             resetProgress();
             if (m_shuttingDown) return;
 
             if (!res.isOk()) {
+                if (isVideoEngine && m_plugins != nullptr) {
+                    m_plugins->syncVideoEngineRuntime();
+                }
                 const bool cancelled = (res.code == MiaoFfiErrorCode_Cancelled);
                 showToast(res.message,
                           cancelled ? QStringLiteral("info") : QStringLiteral("error"));
@@ -510,9 +519,12 @@ void PluginStoreController::installPlugin(const QString& pluginId) {
             }
             emit pluginInstallCompleted(pid, true, toast);
         },
-        [this, pid](const FfiCallResult& sub) {
+        [this, pid, isVideoEngine](const FfiCallResult& sub) {
             setTransferState(false);
             resetProgress();
+            if (isVideoEngine && m_plugins != nullptr) {
+                m_plugins->syncVideoEngineRuntime();
+            }
             showToast(sub.message, QStringLiteral("error"));
             emit pluginInstallCompleted(pid, false, sub.message);
         },

@@ -16,6 +16,7 @@
 #include "controllers/LibraryController.h"
 #include "controllers/OrganizeController.h"
 #include "miaopic_ffi.h"
+#include "video/VideoRuntimeLoader.h"
 
 namespace miaopic {
 
@@ -35,6 +36,9 @@ void PluginController::setPluginEnabled(const QString& pluginId, bool enabled) {
     }
     rebuildActionLists();
     saveDisabledIds();
+    if (pluginId == QLatin1String(kVideoEnginePluginId)) {
+        syncVideoEngineFromPlugins();
+    }
     emit pluginsChanged();
     refreshPluginsInternal(false);
     showToast((enabled ? QStringLiteral("已启用插件：%1") : QStringLiteral("已停用插件：%1"))

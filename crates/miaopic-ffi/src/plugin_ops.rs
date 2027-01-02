@@ -100,7 +100,7 @@ fn plugin_summary_json(p: &DiscoveredPlugin, db_path: Option<&Path>) -> Value {
         "official": p.official,
         "runtime": p.runtime.as_str(),
         "pluginDir": p.plugin_dir.to_string_lossy(),
-        "entryResolved": p.entry_exe.is_some(),
+        "entryResolved": p.is_entry_resolved(),
         "entryPath": entry_path,
         "entryError": p.entry_error,
         "timeoutMs": p.manifest.timeout_ms,

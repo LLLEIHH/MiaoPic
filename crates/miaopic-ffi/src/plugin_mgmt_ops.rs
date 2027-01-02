@@ -81,6 +81,14 @@ pub(crate) fn plugin_import_sync(request_json: &str) -> MiaoFfiResult {
     }
     let bins = non_empty_paths(&req.bin_dirs);
     let official_ids = collect_official_ids(&req.official_dirs, &bins);
+    // 若正在覆盖安装/更新原生视频播放引擎插件，先释放 Rust 侧动态库句柄避免 Windows 文件锁占用
+    if let Ok(preview) = inspect_plugin_source(Path::new(req.source_path.trim()), Some(&user_dir), &official_ids, &bins) {
+        if preview.manifest.id == "miaopic-video-ffmpeg"
+            || preview.runtime == "native-library"
+        {
+            miaopic_core::media::video::unload_video_bridge();
+        }
+    }
     core_result_json(install_plugin(Path::new(req.source_path.trim()), &user_dir, &official_ids, &bins, req.overwrite))
 }
 
@@ -89,6 +97,9 @@ pub(crate) fn plugin_uninstall_sync(db_path: Option<&Path>, request_json: &str) 
     let user_dir = PathBuf::from(req.user_plugins_dir.trim());
     if user_dir.as_os_str().is_empty() {
         return MiaoFfiResult::err(MiaoFfiErrorCode::InvalidArgs, "userPluginsDir 不能为空");
+    }
+    if req.plugin_id == "miaopic-video-ffmpeg" {
+        miaopic_core::media::video::unload_video_bridge();
     }
     let removed = match uninstall_plugin(&req.plugin_id, &user_dir) {
         Ok(r) => r,

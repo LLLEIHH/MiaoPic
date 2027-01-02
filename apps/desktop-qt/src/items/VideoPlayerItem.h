@@ -7,26 +7,29 @@
 #include <QUrl>
 #include <QtQmlIntegration/qqmlintegration.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 
-#include "video/VideoDecoderEngine.h"
+#include "video/VideoRuntimeLoader.h"
 
 namespace miaopic {
 
 class ReusableVideoPlaneTexture;
 
-/// 基于 `miaopic_video`（FFmpeg 8.1 LGPL + WASAPI + Sonic）的 Qt 6 RHI 视频渲染组件。
+/// 基于动态加载插件 `miaopic-video-ffmpeg`（`miaopic_video.dll` 纯 C ABI v2 + FFmpeg 8.1 LGPL）的 Qt 6 RHI 视频渲染组件。
 ///
+/// - 主程序零链接期依赖 FFmpeg；未安装视频引擎插件时自动进入 `status = "missing_engine"` 并由灯箱提示前往插件商店一键安装；
 /// - 默认采用 NV12（`R8` + `RG8` 双平面原地上传）GPU 直渲，零 CPU YUV->RGB 转换与零纹理抖动；
 /// - 带 Alpha 通道视频自动切换 `RGBA8` 预乘通道，无缝兼容灯箱棋盘格底；
 /// - 原生挂入 `LightboxOverlay.imageFrame`，缩放、平移、翻转、90° 旋转、灰阶、构图线与图钉全部生效；
-/// - 支持播放/暂停、0.25x–3.0x 变速不变调倍速、进度条拖拽预览/精准定位、±1 逐帧步进与全分辨截帧入库。
+/// - 支持运行期插件安装后即时热恢复播放，以及卸载/更新前自动安全断开播放器释放 Windows DLL 句柄。
 class VideoPlayerItem : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
 
+    Q_PROPERTY(bool engineAvailable READ engineAvailable NOTIFY engineAvailableChanged)
     Q_PROPERTY(QString sourcePath READ sourcePath WRITE setSourcePath NOTIFY sourceChanged)
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     Q_PROPERTY(bool autoPlay READ autoPlay WRITE setAutoPlay NOTIFY playbackConfigChanged)
@@ -55,6 +58,8 @@ class VideoPlayerItem : public QQuickItem {
 public:
     explicit VideoPlayerItem(QQuickItem* parent = nullptr);
     ~VideoPlayerItem() override;
+
+    [[nodiscard]] bool engineAvailable() const noexcept { return m_engineAvailable; }
 
     [[nodiscard]] QString sourcePath() const { return m_sourcePath; }
     void setSourcePath(const QString& path);
@@ -147,6 +152,7 @@ public:
                                                int userRotationDeg = 0) const;
 
 signals:
+    void engineAvailableChanged();
     void sourceChanged();
     void activeChanged();
     void playbackConfigChanged();
@@ -163,14 +169,27 @@ protected:
     void releaseResources() override;
 
 private:
-    void ensureEngine();
+    struct CallbackContext {
+        VideoPlayerItem* item = nullptr;
+        std::atomic_bool alive{true};
+    };
+
+    static void onCFrameReady(const MiaoVideoFrameView* frame, void* userData) noexcept;
+    static void onCStateChanged(const MiaoVideoStateSnapshot* state, void* userData) noexcept;
+    static void onCError(const char* errorUtf8, void* userData) noexcept;
+
+    bool ensureEngine();
+    void detachPlayerHandle();
+    void onRuntimeAboutToUnload();
+    void onRuntimeAvailabilityChanged();
     void reopenIfReady();
     void bindWindowVisibility(QQuickWindow* win);
     [[nodiscard]] bool isWindowActivelyShown() const noexcept;
-    void handleEngineFrame(std::shared_ptr<const DecodedVideoFrame> frame);
-    void handleEngineState(const VideoPlaybackSnapshot& snap);
+    void handleEngineFrame(std::shared_ptr<const VideoFrameBuffer> frame);
+    void handleEngineState(const MiaoVideoStateSnapshot& snap);
     void releaseSceneGraphTexturesAsync();
 
+    bool m_engineAvailable = false;
     QString m_sourcePath;
     bool m_active = false;
     bool m_autoPlay = true;
@@ -198,9 +217,12 @@ private:
     QString m_audioCodec;
     bool m_wasPlayingBeforeWindowHide = false;
 
-    std::unique_ptr<VideoDecoderEngine> m_engine;
+    std::shared_ptr<LoadedVideoRuntime> m_runtime;
+    MiaoVideoPlayer* m_player = nullptr;
+    std::unique_ptr<CallbackContext> m_cbCtx;
+
     mutable std::mutex m_frameMu;
-    std::shared_ptr<const DecodedVideoFrame> m_latestFrame;
+    std::shared_ptr<const VideoFrameBuffer> m_latestFrame;
     uint64_t m_frameGen = 0;
 
     QMetaObject::Connection m_winVisibleConn;

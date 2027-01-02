@@ -311,6 +311,47 @@ pub extern "C" fn miaopic_media_list_l3_codecs() -> MiaoFfiResult {
     })
 }
 
+/// 配置并热重载/卸载视频播放引擎插件目录（`miaopic-video-ffmpeg`），返回 `{"available": bool, "libraryPath": string}`。
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_media_configure_video_runtime(
+    plugin_dir: *const c_char,
+    enabled: bool,
+) -> MiaoFfiResult {
+    ffi_try(|| {
+        let dir = crate::ffi_util::opt_path(plugin_dir, "plugin_dir")?;
+        let (available, loaded) =
+            miaopic_core::media::video::configure_video_runtime(dir.as_deref(), enabled);
+        let library_path = loaded
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(json_ok(&serde_json::json!({
+            "available": available,
+            "libraryPath": library_path,
+        })))
+    })
+}
+
+/// 释放 Rust 核心视频桥接 DLL 句柄（卸载/更新插件前调用，不标记为停用）。
+#[no_mangle]
+pub extern "C" fn miaopic_media_unload_video_runtime() {
+    let _ = std::panic::catch_unwind(miaopic_core::media::video::unload_video_bridge);
+}
+
+/// 查询当前 Rust 核心视频桥接是否就绪及已加载的动态库路径。
+#[no_mangle]
+pub extern "C" fn miaopic_media_video_runtime_status() -> MiaoFfiResult {
+    ffi_try(|| {
+        let (available, loaded) = miaopic_core::media::video::video_bridge_status();
+        let library_path = loaded
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(json_ok(&serde_json::json!({
+            "available": available,
+            "libraryPath": library_path,
+        })))
+    })
+}
+
 #[cfg(test)]
 #[path = "media_tests.rs"]
 mod tests;

@@ -849,6 +849,8 @@ Window {
                     occludedByOverlay: root.anyModalOpen || topSearchHud.omniFocused || toastBanner.visible
                     onRequestClose: lightbox.close()
                     onCloseFinished: if (!lightbox.open) lightboxUnloadTimer.restart()
+                    onOpenPluginStoreRequested: (pid) => modalsHost.openPluginStore(pid)
+                    onOpenPluginManagerRequested: modalsHost.openPluginManager()
                 }
             }
         }

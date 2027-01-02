@@ -211,6 +211,7 @@ pub fn install_plugin(
     }
 
     let installed = load_plugin_dir(&target_dir, extra_bin_dirs, false)?;
+    let entry_resolved = installed.is_entry_resolved();
     Ok(PluginInstallReport {
         plugin_id: installed.manifest.id,
         name: installed.manifest.name,
@@ -220,7 +221,7 @@ pub fn install_plugin(
         runtime: installed.runtime.as_str().to_string(),
         install_dir: target_dir.to_string_lossy().into_owned(),
         file_count,
-        entry_resolved: installed.entry_exe.is_some(),
+        entry_resolved,
         entry_error: installed.entry_error,
     })
 }
@@ -405,7 +406,10 @@ fn walk_plugin_dir(
             }
             *bytes = bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
             if *bytes > MAX_ZIP_UNCOMPRESSED_BYTES {
-                return Err(MiaoError::InvalidArgs("插件目录总体积超过 128 MB 上限".into()));
+                return Err(MiaoError::InvalidArgs(format!(
+                    "插件目录总体积超过 {} MB 上限",
+                    MAX_ZIP_UNCOMPRESSED_BYTES / (1024 * 1024)
+                )));
             }
             if let Some(d) = dst {
                 fs::copy(entry.path(), d.join(&name))
@@ -442,7 +446,9 @@ fn evaluate_source_readiness(
     if !entry_exists_in_source {
         return (false, Some(format!("插件源内未找到 manifest.main 指定的入口文件：{}", manifest.main)));
     }
-    if rt == PluginRuntime::Native || is_runtime_available(rt) {
+    if matches!(rt, PluginRuntime::Native | PluginRuntime::NativeLibrary)
+        || is_runtime_available(rt)
+    {
         return (true, None);
     }
     (

@@ -223,6 +223,12 @@ pub fn run_plugin_action(
     db_path: Option<&Path>,
     opts: &PluginRunOptions,
 ) -> MiaoResult<ActionRunResult> {
+    if plugin.runtime == PluginRuntime::NativeLibrary {
+        return Err(MiaoError::InvalidArgs(format!(
+            "插件 {} 为进程内原生动态库组件，不支持作为 Sidecar 动作进程执行",
+            plugin.manifest.id
+        )));
+    }
     let exe_path = plugin.entry_exe.as_ref().ok_or_else(|| {
         let reason = plugin.entry_error.as_deref().unwrap_or("未找到可执行入口或运行时解释器");
         MiaoError::InvalidArgs(format!(

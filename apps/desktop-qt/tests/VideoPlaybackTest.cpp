@@ -26,7 +26,7 @@
 #include "controllers/OrganizeController.h"
 #include "items/VideoPlayerItem.h"
 #include "miaopic_ffi.h"
-#include "video/MiaopicVideoAbi.h"
+#include "video/VideoRuntimeLoader.h"
 
 namespace {
 
@@ -84,9 +84,11 @@ private slots:
     }
 
     void probeAndExtractFrameWorks() {
-        const QByteArray utf8 = QDir::toNativeSeparators(m_videoPath).toUtf8();
+        auto& loader = miaopic::VideoRuntimeLoader::instance();
+        QVERIFY2(loader.isAvailable(), "开发态构建目录下应可动态加载 miaopic_video.dll");
+
         MiaoVideoProbeInfo info{};
-        QCOMPARE(miaopic_video_probe(utf8.constData(), &info), 0);
+        QVERIFY(loader.probeVideo(m_videoPath, &info));
         QCOMPARE(info.width, 640u);
         QCOMPARE(info.height, 360u);
         QVERIFY2(info.duration_ms >= 1800 && info.duration_ms <= 2200,
@@ -95,19 +97,80 @@ private slots:
         QCOMPARE(QString::fromUtf8(info.video_codec), QStringLiteral("h264"));
         QCOMPARE(info.has_audio, static_cast<uint8_t>(1));
 
-        uint8_t* rgba = nullptr;
-        uint32_t outW = 0;
-        uint32_t outH = 0;
-        size_t outLen = 0;
         MiaoVideoProbeInfo info2{};
-        QCOMPARE(miaopic_video_extract_frame_rgba(utf8.constData(), -1, 320, &info2, &rgba, &outW,
-                                                  &outH, &outLen),
-                 0);
-        QVERIFY(rgba != nullptr);
-        QCOMPARE(outW, 320u);
-        QCOMPARE(outH, 180u);
-        QCOMPARE(outLen, static_cast<size_t>(320u * 180u * 4u));
-        miaopic_video_free_buffer(rgba);
+        QImage frame;
+        QVERIFY(loader.extractFrameRgba(m_videoPath, -1, 320, &info2, frame));
+        QVERIFY(!frame.isNull());
+        QCOMPARE(frame.width(), 320);
+        QCOMPARE(frame.height(), 180);
+    }
+
+    void missingEngineGracefulFallbackAndPluginHotLoadUnload() {
+        auto& loader = miaopic::VideoRuntimeLoader::instance();
+        QVERIFY(loader.isAvailable());
+        const QString sourceDllPath = loader.loadedLibraryPath();
+        QVERIFY(!sourceDllPath.isEmpty());
+        const QDir sourceDir = QFileInfo(sourceDllPath).dir();
+
+        // 无论用例是否提前返回，始终恢复默认回退查找，避免污染后续测试用例
+        struct LoaderGuard {
+            miaopic::VideoRuntimeLoader& l;
+            ~LoaderGuard() {
+                l.setAllowFallbackSearch(true);
+                l.configureFromPluginDir(QString(), true);
+            }
+        } guard{loader};
+
+        // 1. 模拟未安装视频引擎插件的洁净主程序环境：零崩溃，自动进入 missing_engine 态
+        loader.setAllowFallbackSearch(false);
+        loader.unload();
+        QVERIFY(!loader.isAvailable());
+
+        miaopic::VideoPlayerItem player;
+        QCOMPARE(player.engineAvailable(), false);
+        player.setAutoPlay(false);
+        player.setMuted(true);
+        player.setActive(true);
+        player.setSourcePath(m_videoPath);
+        QCOMPARE(player.status(), QStringLiteral("missing_engine"));
+        QVERIFY(!player.hasFrame());
+
+        // 2. 模拟插件商店将 miaopic_video.dll + FFmpeg DLL 解压到独立插件目录并热加载
+        const QString pluginDir = m_tmp.filePath(QStringLiteral("plugins/miaopic-video-ffmpeg"));
+        QVERIFY(QDir().mkpath(pluginDir));
+        const QStringList patterns = {
+            QStringLiteral("miaopic_video.dll"), QStringLiteral("avcodec-*.dll"),
+            QStringLiteral("avformat-*.dll"),    QStringLiteral("avutil-*.dll"),
+            QStringLiteral("swscale-*.dll"),     QStringLiteral("swresample-*.dll"),
+        };
+        int copied = 0;
+        for (const QString& pat : patterns) {
+            const QFileInfoList hits = sourceDir.entryInfoList({pat}, QDir::Files);
+            for (const QFileInfo& fi : hits) {
+                QVERIFY(QFile::copy(fi.absoluteFilePath(), QDir(pluginDir).filePath(fi.fileName())));
+                ++copied;
+            }
+        }
+        QVERIFY2(copied >= 6, qPrintable(QStringLiteral("expected >=6 plugin DLLs, got %1").arg(copied)));
+
+        QVERIFY(loader.configureFromPluginDir(pluginDir, true));
+        QTRY_VERIFY_WITH_TIMEOUT(player.engineAvailable(), 2000);
+        QTRY_VERIFY_WITH_TIMEOUT(player.hasFrame() && player.status() == QStringLiteral("ready"),
+                                 5000);
+        QCOMPARE(player.naturalWidth(), 640);
+        QCOMPARE(player.naturalHeight(), 360);
+
+        // 3. 模拟卸载插件：热卸载必须同步释放全部 DLL 句柄，使 Windows 可立即删除插件目录
+        loader.unload();
+        QCOMPARE(player.engineAvailable(), false);
+        QCOMPARE(player.status(), QStringLiteral("missing_engine"));
+        QVERIFY2(QDir(pluginDir).removeRecursively(),
+                 "热卸载后 Windows 应立即释放 DLL 文件锁并允许删除插件目录");
+
+        // 恢复默认回退查找，供后续测试继续运行
+        loader.setAllowFallbackSearch(true);
+        QVERIFY(loader.configureFromPluginDir(QString(), true));
+        player.prepareForSwitch();
     }
 
     void playbackSpeedScrubFrameStepAndCaptureWork() {
@@ -466,21 +529,16 @@ private slots:
 #endif
 
         // 2. 校验抽帧 API 缩略图与 CPU 截帧颜色一致
-        const QByteArray redUtf8 = QDir::toNativeSeparators(redMp4).toUtf8();
-        uint8_t* rgba = nullptr;
-        uint32_t outW = 0, outH = 0;
-        size_t outLen = 0;
-        QCOMPARE(miaopic_video_extract_frame_rgba(redUtf8.constData(), 0, 0, nullptr, &rgba, &outW,
-                                                  &outH, &outLen),
-                 0);
-        QVERIFY(rgba != nullptr && outW == 320 && outH == 180);
-        const size_t midOff = (static_cast<size_t>(outH / 2) * outW + (outW / 2)) * 4;
-        QVERIFY2(rgba[midOff] >= 200 && rgba[midOff + 1] <= 60 && rgba[midOff + 2] <= 60,
+        QImage thumbRed;
+        QVERIFY(miaopic::VideoRuntimeLoader::instance().extractFrameRgba(redMp4, 0, 0, nullptr,
+                                                                         thumbRed));
+        QVERIFY(!thumbRed.isNull() && thumbRed.width() == 320 && thumbRed.height() == 180);
+        const QColor midRed = thumbRed.pixelColor(thumbRed.width() / 2, thumbRed.height() / 2);
+        QVERIFY2(midRed.red() >= 200 && midRed.green() <= 60 && midRed.blue() <= 60,
                  qPrintable(QStringLiteral("unexpected thumb red RGB=(%1,%2,%3)")
-                                .arg(rgba[midOff])
-                                .arg(rgba[midOff + 1])
-                                .arg(rgba[midOff + 2])));
-        miaopic_video_free_buffer(rgba);
+                                .arg(midRed.red())
+                                .arg(midRed.green())
+                                .arg(midRed.blue())));
 
         // 3. 校验另存为默认 URL 始终包含真实可写父目录（无盘符 file:///xxx.png 会指向 C:\ 导致无权限）
         miaopic::VideoPlayerItem saveCheckPlayer;

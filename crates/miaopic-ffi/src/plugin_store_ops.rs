@@ -475,7 +475,7 @@ pub(crate) fn parse_and_filter_registry(
 
     for raw in doc.plugins {
         let kind = raw.kind.trim().to_ascii_lowercase();
-        if !kind.is_empty() && kind != "sidecar" {
+        if !kind.is_empty() && kind != "sidecar" && kind != "native-library" {
             // 预留未来扩展类型（如 l3-codec），当前阶段静默跳过且不报错
             skipped_count += 1;
             continue;
@@ -563,9 +563,15 @@ pub(crate) fn parse_and_filter_registry(
         let runtime = match raw.runtime.trim().to_ascii_lowercase().as_str() {
             "python" => "python",
             "node" | "nodejs" => "node",
+            "native-library" => "native-library",
             _ => "native",
         }
         .to_string();
+        let resolved_kind = if kind == "native-library" || runtime == "native-library" {
+            "native-library".to_string()
+        } else {
+            "sidecar".to_string()
+        };
 
         plugins.push(ResolvedStorePlugin {
             id,
@@ -574,7 +580,7 @@ pub(crate) fn parse_and_filter_registry(
             description,
             author: raw.author.trim().to_string(),
             official: raw.official,
-            kind: "sidecar".to_string(),
+            kind: resolved_kind,
             category: raw.category.trim().to_ascii_lowercase(),
             tags: raw
                 .tags
@@ -1112,6 +1118,10 @@ pub(crate) fn plugin_store_install_sync(request_json: &str) -> MiaoFfiResult {
                     &src_label,
                 );
 
+                if plugin_id == "miaopic-video-ffmpeg" || preview.runtime == "native-library" {
+                    miaopic_core::media::video::unload_video_bridge();
+                }
+
                 match install_plugin(&staged_mplugin, &user_dir, &official_ids, &bins, true) {
                     Ok(report) => {
                         return json_ok(&json!({
@@ -1295,6 +1305,50 @@ mod tests {
         assert_eq!(plugins[1].id, "demo.future-app");
         assert!(!plugins[1].compatible);
         assert!(plugins[1].incompatibility_reason.contains("9.9.0"));
+    }
+
+    #[test]
+    fn parse_registry_accepts_native_library_video_engine_plugin() {
+        let raw = json!({
+            "schemaVersion": 1,
+            "updatedAt": "2027-01-02T12:00:00Z",
+            "plugins": [
+                {
+                    "id": "miaopic-video-ffmpeg",
+                    "name": "全格式视频播放引擎 (FFmpeg)",
+                    "summary": "全格式视频硬/软解、逐帧步进与全分辨截帧引擎",
+                    "author": "MiaoPic 官方",
+                    "official": true,
+                    "kind": "native-library",
+                    "category": "media",
+                    "runtime": "native-library",
+                    "apiVersion": "1.0",
+                    "minAppVersion": ">=1.0.3",
+                    "permissions": [],
+                    "latest": {
+                        "version": "1.0.0",
+                        "packages": {
+                            "win-x64": {
+                                "url": "https://github.com/LLLEIHH/MiaoPic-Plugins/releases/download/video-ffmpeg-v1.0.0/miaopic-video-ffmpeg-v1.0.0-win-x64.mplugin",
+                                "sha256": SAMPLE_SHA256,
+                                "size": 60_000_000
+                            }
+                        }
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let (_, plugins, skipped) = parse_and_filter_registry(&raw, "win-x64", "1.0.3").unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].id, "miaopic-video-ffmpeg");
+        assert_eq!(plugins[0].kind, "native-library");
+        assert_eq!(plugins[0].runtime, "native-library");
+        assert_eq!(plugins[0].category, "media");
+        assert!(plugins[0].compatible);
+        assert!(plugins[0].permissions.is_empty());
     }
 
     #[test]

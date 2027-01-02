@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QStandardPaths>
@@ -11,6 +12,7 @@
 #include "controllers/LibraryController.h"
 #include "controllers/OrganizeController.h"
 #include "miaopic_ffi.h"
+#include "video/VideoRuntimeLoader.h"
 
 namespace miaopic {
 
@@ -75,6 +77,7 @@ void PluginController::initialize(EngineController* engineCtrl, LibraryControlle
 
     resolveDefaultDirs();
     loadDisabledIds();
+    syncVideoEngineFromDirs();
 
     if (m_organize != nullptr) {
         connect(m_organize, &OrganizeController::detailChanged, this, [this]() {
@@ -112,7 +115,73 @@ void PluginController::setSearchDirs(const QStringList& officialDirs, const QStr
     m_binDirs = binDirs;
     m_officialPluginsDir = officialDirs.isEmpty() ? QString() : officialDirs.first();
     m_userPluginsDir = userDirs.isEmpty() ? QString() : userDirs.first();
+    syncVideoEngineFromDirs();
     emit pluginsChanged();
+}
+
+void PluginController::prepareUnloadVideoEngine() {
+    VideoRuntimeLoader::instance().unload();
+    updateVideoEngineAvailability(false, false);
+}
+
+void PluginController::syncVideoEngineRuntime() {
+    if (!m_plugins.isEmpty()) {
+        syncVideoEngineFromPlugins();
+    } else {
+        syncVideoEngineFromDirs();
+    }
+}
+
+void PluginController::updateVideoEngineAvailability(bool available, bool notifyLibraryOnGain) {
+    const bool gained = !m_videoEngineAvailable && available;
+    if (m_videoEngineAvailable != available) {
+        m_videoEngineAvailable = available;
+        emit videoEngineAvailableChanged();
+    }
+    if (gained && notifyLibraryOnGain && m_library != nullptr && m_library->libraryOpen()) {
+        m_library->notifyDataMutated();
+    }
+}
+
+void PluginController::syncVideoEngineFromDirs() {
+    const QString pluginId = QLatin1String(kVideoEnginePluginId);
+    const bool enabled = !m_disabledIds.contains(pluginId);
+
+    QString foundDir;
+    QStringList roots = m_userDirs;
+    roots.append(m_officialDirs);
+    for (const QString& root : roots) {
+        if (root.isEmpty()) continue;
+        const QString candDir = QDir(root).filePath(pluginId);
+        if (QFileInfo::exists(QDir(candDir).filePath(QStringLiteral("manifest.json")))) {
+            foundDir = candDir;
+            break;
+        }
+    }
+
+    const bool nowAvail = VideoRuntimeLoader::instance().configureFromPluginDir(
+        foundDir, foundDir.isEmpty() ? true : enabled);
+    updateVideoEngineAvailability(nowAvail, true);
+}
+
+void PluginController::syncVideoEngineFromPlugins() {
+    const QString pluginId = QLatin1String(kVideoEnginePluginId);
+    bool found = false;
+    bool enabled = true;
+    QString pluginDir;
+
+    for (const QVariant& pv : m_plugins) {
+        const QVariantMap pm = pv.toMap();
+        if (pm.value(QStringLiteral("id")).toString() != pluginId) continue;
+        found = true;
+        enabled = pm.value(QStringLiteral("enabled"), true).toBool();
+        pluginDir = pm.value(QStringLiteral("pluginDir")).toString();
+        break;
+    }
+
+    const bool nowAvail = VideoRuntimeLoader::instance().configureFromPluginDir(
+        found ? pluginDir : QString(), found ? enabled : true);
+    updateVideoEngineAvailability(nowAvail, true);
 }
 
 void PluginController::resolveDefaultDirs() {
@@ -321,6 +390,7 @@ void PluginController::refreshPluginsInternal(bool includeL3) {
             m_searchFields =
                 root.value(QStringLiteral("registeredSearchFields")).toArray().toVariantList();
             rebuildActionLists();
+            syncVideoEngineFromPlugins();
             emit pluginsChanged();
         },
         [](const FfiCallResult&) {}, JsonUtil::toCompact(baseRootsPayload()).constData(),

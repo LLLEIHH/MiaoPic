@@ -47,7 +47,7 @@ Rectangle {
     readonly property string pEntryError: pluginData.entryError ? String(pluginData.entryError) : ""
     readonly property string pRuntimeLabel: pCard.isL3
         ? "Native ABI"
-        : (({ python: "Python", node: "Node.js" })[String(pluginData.runtime || "")] || "Native")
+        : (({ python: "Python", node: "Node.js", "native-library": "原生引擎" })[String(pluginData.runtime || "")] || "Native")
     readonly property var pPerms: pluginData.permissions ? pluginData.permissions : []
     readonly property var pActions: pluginData.actions ? pluginData.actions : []
     readonly property var pSettings: pluginData.settings ? pluginData.settings : []
@@ -64,9 +64,11 @@ Rectangle {
 
     readonly property string cardIconName: {
         if (pCard.isL3) return "cpu"
+        if (pCard.pid.indexOf("video") >= 0) return "video"
         if (pCard.pid.indexOf("convert") >= 0) return "import"
         if (pCard.pid.indexOf("exif") >= 0 || pCard.pid.indexOf("ai") >= 0) return "smart"
         const rt = String(pluginData.runtime || "")
+        if (rt === "native-library") return "cpu"
         if (rt === "python" || rt === "node") return "code"
         if (pCard.pSearchFields.length > 0) return "search"
         return "package"

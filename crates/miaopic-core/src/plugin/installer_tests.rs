@@ -199,3 +199,53 @@ fn installer_rejects_tampered_zip_crc32_and_windows_reserved_names() {
     );
 }
 
+#[test]
+fn installer_supports_native_library_plugin_and_host_rejects_sidecar_spawn() {
+    let tmp = TempDir::new().unwrap();
+    let user_dir = tmp.path().join("user-plugins");
+    let official = HashSet::new();
+
+    let manifest = r#"{
+        "id": "miaopic-video-ffmpeg",
+        "name": "全格式视频播放引擎 (FFmpeg)",
+        "version": "1.0.0",
+        "description": "FFmpeg 8.1 LGPL 进程内视频解码组件",
+        "apiVersion": "1.0",
+        "minAppVersion": ">=1.0.0",
+        "runtime": "native-library",
+        "main": "miaopic_video.dll",
+        "permissions": [],
+        "activationEvents": ["onVideo"]
+    }"#;
+    let zip_bytes = build_stored_zip(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("miaopic_video.dll", b"MZ-fake-dll-bytes"),
+    ]);
+    let pkg = tmp.path().join("miaopic-video-ffmpeg-v1.0.0-win-x64.mplugin");
+    fs::write(&pkg, &zip_bytes).unwrap();
+
+    let preview = inspect_plugin_source(&pkg, Some(&user_dir), &official, &[]).unwrap();
+    assert_eq!(preview.runtime, "native-library");
+    assert!(preview.entry_exists_in_source);
+    assert!(preview.runtime_available);
+    assert!(preview.entry_warning.is_none());
+
+    let report = install_plugin(&pkg, &user_dir, &official, &[], true).unwrap();
+    assert_eq!(report.plugin_id, "miaopic-video-ffmpeg");
+    assert_eq!(report.runtime, "native-library");
+    assert!(report.entry_resolved);
+    assert!(report.entry_error.is_none());
+
+    let discovered = super::discover_plugins(&[(user_dir.clone(), false)], &[]);
+    let loaded = discovered
+        .iter()
+        .find(|p| p.manifest.id == "miaopic-video-ffmpeg")
+        .expect("应发现已安装的 native-library 插件");
+    assert!(loaded.is_entry_resolved());
+    assert!(loaded.entry_exe.is_none());
+
+    let run_err = super::run_plugin_action(loaded, "noop", &[], None, &super::PluginRunOptions::default())
+        .unwrap_err();
+    assert!(run_err.to_string().contains("原生动态库"));
+}
+

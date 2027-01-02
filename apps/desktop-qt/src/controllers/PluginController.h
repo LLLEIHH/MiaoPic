@@ -46,6 +46,7 @@ class PluginController : public QObject {
     Q_PROPERTY(QString progressMessage READ progressMessage NOTIFY progressChanged)
     Q_PROPERTY(bool importing READ importing NOTIFY importingChanged)
     Q_PROPERTY(QString lastSummary READ lastSummary NOTIFY lastSummaryChanged)
+    Q_PROPERTY(bool videoEngineAvailable READ videoEngineAvailable NOTIFY videoEngineAvailableChanged)
 
 public:
     explicit PluginController(QObject* parent);
@@ -106,11 +107,14 @@ public:
     [[nodiscard]] QString progressMessage() const { return m_progressMessage; }
     [[nodiscard]] bool importing() const noexcept { return m_importing; }
     [[nodiscard]] QString lastSummary() const { return m_lastSummary; }
+    [[nodiscard]] bool videoEngineAvailable() const noexcept { return m_videoEngineAvailable; }
     [[nodiscard]] QString officialPluginsDir() const { return m_officialPluginsDir; }
     [[nodiscard]] QString userPluginsDir() const { return m_userPluginsDir; }
     [[nodiscard]] QStringList officialDirs() const { return m_officialDirs; }
     [[nodiscard]] QStringList binDirs() const { return m_binDirs; }
     void onStorePluginInstalled(const QString& pluginId);
+    void prepareUnloadVideoEngine();
+    void syncVideoEngineRuntime();
 
 signals:
     void pluginsChanged();
@@ -120,6 +124,7 @@ signals:
     void progressChanged();
     void importingChanged();
     void lastSummaryChanged();
+    void videoEngineAvailableChanged();
     void actionCompleted(const QString& pluginId, const QString& actionId, bool ok,
                          const QString& summary);
     void actionInputRequested(const QString& pluginId, const QString& actionId,
@@ -136,6 +141,9 @@ private:
     void handleProgressOnGui(const QByteArray& payloadJsonUtf8);
     void resetProgress();
     void resolveDefaultDirs();
+    void syncVideoEngineFromDirs();
+    void syncVideoEngineFromPlugins();
+    void updateVideoEngineAvailability(bool available, bool notifyLibraryOnGain);
     [[nodiscard]] QString pluginStateFilePath() const { return m_stateFilePath; }
     void refreshPluginsInternal(bool includeL3);
     void loadDisabledIds();
@@ -195,6 +203,8 @@ private:
     int m_uninstallOpCount = 0;
     bool m_importing = false;
     QString m_lastSummary;
+    QString m_lastInspectedPluginId;
+    bool m_videoEngineAvailable = false;
     SafeEventHandle m_progressEventHandle;
 };
 

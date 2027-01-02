@@ -1120,6 +1120,22 @@ struct MiaoFfiResult miaopic_media_register_l3_dir(const char *dir_path);
  */
 struct MiaoFfiResult miaopic_media_list_l3_codecs(void);
 
+/**
+ * 配置并热重载/卸载视频播放引擎插件目录（`miaopic-video-ffmpeg`），返回 `{"available": bool, "libraryPath": string}`。
+ */
+struct MiaoFfiResult miaopic_media_configure_video_runtime(const char *plugin_dir,
+                                                           bool enabled);
+
+/**
+ * 释放 Rust 核心视频桥接 DLL 句柄（卸载/更新插件前调用，不标记为停用）。
+ */
+void miaopic_media_unload_video_runtime(void);
+
+/**
+ * 查询当前 Rust 核心视频桥接是否就绪及已加载的动态库路径。
+ */
+struct MiaoFfiResult miaopic_media_video_runtime_status(void);
+
 void miaopic_ffi_rgba16f_vec_free(uint16_t *ptr, uintptr_t len, uintptr_t cap);
 
 void miaopic_ffi_hdr_image_result_free(struct MiaoFfiHdrImageResult result);

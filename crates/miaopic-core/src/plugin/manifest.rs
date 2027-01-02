@@ -247,6 +247,21 @@ pub struct DiscoveredPlugin {
     pub official: bool,
 }
 
+impl DiscoveredPlugin {
+    /// 入口是否可用：Sidecar 插件要求 `entry_exe` 就绪；进程内原生动态库组件要求 `entry_file` 就绪。
+    pub fn is_entry_resolved(&self) -> bool {
+        if self.entry_error.is_some() {
+            return false;
+        }
+        match self.runtime {
+            PluginRuntime::NativeLibrary => self.entry_file.is_some(),
+            PluginRuntime::Native | PluginRuntime::Python | PluginRuntime::Node => {
+                self.entry_exe.is_some()
+            }
+        }
+    }
+}
+
 impl PluginManifest {
     /// 校验清单合法性（ID、版本、API 版本、权限、入口路径、动作/设置/搜索字段）。
     pub fn validate(&self) -> MiaoResult<()> {

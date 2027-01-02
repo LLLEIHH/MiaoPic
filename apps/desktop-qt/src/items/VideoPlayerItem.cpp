@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include "controllers/AppShellController.h"
@@ -74,7 +75,7 @@ public:
 
     ~ReusableVideoPlaneTexture() override { releaseRhiResources(); }
 
-    void setPendingPlane(std::shared_ptr<const DecodedVideoFrame> holder, const uint8_t* ptr,
+    void setPendingPlane(std::shared_ptr<const VideoFrameBuffer> holder, const uint8_t* ptr,
                          QSize size, uint32_t stride, uint64_t gen) {
         if (!holder || ptr == nullptr || size.isEmpty()) return;
         if (m_rhiTexture && m_uploadedGen == gen && m_rhiTexture->pixelSize() == size) {
@@ -179,7 +180,7 @@ public:
 
 private:
     QRhiTexture::Format m_format;
-    std::shared_ptr<const DecodedVideoFrame> m_pendingHolder;
+    std::shared_ptr<const VideoFrameBuffer> m_pendingHolder;
     const uint8_t* m_pendingPtr = nullptr;
     QSize m_pendingSize;
     uint32_t m_pendingStride = 0;
@@ -249,27 +250,64 @@ public:
 
 VideoPlayerItem::VideoPlayerItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
+    auto& loader = VideoRuntimeLoader::instance();
+    m_engineAvailable = loader.isAvailable();
+    connect(&loader, &VideoRuntimeLoader::aboutToUnload, this,
+            &VideoPlayerItem::onRuntimeAboutToUnload, Qt::DirectConnection);
+    connect(&loader, &VideoRuntimeLoader::availabilityChanged, this,
+            &VideoPlayerItem::onRuntimeAvailabilityChanged);
 }
 
 VideoPlayerItem::~VideoPlayerItem() {
-    m_engine.reset();
+    detachPlayerHandle();
     releaseSceneGraphTexturesAsync();
 }
 
-void VideoPlayerItem::ensureEngine() {
-    if (m_engine) return;
-    QPointer<VideoPlayerItem> self(this);
-    VideoEngineCallbacks cbs;
-    cbs.onFrameReady = [self](std::shared_ptr<const DecodedVideoFrame> frame) {
+void VideoPlayerItem::onCFrameReady(const MiaoVideoFrameView* frame, void* userData) noexcept {
+    auto* ctx = static_cast<CallbackContext*>(userData);
+    if (ctx == nullptr || !ctx->alive.load(std::memory_order_acquire) || frame == nullptr ||
+        frame->plane0 == nullptr || frame->plane0_size == 0) {
+        return;
+    }
+    try {
+        auto copy = std::make_shared<VideoFrameBuffer>();
+        copy->format = frame->format;
+        copy->width = frame->width;
+        copy->height = frame->height;
+        copy->displayRotationDeg = frame->display_rotation_deg;
+        copy->colorMatrix = frame->color_matrix;
+        copy->colorFullRange = frame->color_full_range != 0;
+        copy->hdrTransfer = frame->hdr_transfer;
+        copy->colorPrimaries = frame->color_primaries;
+        copy->ptsMs = frame->pts_ms;
+        copy->durationMs = frame->duration_ms;
+        copy->frameIndex = frame->frame_index;
+        copy->stride0 = frame->stride0;
+        copy->stride1 = frame->stride1;
+        copy->plane0.assign(frame->plane0, frame->plane0 + frame->plane0_size);
+        if (frame->plane1 != nullptr && frame->plane1_size > 0) {
+            copy->plane1.assign(frame->plane1, frame->plane1 + frame->plane1_size);
+        }
+
+        QPointer<VideoPlayerItem> self(ctx->item);
         if (!self) return;
         QMetaObject::invokeMethod(
             self.data(),
-            [self, f = std::move(frame)]() mutable {
+            [self, f = std::move(copy)]() mutable {
                 if (self) self->handleEngineFrame(std::move(f));
             },
             Qt::QueuedConnection);
-    };
-    cbs.onStateChanged = [self](const VideoPlaybackSnapshot& snap) {
+    } catch (...) {
+    }
+}
+
+void VideoPlayerItem::onCStateChanged(const MiaoVideoStateSnapshot* state,
+                                      void* userData) noexcept {
+    auto* ctx = static_cast<CallbackContext*>(userData);
+    if (ctx == nullptr || !ctx->alive.load(std::memory_order_acquire) || state == nullptr) return;
+    try {
+        MiaoVideoStateSnapshot snap = *state;
+        QPointer<VideoPlayerItem> self(ctx->item);
         if (!self) return;
         QMetaObject::invokeMethod(
             self.data(),
@@ -277,10 +315,17 @@ void VideoPlayerItem::ensureEngine() {
                 if (self) self->handleEngineState(snap);
             },
             Qt::QueuedConnection);
-    };
-    cbs.onError = [self](const std::string& err) {
+    } catch (...) {
+    }
+}
+
+void VideoPlayerItem::onCError(const char* errorUtf8, void* userData) noexcept {
+    auto* ctx = static_cast<CallbackContext*>(userData);
+    if (ctx == nullptr || !ctx->alive.load(std::memory_order_acquire)) return;
+    try {
+        const QString msg = errorUtf8 != nullptr ? QString::fromUtf8(errorUtf8) : QString();
+        QPointer<VideoPlayerItem> self(ctx->item);
         if (!self) return;
-        const QString msg = QString::fromUtf8(err.data(), static_cast<qsizetype>(err.size()));
         QMetaObject::invokeMethod(
             self.data(),
             [self, msg]() {
@@ -291,12 +336,91 @@ void VideoPlayerItem::ensureEngine() {
                 emit self->stateChanged();
             },
             Qt::QueuedConnection);
-    };
-    m_engine = std::make_unique<VideoDecoderEngine>(std::move(cbs));
-    m_engine->setSpeed(m_speed);
-    m_engine->setVolume(m_volume);
-    m_engine->setMuted(m_muted);
-    m_engine->setLoop(m_loop);
+    } catch (...) {
+    }
+}
+
+void VideoPlayerItem::detachPlayerHandle() {
+    if (m_cbCtx) {
+        m_cbCtx->alive.store(false, std::memory_order_release);
+    }
+    if (m_player != nullptr && m_runtime && m_runtime->api.player_destroy != nullptr) {
+        m_runtime->api.player_destroy(m_player);
+    }
+    m_player = nullptr;
+    m_runtime.reset();
+    m_cbCtx.reset();
+}
+
+void VideoPlayerItem::onRuntimeAboutToUnload() {
+    m_wasPlayingBeforeWindowHide = false;
+    detachPlayerHandle();
+    {
+        std::lock_guard<std::mutex> lk(m_frameMu);
+        m_latestFrame.reset();
+        ++m_frameGen;
+    }
+    const bool hadFrame = m_hasFrame;
+    m_hasFrame = false;
+    m_playing = false;
+    m_scrubbing = false;
+    m_eof = false;
+    if (m_active && !m_sourcePath.isEmpty()) {
+        m_status = QStringLiteral("missing_engine");
+        m_errorMessage = QStringLiteral("视频播放引擎插件尚未安装或已停用");
+    } else {
+        m_status = QStringLiteral("idle");
+        m_errorMessage.clear();
+    }
+    if (hadFrame) emit frameReadyChanged();
+    emit stateChanged();
+    releaseSceneGraphTexturesAsync();
+    update();
+}
+
+void VideoPlayerItem::onRuntimeAvailabilityChanged() {
+    const bool nowAvail = VideoRuntimeLoader::instance().isAvailable();
+    if (m_engineAvailable != nowAvail) {
+        m_engineAvailable = nowAvail;
+        emit engineAvailableChanged();
+    }
+    if (m_active && !m_sourcePath.isEmpty()) {
+        if (nowAvail && m_player == nullptr) {
+            reopenIfReady();
+        } else if (!nowAvail && m_status != QStringLiteral("missing_engine")) {
+            m_status = QStringLiteral("missing_engine");
+            m_errorMessage = QStringLiteral("视频播放引擎插件尚未安装或已停用");
+            emit stateChanged();
+        }
+    }
+}
+
+bool VideoPlayerItem::ensureEngine() {
+    if (m_player != nullptr && m_runtime) return true;
+
+    auto rt = VideoRuntimeLoader::instance().acquireRuntime();
+    const bool nowAvail = (rt != nullptr);
+    if (m_engineAvailable != nowAvail) {
+        m_engineAvailable = nowAvail;
+        emit engineAvailableChanged();
+    }
+    if (!rt) return false;
+
+    auto ctx = std::make_unique<CallbackContext>();
+    ctx->item = this;
+    MiaoVideoPlayer* handle = rt->api.player_create(
+        &VideoPlayerItem::onCFrameReady, &VideoPlayerItem::onCStateChanged,
+        &VideoPlayerItem::onCError, ctx.get());
+    if (handle == nullptr) return false;
+
+    m_runtime = std::move(rt);
+    m_cbCtx = std::move(ctx);
+    m_player = handle;
+    m_runtime->api.player_set_speed(m_player, m_speed);
+    m_runtime->api.player_set_volume(m_player, m_volume);
+    m_runtime->api.player_set_muted(m_player, m_muted ? 1u : 0u);
+    m_runtime->api.player_set_loop(m_player, m_loop ? 1u : 0u);
+    return true;
 }
 
 void VideoPlayerItem::itemChange(ItemChange change, const ItemChangeData& value) {
@@ -312,15 +436,15 @@ void VideoPlayerItem::bindWindowVisibility(QQuickWindow* win) {
     if (win == nullptr) return;
 
     auto onVisChanged = [this]() {
-        if (!m_active || !m_engine) return;
+        if (!m_active || m_player == nullptr || !m_runtime) return;
         if (!isWindowActivelyShown()) {
             if (m_playing) {
                 m_wasPlayingBeforeWindowHide = true;
-                m_engine->pause();
+                m_runtime->api.player_pause(m_player);
             }
         } else if (m_wasPlayingBeforeWindowHide) {
             m_wasPlayingBeforeWindowHide = false;
-            m_engine->play();
+            m_runtime->api.player_play(m_player);
         }
     };
     m_winVisibleConn = connect(win, &QQuickWindow::visibleChanged, this, onVisChanged);
@@ -363,7 +487,7 @@ void VideoPlayerItem::setGrayscale(bool grayscale) {
 void VideoPlayerItem::setMuted(bool muted) {
     if (m_muted == muted) return;
     m_muted = muted;
-    if (m_engine) m_engine->setMuted(m_muted);
+    if (m_player != nullptr && m_runtime) m_runtime->api.player_set_muted(m_player, m_muted ? 1u : 0u);
     emit audioChanged();
 }
 
@@ -371,7 +495,7 @@ void VideoPlayerItem::setVolume(double volume) {
     const double clamped = std::clamp(volume, 0.0, 1.0);
     if (std::abs(m_volume - clamped) < 0.001) return;
     m_volume = clamped;
-    if (m_engine) m_engine->setVolume(m_volume);
+    if (m_player != nullptr && m_runtime) m_runtime->api.player_set_volume(m_player, m_volume);
     emit audioChanged();
 }
 
@@ -379,14 +503,14 @@ void VideoPlayerItem::setSpeed(double speed) {
     const double clamped = std::clamp(speed, 0.25, 3.0);
     if (std::abs(m_speed - clamped) < 0.001) return;
     m_speed = clamped;
-    if (m_engine) m_engine->setSpeed(m_speed);
+    if (m_player != nullptr && m_runtime) m_runtime->api.player_set_speed(m_player, m_speed);
     emit playbackConfigChanged();
 }
 
 void VideoPlayerItem::setLoop(bool loop) {
     if (m_loop == loop) return;
     m_loop = loop;
-    if (m_engine) m_engine->setLoop(m_loop);
+    if (m_player != nullptr && m_runtime) m_runtime->api.player_set_loop(m_player, m_loop ? 1u : 0u);
     emit playbackConfigChanged();
 }
 
@@ -397,7 +521,28 @@ void VideoPlayerItem::reopenIfReady() {
         return;
     }
 
-    ensureEngine();
+    if (!ensureEngine()) {
+        {
+            std::lock_guard<std::mutex> lk(m_frameMu);
+            m_latestFrame.reset();
+            ++m_frameGen;
+        }
+        const bool hadFrame = m_hasFrame;
+        m_hasFrame = false;
+        m_playing = false;
+        m_scrubbing = false;
+        m_eof = false;
+        m_positionMs = 0;
+        m_currentFrame = 0;
+        m_status = QStringLiteral("missing_engine");
+        m_errorMessage = QStringLiteral("尚未安装视频播放引擎插件（FFmpeg）");
+        if (hadFrame) emit frameReadyChanged();
+        emit positionChanged();
+        emit stateChanged();
+        update();
+        return;
+    }
+
     {
         std::lock_guard<std::mutex> lk(m_frameMu);
         m_latestFrame.reset();
@@ -417,14 +562,14 @@ void VideoPlayerItem::reopenIfReady() {
 
     const QString nativePath = QDir::toNativeSeparators(m_sourcePath);
     const QByteArray utf8 = nativePath.toUtf8();
-    m_engine->open(std::string(utf8.constData(), static_cast<size_t>(utf8.size())),
-                   m_autoPlay && isWindowActivelyShown());
+    m_runtime->api.player_open(m_player, utf8.constData(),
+                               (m_autoPlay && isWindowActivelyShown()) ? 1u : 0u);
 }
 
 void VideoPlayerItem::prepareForSwitch() {
     m_wasPlayingBeforeWindowHide = false;
-    if (m_engine) {
-        m_engine->close();
+    if (m_player != nullptr && m_runtime) {
+        m_runtime->api.player_close(m_player);
     }
     {
         std::lock_guard<std::mutex> lk(m_frameMu);
@@ -455,19 +600,19 @@ void VideoPlayerItem::prepareForSwitch() {
 
 void VideoPlayerItem::play() {
     if (!m_active || m_sourcePath.isEmpty()) return;
-    ensureEngine();
-    m_engine->play();
+    if (!ensureEngine()) return;
+    m_runtime->api.player_play(m_player);
 }
 
 void VideoPlayerItem::pause() {
     m_wasPlayingBeforeWindowHide = false;
-    if (m_engine) m_engine->pause();
+    if (m_player != nullptr && m_runtime) m_runtime->api.player_pause(m_player);
 }
 
 void VideoPlayerItem::togglePlay() {
     if (!m_active || m_sourcePath.isEmpty()) return;
-    ensureEngine();
-    m_engine->togglePlay();
+    if (!ensureEngine()) return;
+    m_runtime->api.player_toggle_play(m_player);
 }
 
 void VideoPlayerItem::toggleMute() {
@@ -491,34 +636,35 @@ void VideoPlayerItem::stepSpeed(int delta) {
 }
 
 void VideoPlayerItem::beginScrub() {
+    if (m_player == nullptr || !m_runtime) return;
     if (!m_scrubbing) {
         m_scrubbing = true;
         emit stateChanged();
     }
-    if (m_engine) m_engine->beginScrub();
+    m_runtime->api.player_begin_scrub(m_player);
 }
 
 void VideoPlayerItem::scrubToMs(qint64 ms) {
-    if (!m_engine) return;
+    if (m_player == nullptr || !m_runtime) return;
     const qint64 clamped =
         (m_durationMs > 0) ? std::clamp<qint64>(ms, 0, m_durationMs) : std::max<qint64>(0, ms);
     m_positionMs = clamped;
     emit positionChanged();
-    m_engine->scrubToMs(clamped);
+    m_runtime->api.player_scrub_to_ms(m_player, clamped);
 }
 
 void VideoPlayerItem::endScrub(qint64 ms) {
-    if (!m_engine) return;
+    if (m_player == nullptr || !m_runtime) return;
     const qint64 clamped =
         (m_durationMs > 0) ? std::clamp<qint64>(ms, 0, m_durationMs) : std::max<qint64>(0, ms);
-    m_engine->endScrub(clamped);
+    m_runtime->api.player_end_scrub(m_player, clamped);
 }
 
 void VideoPlayerItem::seekMs(qint64 ms) {
-    if (!m_engine) return;
+    if (m_player == nullptr || !m_runtime) return;
     const qint64 clamped =
         (m_durationMs > 0) ? std::clamp<qint64>(ms, 0, m_durationMs) : std::max<qint64>(0, ms);
-    m_engine->seekAccurateMs(clamped);
+    m_runtime->api.player_seek_accurate_ms(m_player, clamped);
 }
 
 void VideoPlayerItem::seekRelativeMs(qint64 deltaMs) {
@@ -526,14 +672,14 @@ void VideoPlayerItem::seekRelativeMs(qint64 deltaMs) {
 }
 
 void VideoPlayerItem::stepForward() {
-    if (m_engine) m_engine->stepForward();
+    if (m_player != nullptr && m_runtime) m_runtime->api.player_step_forward(m_player);
 }
 
 void VideoPlayerItem::stepBackward() {
-    if (m_engine) m_engine->stepBackward();
+    if (m_player != nullptr && m_runtime) m_runtime->api.player_step_backward(m_player);
 }
 
-void VideoPlayerItem::handleEngineFrame(std::shared_ptr<const DecodedVideoFrame> frame) {
+void VideoPlayerItem::handleEngineFrame(std::shared_ptr<const VideoFrameBuffer> frame) {
     if (!m_active || !frame) return;
     {
         std::lock_guard<std::mutex> lk(m_frameMu);
@@ -565,17 +711,17 @@ void VideoPlayerItem::handleEngineFrame(std::shared_ptr<const DecodedVideoFrame>
     update();
 }
 
-void VideoPlayerItem::handleEngineState(const VideoPlaybackSnapshot& snap) {
-    if (!m_active && snap.open) return;
+void VideoPlayerItem::handleEngineState(const MiaoVideoStateSnapshot& snap) {
+    if (!m_active && snap.open != 0) return;
 
     const bool posChanged =
-        (m_positionMs != snap.positionMs) || (m_currentFrame != snap.currentFrame);
-    m_playing = snap.playing;
-    m_scrubbing = snap.scrubbing;
-    m_eof = snap.eof;
+        (m_positionMs != snap.position_ms) || (m_currentFrame != snap.current_frame);
+    m_playing = snap.playing != 0;
+    m_scrubbing = snap.scrubbing != 0;
+    m_eof = snap.eof != 0;
     m_hasAudio = snap.info.has_audio != 0;
-    m_durationMs = snap.durationMs;
-    m_frameCount = snap.frameCount;
+    m_durationMs = snap.duration_ms;
+    m_frameCount = snap.frame_count;
     m_fps = snap.fps;
     if (snap.info.width > 0 && snap.info.height > 0) {
         m_naturalWidth = static_cast<int>(snap.info.width);
@@ -583,21 +729,20 @@ void VideoPlayerItem::handleEngineState(const VideoPlaybackSnapshot& snap) {
     }
     m_videoCodec = QString::fromUtf8(snap.info.video_codec);
     m_audioCodec = QString::fromUtf8(snap.info.audio_codec);
-    if (!snap.scrubbing) {
-        m_positionMs = snap.positionMs;
-        m_currentFrame = snap.currentFrame;
+    if (!m_scrubbing) {
+        m_positionMs = snap.position_ms;
+        m_currentFrame = snap.current_frame;
     }
-    if (!snap.errorMessage.empty()) {
+    if (snap.error_message[0] != '\0') {
         m_status = QStringLiteral("error");
-        m_errorMessage = QString::fromUtf8(snap.errorMessage.data(),
-                                           static_cast<qsizetype>(snap.errorMessage.size()));
-    } else if (snap.open) {
+        m_errorMessage = QString::fromUtf8(snap.error_message);
+    } else if (snap.open != 0) {
         m_status = QStringLiteral("ready");
         m_errorMessage.clear();
-    } else if (m_status != QStringLiteral("loading")) {
+    } else if (m_status != QStringLiteral("loading") &&
+               m_status != QStringLiteral("missing_engine")) {
         m_status = QStringLiteral("idle");
     }
-
     emit stateChanged();
     if (posChanged) emit positionChanged();
 }
@@ -639,12 +784,13 @@ QUrl VideoPlayerItem::suggestedFrameSaveUrl(const QString& videoFileName,
 bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bool mirrorX,
                                                 bool mirrorY, int userRotationDeg) {
 #ifdef Q_OS_WIN
-    std::shared_ptr<const DecodedVideoFrame> frame = m_engine ? m_engine->currentFrame() : nullptr;
-    if (!frame) {
+    std::shared_ptr<const VideoFrameBuffer> frame;
+    {
         std::lock_guard<std::mutex> lk(m_frameMu);
         frame = m_latestFrame;
     }
-    if (!frame) {
+    auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
+    if (!frame || !rt) {
         if (auto* shell = AppShellController::singletonSlot()) {
             shell->showToast(QStringLiteral("视频尚未解码首帧，无法保存"), QStringLiteral("info"));
         }
@@ -683,9 +829,6 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
 
     DWORD opts = 0;
     if (SUCCEEDED(dlg->GetOptions(&opts))) {
-        // 严格分离 SetFolder + SetFileName，并启用 FOS_NOTESTFILECREATE / 关闭 FOS_NOREADONLYRETURN，
-        // 避免 comdlg32 合成探针文件被安全软件或路径解析误拦截为“没有权限在此位置中保存文件”；
-        // 真实写盘由后续 TransferController::saveRawImageToFile 执行并精准上报系统错误。
         opts |= FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR |
                 FOS_NOTESTFILECREATE;
         opts &= ~FOS_NOREADONLYRETURN;
@@ -710,7 +853,6 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
         }
     }
 
-    // Microsoft IFileDialog::SetFileName 规范：仅传纯文件名，严禁带盘符或目录分隔符
     const std::wstring bareNameW = bareFileName.toStdWString();
     dlg->SetFileName(bareNameW.c_str());
 
@@ -747,23 +889,12 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
         s_lastSavedDir = savedDir;
     }
 
-    // 直接使用弹窗前锁定的 frame 快照执行异步编码与写盘
     UiAsync::runOnPool(
         nullptr, this,
-        [frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
-            std::vector<uint8_t> rgba;
-            uint32_t w = 0, h = 0;
-            if (!VideoDecoderEngine::convertFrameToRgba8(*frame, mirrorX, mirrorY, userRotationDeg,
-                                                         rgba, w, h) ||
-                rgba.empty() || w == 0 || h == 0) {
-                return {};
-            }
-            QImage img(static_cast<int>(w), static_cast<int>(h), QImage::Format_RGBA8888);
-            const size_t rowBytes = static_cast<size_t>(w) * 4u;
-            for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(img.scanLine(static_cast<int>(y)),
-                            rgba.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
-            }
+        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
+            QImage img;
+            VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, mirrorX, mirrorY, userRotationDeg,
+                                                    img);
             return img;
         },
         [this, cleanPath](QImage img) {
@@ -793,43 +924,29 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
 
 QImage VideoPlayerItem::grabCurrentFrameImage(bool mirrorX, bool mirrorY,
                                               int userRotationDeg) const {
-    std::shared_ptr<const DecodedVideoFrame> frame;
-    if (m_engine) {
-        frame = m_engine->currentFrame();
-    }
-    if (!frame) {
+    std::shared_ptr<const VideoFrameBuffer> frame;
+    {
         std::lock_guard<std::mutex> lk(m_frameMu);
         frame = m_latestFrame;
     }
-    if (!frame) return {};
+    auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
+    if (!frame || !rt) return {};
 
-    std::vector<uint8_t> rgba;
-    uint32_t outW = 0;
-    uint32_t outH = 0;
-    if (!VideoDecoderEngine::convertFrameToRgba8(*frame, mirrorX, mirrorY, userRotationDeg, rgba,
-                                                 outW, outH) ||
-        rgba.empty() || outW == 0 || outH == 0) {
-        return {};
-    }
-    QImage img(static_cast<int>(outW), static_cast<int>(outH), QImage::Format_RGBA8888);
-    if (img.isNull()) return {};
-    const size_t rowBytes = static_cast<size_t>(outW) * 4u;
-    for (uint32_t y = 0; y < outH; ++y) {
-        std::memcpy(img.scanLine(static_cast<int>(y)), rgba.data() + static_cast<size_t>(y) * rowBytes,
-                    rowBytes);
-    }
+    QImage img;
+    VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, mirrorX, mirrorY, userRotationDeg, img);
     return img;
 }
 
 void VideoPlayerItem::captureToLibrary(const QString& sourceAssetId, const QString& videoFileName,
                                        const QString& targetFolderId, bool mirrorX, bool mirrorY,
                                        int userRotationDeg) {
-    std::shared_ptr<const DecodedVideoFrame> frame = m_engine ? m_engine->currentFrame() : nullptr;
-    if (!frame) {
+    std::shared_ptr<const VideoFrameBuffer> frame;
+    {
         std::lock_guard<std::mutex> lk(m_frameMu);
         frame = m_latestFrame;
     }
-    if (!frame) {
+    auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
+    if (!frame || !rt) {
         if (auto* shell = AppShellController::singletonSlot()) {
             shell->showToast(QStringLiteral("视频尚未解码首帧，无法截取"), QStringLiteral("info"));
         }
@@ -843,20 +960,10 @@ void VideoPlayerItem::captureToLibrary(const QString& sourceAssetId, const QStri
 
     UiAsync::runOnPool(
         nullptr, this,
-        [frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
-            std::vector<uint8_t> rgba;
-            uint32_t w = 0, h = 0;
-            if (!VideoDecoderEngine::convertFrameToRgba8(*frame, mirrorX, mirrorY, userRotationDeg,
-                                                         rgba, w, h) ||
-                rgba.empty() || w == 0 || h == 0) {
-                return {};
-            }
-            QImage img(static_cast<int>(w), static_cast<int>(h), QImage::Format_RGBA8888);
-            const size_t rowBytes = static_cast<size_t>(w) * 4u;
-            for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(img.scanLine(static_cast<int>(y)),
-                            rgba.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
-            }
+        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
+            QImage img;
+            VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, mirrorX, mirrorY, userRotationDeg,
+                                                    img);
             return img;
         },
         [this, sourceAssetId, fileName, targetFolderId, ptsMs, frameIdx](QImage img) {
@@ -878,12 +985,13 @@ void VideoPlayerItem::captureToLibrary(const QString& sourceAssetId, const QStri
 }
 
 void VideoPlayerItem::copyCurrentFrameToClipboard(bool mirrorX, bool mirrorY, int userRotationDeg) {
-    std::shared_ptr<const DecodedVideoFrame> frame = m_engine ? m_engine->currentFrame() : nullptr;
-    if (!frame) {
+    std::shared_ptr<const VideoFrameBuffer> frame;
+    {
         std::lock_guard<std::mutex> lk(m_frameMu);
         frame = m_latestFrame;
     }
-    if (!frame) {
+    auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
+    if (!frame || !rt) {
         if (auto* shell = AppShellController::singletonSlot()) {
             shell->showToast(QStringLiteral("视频尚未解码首帧，无法复制"), QStringLiteral("info"));
         }
@@ -892,20 +1000,10 @@ void VideoPlayerItem::copyCurrentFrameToClipboard(bool mirrorX, bool mirrorY, in
 
     UiAsync::runOnPool(
         nullptr, this,
-        [frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
-            std::vector<uint8_t> rgba;
-            uint32_t w = 0, h = 0;
-            if (!VideoDecoderEngine::convertFrameToRgba8(*frame, mirrorX, mirrorY, userRotationDeg,
-                                                         rgba, w, h) ||
-                rgba.empty() || w == 0 || h == 0) {
-                return {};
-            }
-            QImage img(static_cast<int>(w), static_cast<int>(h), QImage::Format_RGBA8888);
-            const size_t rowBytes = static_cast<size_t>(w) * 4u;
-            for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(img.scanLine(static_cast<int>(y)),
-                            rgba.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
-            }
+        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
+            QImage img;
+            VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, mirrorX, mirrorY, userRotationDeg,
+                                                    img);
             return img;
         },
         [this](QImage img) {
@@ -930,29 +1028,20 @@ void VideoPlayerItem::saveCurrentFrameToFile(const QUrl& fileUrl, bool mirrorX, 
     const QString localPath = AppPaths::toCleanLocalPath(fileUrl.toString());
     if (localPath.isEmpty()) return;
 
-    std::shared_ptr<const DecodedVideoFrame> frame = m_engine ? m_engine->currentFrame() : nullptr;
-    if (!frame) {
+    std::shared_ptr<const VideoFrameBuffer> frame;
+    {
         std::lock_guard<std::mutex> lk(m_frameMu);
         frame = m_latestFrame;
     }
-    if (!frame) return;
+    auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
+    if (!frame || !rt) return;
 
     UiAsync::runOnPool(
         nullptr, this,
-        [frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
-            std::vector<uint8_t> rgba;
-            uint32_t w = 0, h = 0;
-            if (!VideoDecoderEngine::convertFrameToRgba8(*frame, mirrorX, mirrorY, userRotationDeg,
-                                                         rgba, w, h) ||
-                rgba.empty() || w == 0 || h == 0) {
-                return {};
-            }
-            QImage img(static_cast<int>(w), static_cast<int>(h), QImage::Format_RGBA8888);
-            const size_t rowBytes = static_cast<size_t>(w) * 4u;
-            for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(img.scanLine(static_cast<int>(y)),
-                            rgba.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
-            }
+        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
+            QImage img;
+            VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, mirrorX, mirrorY, userRotationDeg,
+                                                    img);
             return img;
         },
         [this, localPath](QImage img) {
@@ -994,7 +1083,7 @@ void VideoPlayerItem::releaseResources() {
 }
 
 QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData* /*data*/) {
-    std::shared_ptr<const DecodedVideoFrame> frame;
+    std::shared_ptr<const VideoFrameBuffer> frame;
     uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lk(m_frameMu);
@@ -1030,7 +1119,7 @@ QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
         useRhi && win->rhi()->isTextureFormatSupported(QRhiTexture::R8) &&
         win->rhi()->isTextureFormatSupported(QRhiTexture::RG8);
 
-    if (canUseNv12Rhi && frame->format == VideoFrameFormat::Nv12 && !frame->plane0.empty() &&
+    if (canUseNv12Rhi && frame->format == MIAOPIC_VIDEO_FMT_NV12 && !frame->plane0.empty() &&
         !frame->plane1.empty()) {
         if (root->nv12Node == nullptr) {
             root->nv12Node = new VideoNv12RhiNode();
@@ -1058,7 +1147,7 @@ QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
         return root;
     }
 
-    if (useRhi && frame->format == VideoFrameFormat::Rgba8Premul && !frame->plane0.empty() &&
+    if (useRhi && frame->format == MIAOPIC_VIDEO_FMT_RGBA8_PREMUL && !frame->plane0.empty() &&
         frame->displayRotationDeg == 0) {
         if (root->rgbaNode == nullptr) {
             root->rgbaNode = new VideoRgbaRhiNode();
@@ -1084,17 +1173,11 @@ QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
             root->fallbackNode = new VideoFallbackNode();
         }
         if (root->fallbackNode->uploadedGen != gen) {
-            std::vector<uint8_t> rgba;
-            uint32_t outW = 0, outH = 0;
-            if (VideoDecoderEngine::convertFrameToRgba8(*frame, false, false, 0, rgba, outW,
-                                                        outH) &&
-                !rgba.empty()) {
-                QImage img(static_cast<int>(outW), static_cast<int>(outH), QImage::Format_RGBA8888);
-                const size_t rowBytes = static_cast<size_t>(outW) * 4u;
-                for (uint32_t y = 0; y < outH; ++y) {
-                    std::memcpy(img.scanLine(static_cast<int>(y)),
-                                rgba.data() + static_cast<size_t>(y) * rowBytes, rowBytes);
-                }
+            auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
+            QImage img;
+            if (rt &&
+                VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, false, false, 0, img) &&
+                !img.isNull()) {
                 if (m_grayscale) {
                     img = img.convertToFormat(QImage::Format_Grayscale8)
                               .convertToFormat(QImage::Format_RGBA8888_Premultiplied);

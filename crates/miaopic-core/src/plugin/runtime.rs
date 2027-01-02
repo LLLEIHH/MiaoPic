@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// Sidecar 插件运行时类型。
+/// 插件运行时类型（Sidecar 可执行程序 / 脚本解释器 / 进程内原生动态库组件）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginRuntime {
     Native,
+    #[serde(rename = "native-library")]
+    NativeLibrary,
     Python,
     Node,
 }
@@ -25,7 +27,9 @@ impl PluginRuntime {
             return rt;
         }
         let lower = main.trim().to_ascii_lowercase();
-        if lower.ends_with(".py") {
+        if lower.ends_with(".dll") || lower.ends_with(".dylib") || lower.ends_with(".so") {
+            Self::NativeLibrary
+        } else if lower.ends_with(".py") {
             Self::Python
         } else if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
             Self::Node
@@ -37,6 +41,7 @@ impl PluginRuntime {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Native => "native",
+            Self::NativeLibrary => "native-library",
             Self::Python => "python",
             Self::Node => "node",
         }
@@ -45,6 +50,7 @@ impl PluginRuntime {
     pub fn display_label(self) -> &'static str {
         match self {
             Self::Native => "Native",
+            Self::NativeLibrary => "Native Library",
             Self::Python => "Python",
             Self::Node => "Node.js",
         }
@@ -61,10 +67,10 @@ pub struct ResolvedEntry {
     pub error: Option<String>,
 }
 
-/// 探测指定运行时解释器在当前系统上是否可用（Native 恒返回 `true`）。
+/// 探测指定运行时解释器在当前系统上是否可用（Native / NativeLibrary 恒返回 `true`）。
 pub fn is_runtime_available(rt: PluginRuntime) -> bool {
     match rt {
-        PluginRuntime::Native => true,
+        PluginRuntime::Native | PluginRuntime::NativeLibrary => true,
         PluginRuntime::Python => find_python_interpreter().is_some(),
         PluginRuntime::Node => find_in_path(&["node"]).is_some(),
     }
@@ -91,6 +97,19 @@ pub fn resolve_plugin_entry(
                 runtime,
                 entry_file: exe.clone(),
                 launch_exe: exe,
+                launch_prefix_args: Vec::new(),
+                error,
+            }
+        }
+        PluginRuntime::NativeLibrary => {
+            // 进程内原生动态库组件严禁借助 extra_bin_dirs 逃逸插件目录，且绝不作为子进程启动（launch_exe = None）
+            let direct = plugin_dir.join(main);
+            let entry_file = direct.is_file().then_some(direct);
+            let error = entry_file.is_none().then(|| format!("未找到原生动态库入口：{main}"));
+            ResolvedEntry {
+                runtime,
+                entry_file,
+                launch_exe: None,
                 launch_prefix_args: Vec::new(),
                 error,
             }
@@ -290,5 +309,37 @@ mod tests {
             find_in_path_dirs(&["python", "python3"], [winapps, real_py]),
             Some(real_exe)
         );
+    }
+
+    #[test]
+    fn native_library_runtime_resolves_only_inside_plugin_dir_without_launch_exe() {
+        let tmp = TempDir::new().unwrap();
+        let plugin_dir = tmp.path().join("miaopic-video-ffmpeg");
+        let extra_dir = tmp.path().join("host-bin");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::create_dir_all(&extra_dir).unwrap();
+        fs::write(extra_dir.join("miaopic_video.dll"), b"host").unwrap();
+
+        // 即使 allow_extra_bin_dirs=true，native-library 也不得逃逸插件目录
+        let missing = resolve_plugin_entry(
+            &plugin_dir,
+            "miaopic_video.dll",
+            Some(PluginRuntime::NativeLibrary),
+            &[extra_dir.clone()],
+            true,
+        );
+        assert_eq!(missing.runtime, PluginRuntime::NativeLibrary);
+        assert!(missing.entry_file.is_none());
+        assert!(missing.launch_exe.is_none());
+        assert!(missing.error.is_some());
+
+        // 插件目录内存在 DLL 时，entry_file 就绪且 launch_exe 仍保持 None
+        let dll = plugin_dir.join("miaopic_video.dll");
+        fs::write(&dll, b"plugin").unwrap();
+        let ok = resolve_plugin_entry(&plugin_dir, "miaopic_video.dll", None, &[extra_dir], false);
+        assert_eq!(ok.runtime, PluginRuntime::NativeLibrary);
+        assert_eq!(ok.entry_file, Some(dll));
+        assert!(ok.launch_exe.is_none());
+        assert!(ok.error.is_none());
     }
 }

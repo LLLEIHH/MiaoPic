@@ -1339,3 +1339,271 @@ bool VideoDecoderEngine::convertFrameToRgba8(const DecodedVideoFrame& frame, boo
 }
 
 }  // namespace miaopic
+
+// ---- ABI v2 纯 C 不透明播控句柄导出实现 ----
+
+struct MiaoVideoPlayer {
+    std::unique_ptr<miaopic::VideoDecoderEngine> engine;
+};
+
+extern "C" {
+
+MIAOPIC_VIDEO_API MiaoVideoPlayer* miaopic_video_player_create(
+    MiaoVideoFrameCallback on_frame, MiaoVideoStateCallback on_state,
+    MiaoVideoErrorCallback on_error, void* user_data) {
+    try {
+        miaopic::VideoEngineCallbacks cbs;
+        cbs.onFrameReady = [on_frame, user_data](std::shared_ptr<const miaopic::DecodedVideoFrame> f) {
+            if (on_frame == nullptr || !f) return;
+            MiaoVideoFrameView view{};
+            view.format = (f->format == miaopic::VideoFrameFormat::Rgba8Premul)
+                              ? static_cast<uint8_t>(MIAOPIC_VIDEO_FMT_RGBA8_PREMUL)
+                              : static_cast<uint8_t>(MIAOPIC_VIDEO_FMT_NV12);
+            view.color_matrix = f->colorMatrix;
+            view.color_full_range = f->colorFullRange ? 1u : 0u;
+            view.hdr_transfer = f->hdrTransfer;
+            view.color_primaries = f->colorPrimaries;
+            view.width = f->width;
+            view.height = f->height;
+            view.display_rotation_deg = f->displayRotationDeg;
+            view.pts_ms = f->ptsMs;
+            view.duration_ms = f->durationMs;
+            view.frame_index = f->frameIndex;
+            view.plane0 = f->plane0.empty() ? nullptr : f->plane0.data();
+            view.plane0_size = f->plane0.size();
+            view.stride0 = f->stride0;
+            view.plane1 = f->plane1.empty() ? nullptr : f->plane1.data();
+            view.plane1_size = f->plane1.size();
+            view.stride1 = f->stride1;
+            on_frame(&view, user_data);
+        };
+        cbs.onStateChanged = [on_state, user_data](const miaopic::VideoPlaybackSnapshot& snap) {
+            if (on_state == nullptr) return;
+            MiaoVideoStateSnapshot out{};
+            out.open = snap.open ? 1u : 0u;
+            out.playing = snap.playing ? 1u : 0u;
+            out.eof = snap.eof ? 1u : 0u;
+            out.scrubbing = snap.scrubbing ? 1u : 0u;
+            out.muted = snap.muted ? 1u : 0u;
+            out.loop = snap.loop ? 1u : 0u;
+            out.volume = snap.volume;
+            out.speed = snap.speed;
+            out.position_ms = snap.positionMs;
+            out.duration_ms = snap.durationMs;
+            out.current_frame = snap.currentFrame;
+            out.frame_count = snap.frameCount;
+            out.fps = snap.fps;
+            out.info = snap.info;
+            if (!snap.errorMessage.empty()) {
+                const size_t n =
+                    std::min(snap.errorMessage.size(), sizeof(out.error_message) - 1u);
+                std::memcpy(out.error_message, snap.errorMessage.data(), n);
+                out.error_message[n] = '\0';
+            }
+            on_state(&out, user_data);
+        };
+        cbs.onError = [on_error, user_data](const std::string& err) {
+            if (on_error == nullptr) return;
+            on_error(err.c_str(), user_data);
+        };
+
+        auto* handle = new MiaoVideoPlayer();
+        handle->engine = std::make_unique<miaopic::VideoDecoderEngine>(std::move(cbs));
+        return handle;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_destroy(MiaoVideoPlayer* player) {
+    if (player == nullptr) return;
+    try {
+        player->engine.reset();
+        delete player;
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_open(MiaoVideoPlayer* player, const char* path_utf8,
+                                                 uint8_t auto_play) {
+    if (player == nullptr || !player->engine || path_utf8 == nullptr) return;
+    try {
+        player->engine->open(std::string(path_utf8), auto_play != 0);
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_close(MiaoVideoPlayer* player) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->close();
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_play(MiaoVideoPlayer* player) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->play();
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_pause(MiaoVideoPlayer* player) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->pause();
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_toggle_play(MiaoVideoPlayer* player) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->togglePlay();
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_set_speed(MiaoVideoPlayer* player, double speed) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->setSpeed(speed);
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_set_volume(MiaoVideoPlayer* player, double volume) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->setVolume(volume);
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_set_muted(MiaoVideoPlayer* player, uint8_t muted) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->setMuted(muted != 0);
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_set_loop(MiaoVideoPlayer* player, uint8_t loop) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->setLoop(loop != 0);
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_begin_scrub(MiaoVideoPlayer* player) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->beginScrub();
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_scrub_to_ms(MiaoVideoPlayer* player,
+                                                        int64_t target_ms) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->scrubToMs(target_ms);
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_end_scrub(MiaoVideoPlayer* player, int64_t target_ms) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->endScrub(target_ms);
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_seek_accurate_ms(MiaoVideoPlayer* player,
+                                                             int64_t target_ms) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->seekAccurateMs(target_ms);
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_step_forward(MiaoVideoPlayer* player) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->stepForward();
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API void miaopic_video_player_step_backward(MiaoVideoPlayer* player) {
+    if (player == nullptr || !player->engine) return;
+    try {
+        player->engine->stepBackward();
+    } catch (...) {
+    }
+}
+
+MIAOPIC_VIDEO_API int32_t miaopic_video_convert_frame_to_rgba8(
+    const MiaoVideoFrameView* frame, uint8_t mirror_x, uint8_t mirror_y,
+    int32_t user_rotation_deg, uint8_t** out_rgba, uint32_t* out_width, uint32_t* out_height,
+    size_t* out_len) {
+    if (frame == nullptr || out_rgba == nullptr || out_width == nullptr || out_height == nullptr ||
+        out_len == nullptr) {
+        return -1;
+    }
+    *out_rgba = nullptr;
+    *out_width = 0;
+    *out_height = 0;
+    *out_len = 0;
+    if (frame->width == 0 || frame->height == 0 || frame->plane0 == nullptr ||
+        frame->plane0_size == 0) {
+        return -2;
+    }
+    try {
+        miaopic::DecodedVideoFrame copy;
+        copy.format = (frame->format == MIAOPIC_VIDEO_FMT_RGBA8_PREMUL)
+                          ? miaopic::VideoFrameFormat::Rgba8Premul
+                          : miaopic::VideoFrameFormat::Nv12;
+        copy.width = frame->width;
+        copy.height = frame->height;
+        copy.displayRotationDeg = frame->display_rotation_deg;
+        copy.colorMatrix = frame->color_matrix;
+        copy.colorFullRange = frame->color_full_range != 0;
+        copy.hdrTransfer = frame->hdr_transfer;
+        copy.colorPrimaries = frame->color_primaries;
+        copy.ptsMs = frame->pts_ms;
+        copy.durationMs = frame->duration_ms;
+        copy.frameIndex = frame->frame_index;
+        copy.stride0 = frame->stride0;
+        copy.stride1 = frame->stride1;
+        copy.plane0.assign(frame->plane0, frame->plane0 + frame->plane0_size);
+        if (frame->plane1 != nullptr && frame->plane1_size > 0) {
+            copy.plane1.assign(frame->plane1, frame->plane1 + frame->plane1_size);
+        }
+
+        std::vector<uint8_t> rgba;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        if (!miaopic::VideoDecoderEngine::convertFrameToRgba8(
+                copy, mirror_x != 0, mirror_y != 0, user_rotation_deg, rgba, w, h) ||
+            rgba.empty() || w == 0 || h == 0) {
+            return -3;
+        }
+        auto* buf = static_cast<uint8_t*>(std::malloc(rgba.size()));
+        if (buf == nullptr) return -4;
+        std::memcpy(buf, rgba.data(), rgba.size());
+        *out_rgba = buf;
+        *out_width = w;
+        *out_height = h;
+        *out_len = rgba.size();
+        return 0;
+    } catch (...) {
+        return -5;
+    }
+}
+
+}  // extern "C"

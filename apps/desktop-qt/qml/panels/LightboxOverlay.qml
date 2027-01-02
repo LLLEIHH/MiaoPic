@@ -245,6 +245,8 @@ Item {
 
     signal requestClose()
     signal closeFinished()
+    signal openPluginStoreRequested(string pluginId)
+    signal openPluginManagerRequested()
 
     function startOpenReveal(): void {
         if (!lightbox.open || !lightbox.pendingOpenReveal) return
@@ -353,14 +355,14 @@ Item {
         }
         return ""
     }
-    function toggleVideoPlay(): void { if (lightbox.useVideoPipeline) { videoStageItem.togglePlay(); lightbox.wakeChrome() } }
-    function videoStepBackward(): void { if (lightbox.useVideoPipeline) { videoStageItem.stepBackward(); lightbox.wakeChrome() } }
-    function videoStepForward(): void { if (lightbox.useVideoPipeline) { videoStageItem.stepForward(); lightbox.wakeChrome() } }
-    function videoSeekBack5s(): void { if (lightbox.useVideoPipeline) { videoStageItem.seekRelativeMs(-5000); lightbox.wakeChrome() } }
-    function videoSeekForward5s(): void { if (lightbox.useVideoPipeline) { videoStageItem.seekRelativeMs(5000); lightbox.wakeChrome() } }
-    function videoSpeedDown(): void { if (lightbox.useVideoPipeline) { videoStageItem.stepSpeed(-1); lightbox.wakeChrome() } }
-    function videoSpeedUp(): void { if (lightbox.useVideoPipeline) { videoStageItem.stepSpeed(1); lightbox.wakeChrome() } }
-    function videoToggleMute(): void { if (lightbox.useVideoPipeline) { videoStageItem.toggleMute(); lightbox.wakeChrome() } }
+    function toggleVideoPlay(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.togglePlay(); lightbox.wakeChrome() } }
+    function videoStepBackward(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.stepBackward(); lightbox.wakeChrome() } }
+    function videoStepForward(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.stepForward(); lightbox.wakeChrome() } }
+    function videoSeekBack5s(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.seekRelativeMs(-5000); lightbox.wakeChrome() } }
+    function videoSeekForward5s(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.seekRelativeMs(5000); lightbox.wakeChrome() } }
+    function videoSpeedDown(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.stepSpeed(-1); lightbox.wakeChrome() } }
+    function videoSpeedUp(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.stepSpeed(1); lightbox.wakeChrome() } }
+    function videoToggleMute(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.toggleMute(); lightbox.wakeChrome() } }
     function captureVideoFrameToLibrary(): void {
         if (!lightbox.useVideoPipeline || !videoStageItem.hasFrame) return
         const fn = lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
@@ -995,9 +997,164 @@ Item {
             }
         }
 
+        GlassSurface {
+            id: missingVideoEngineCard
+            objectName: "lightboxMissingVideoEngineCard"
+            readonly property bool installingVideoPlugin: PluginStoreController.busy
+                && PluginStoreController.activePluginId === "miaopic-video-ffmpeg"
+            readonly property real installProgress: PluginStoreController.downloadProgress
+
+            visible: lightbox.open && !lightbox.closing && !lightbox.isOffline
+                && lightbox.useVideoPipeline && !videoStageItem.engineAvailable
+            z: 21
+            width: Math.min(412, Math.max(296, stageArea.width - lightbox.inspectorReserve - 48))
+            implicitHeight: missingVideoCol.implicitHeight + 44
+            height: implicitHeight
+            x: Math.round((stageArea.width - lightbox.inspectorReserve - width) * 0.5)
+            y: Math.round((stageArea.height - height) * 0.5)
+            cornerRadius: Theme.radiusLg
+            enableBackdropBlur: false
+            tintColor: Theme.glassHud
+            borderColor: Theme.borderHud
+
+            ColumnLayout {
+                id: missingVideoCol
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 22 }
+                spacing: 14
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 12
+
+                    Rectangle {
+                        implicitWidth: 40
+                        implicitHeight: 40
+                        radius: 10
+                        color: Theme.accentSoft
+                        border.width: 1
+                        border.color: Theme.accentRing
+
+                        MIcon {
+                            anchors.centerIn: parent
+                            name: "video"
+                            size: 19
+                            color: Theme.accentText
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 3
+
+                        MText {
+                            Layout.fillWidth: true
+                            text: "需要视频播放引擎插件"
+                            color: Theme.textPrimary
+                            fontSize: Theme.fontSizeLg
+                            fontWeight: Theme.weightEmphasis
+                        }
+
+                        MText {
+                            Layout.fillWidth: true
+                            text: "miaopic-video-ffmpeg · FFmpeg LGPL"
+                            color: Theme.textMuted
+                            fontSize: Theme.fontSize2xs
+                            fontFamily: Theme.fontMono
+                        }
+                    }
+                }
+
+                MText {
+                    Layout.fillWidth: true
+                    text: "主程序未内置 FFmpeg 解码库以保持轻量化。前往插件商店一键安装官方视频播放引擎后即可立即播放、逐帧步进与截取当前帧，无需重启。"
+                    color: Theme.textSecondary
+                    fontSize: Theme.fontSizeSm
+                    wrap: true
+                    lineHeight: 1.45
+                }
+
+                // 商店正在后台下载/校验/安装时的实时进度条
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: missingVideoEngineCard.installingVideoPlugin
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        MText {
+                            Layout.fillWidth: true
+                            text: {
+                                const st = PluginStoreController.activeStage
+                                if (st === "verifying") return "正在校验 SHA-256 完整性…"
+                                if (st === "installing") return "正在解压并热加载视频引擎…"
+                                const dl = PluginStoreController.downloadedBytes
+                                const tot = PluginStoreController.totalBytes
+                                if (tot > 0) {
+                                    return "正在下载引擎 · " + (dl / (1024 * 1024)).toFixed(1)
+                                        + " / " + (tot / (1024 * 1024)).toFixed(1) + " MB"
+                                }
+                                return "正在连接插件商店…"
+                            }
+                            color: Theme.textPrimary
+                            fontSize: Theme.fontSizeXs
+                            fontFamily: Theme.fontMono
+                        }
+
+                        MButton {
+                            text: "取消"
+                            compact: true
+                            variant: "ghost"
+                            onClicked: PluginStoreController.cancelDownload()
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 5
+                        radius: 2.5
+                        color: Theme.bgChip
+                        clip: true
+
+                        Rectangle {
+                            anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                            width: missingVideoEngineCard.installProgress >= 0
+                                ? Math.max(8, parent.width * Math.min(1.0, missingVideoEngineCard.installProgress))
+                                : parent.width * 0.25
+                            radius: 2.5
+                            color: Theme.accent
+                            Behavior on width { NumberAnimation { duration: Theme.animFast } }
+                        }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 2
+                    visible: !missingVideoEngineCard.installingVideoPlugin
+                    spacing: 8
+
+                    MButton {
+                        objectName: "lightboxInstallVideoEngineBtn"
+                        Layout.fillWidth: true
+                        text: "前往插件商店一键安装"
+                        variant: "primary"
+                        onClicked: lightbox.openPluginStoreRequested("miaopic-video-ffmpeg")
+                    }
+
+                    MButton {
+                        text: "本地导入"
+                        variant: "ghost"
+                        onClicked: lightbox.openPluginManagerRequested()
+                    }
+                }
+            }
+        }
+
         Rectangle {
             anchors.centerIn: parent
-            visible: lightbox.useVideoPipeline && videoStageItem.status === "error"
+            visible: lightbox.useVideoPipeline && videoStageItem.engineAvailable && videoStageItem.status === "error"
             implicitWidth: videoErrRow.implicitWidth + 24
             implicitHeight: 38
             radius: Math.round(implicitHeight * 0.5)
@@ -1138,7 +1295,7 @@ Item {
         LightboxVideoBar {
             id: videoControlBar
             Layout.alignment: Qt.AlignHCenter
-            visibleBar: lightbox.barVisible && lightbox.useVideoPipeline && videoStageItem.status !== "error"
+            visibleBar: lightbox.barVisible && lightbox.useVideoPipeline && videoStageItem.engineAvailable && videoStageItem.status !== "error"
             maxAvailableWidth: Math.max(420, lightbox.width - parent.inspectorPad - 28)
             playing: videoStageItem.playing
             scrubbing: videoStageItem.scrubbing

@@ -14,7 +14,7 @@ param(
     [switch]$SkipBuild,
     [string]$QtRoot = "",
     [string]$OutDir = "",
-    [int]$MaxInstallerMb = 0
+    [int]$MaxInstallerMb = 48
 )
 
 Set-StrictMode -Version Latest
@@ -250,8 +250,6 @@ if (-not $SkipBuild) {
 }
 
 $AppExeSrc = Join-Path $V3Root "build\windows-msvc-release\apps\desktop-qt\MiaoPic.exe"
-$VideoDllSrc = Join-Path $V3Root "build\windows-msvc-release\apps\desktop-qt\miaopic_video.dll"
-$FfmpegBinDir = Join-Path $V3Root "third_party\ffmpeg-win64\bin"
 $FfiDllSrc = Join-Path $V3Root "target\release\miaopic_ffi.dll"
 $McpExeSrc = Join-Path $V3Root "target\release\miaopic-mcp.exe"
 $AiWorkerExeSrc = Join-Path $V3Root "target\release\miaopic-ai-worker.exe"
@@ -264,7 +262,7 @@ if (-not (Test-Path $InstallerPacker)) {
     $InstallerPacker = $InstallerStub
 }
 
-foreach ($req in @($AppExeSrc, $VideoDllSrc, $FfiDllSrc, $McpExeSrc, $AiWorkerExeSrc, $InstallerStub, $InstallerPacker)) {
+foreach ($req in @($AppExeSrc, $FfiDllSrc, $McpExeSrc, $AiWorkerExeSrc, $InstallerStub, $InstallerPacker)) {
     if (-not (Test-Path $req)) {
         throw "缺少必需构建产物：$req"
     }
@@ -280,25 +278,10 @@ Invoke-Step "准备部署目录并复制核心程序与外部资源" {
     New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
     Copy-Item -Path $AppExeSrc -Destination (Join-Path $StageDir "MiaoPic.exe") -Force
-    Copy-Item -Path $VideoDllSrc -Destination (Join-Path $StageDir "miaopic_video.dll") -Force
     Copy-Item -Path $FfiDllSrc -Destination (Join-Path $StageDir "miaopic_ffi.dll") -Force
     Copy-Item -Path $McpExeSrc -Destination (Join-Path $StageDir "miaopic-mcp.exe") -Force
     Copy-Item -Path $AiWorkerExeSrc -Destination (Join-Path $StageDir "miaopic-ai-worker.exe") -Force
-
-    # 部署 5 个纯 LGPL FFmpeg 核心运行时 DLL（全格式视频硬/软解、精确逐帧与缩略图抽帧）
-    $ffmpegPatterns = @("avcodec-*.dll", "avformat-*.dll", "avutil-*.dll", "swscale-*.dll", "swresample-*.dll")
-    $ffmpegCopied = @()
-    foreach ($pat in $ffmpegPatterns) {
-        $hits = @(Get-ChildItem -Path $FfmpegBinDir -Filter $pat -File -ErrorAction SilentlyContinue)
-        if ($hits.Count -eq 0) {
-            throw "缺少 FFmpeg LGPL 运行时库 ($pat)，请先运行 scripts/fetch-ffmpeg-win.ps1"
-        }
-        foreach ($dll in $hits) {
-            Copy-Item -Path $dll.FullName -Destination (Join-Path $StageDir $dll.Name) -Force
-            $ffmpegCopied += $dll.Name
-        }
-    }
-    Write-Host ("  已内置 FFmpeg LGPL 运行时 ({0} 项): {1}" -f $ffmpegCopied.Count, ($ffmpegCopied -join ", "))
+    Write-Host "  已启用轻量化主包模式：FFmpeg 视频播放引擎以插件商店可选包 miaopic-video-ffmpeg 独立分发（主包零 FFmpeg 体积）。"
 
     # 部署浏览器采集插件（Chrome / Edge / Firefox MV3 源码与打包产物，供用户直接加载）
     $browserExtSrc = Join-Path $V3Root "extensions\browser-capture"
@@ -459,10 +442,16 @@ Invoke-Step "运行 windeployqt 并按需裁剪最小 Qt 6 运行时" {
 }
 
 Invoke-Step "执行 GPL-3.0 发版合规三件套与暂存区违禁文件终审" {
-    # 严禁将仅用于开发/单测夹具的 miaopic_codec_reference.dll 打包进生产 staging / codecs-l3/
+    # 严禁将仅用于开发/单测夹具的 miaopic_codec_reference.dll 或已拆分至插件商店的 FFmpeg 视频引擎混入主包
     $devRefHit = Get-ChildItem -Path $StageDir -Recurse -File -Filter "miaopic_codec_reference.dll" -ErrorAction SilentlyContinue
     if ($null -ne $devRefHit) {
         throw "发版暂存区禁止携带开发测试夹具 miaopic_codec_reference.dll：$($devRefHit.FullName)"
+    }
+    foreach ($forbiddenPat in @("miaopic_video.dll", "avcodec-*.dll", "avformat-*.dll", "avutil-*.dll", "swscale-*.dll", "swresample-*.dll")) {
+        $hit = Get-ChildItem -Path $StageDir -Recurse -File -Filter $forbiddenPat -ErrorAction SilentlyContinue
+        if ($null -ne $hit) {
+            throw "轻量化主包暂存区禁止携带视频插件二进制 ($forbiddenPat)：$($hit.FullName)"
+        }
     }
     & (Join-Path $ScriptDir "audit-gpl3-licenses.ps1") -StageDir $StageDir
     if ($LASTEXITCODE -ne 0) {
@@ -518,7 +507,7 @@ Write-Host ("  SHA-256 摘要 : {0} ({1})" -f $setupSha256, $SetupSha256File)
 if ($MaxInstallerMb -gt 0) {
     Write-Host ("  体积红线目标 : <= {0} MB" -f $MaxInstallerMb)
 } else {
-    Write-Host "  体积红线目标 : 不限（已启用内置全格式视频播放引擎）"
+    Write-Host "  体积红线目标 : 未设上限"
 }
 Write-Host "==========================================" -ForegroundColor Green
 

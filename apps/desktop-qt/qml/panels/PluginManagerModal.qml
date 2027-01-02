@@ -13,6 +13,8 @@ MGlassSplitModal {
     property var selectedAssetIds: []
     property var pendingImportPreview: null
     property bool hasPendingPreview: false
+    property string initialSection: "all"
+    property string focusPluginId: ""
 
     property string activeSection: "all"      // "all" | "enabled" | "sidecar" | "l3" | "store"
     property string activeCategory: "all"     // local: "all"|"official"|"thirdparty"|"meta"|"l3" · store: "all"|"official"|"import-export"|"meta"|"updates"
@@ -152,6 +154,33 @@ MGlassSplitModal {
 
     function syncFromController(): void { PluginController.refreshPlugins() }
 
+    function applyInitialNavigation(): void {
+        const targetSec = modalRoot.initialSection && modalRoot.initialSection.length > 0
+            ? modalRoot.initialSection : "all"
+        const targetPid = modalRoot.focusPluginId ? modalRoot.focusPluginId.trim() : ""
+        if (targetSec !== "all" || targetPid.length > 0) {
+            modalRoot.activeSection = targetSec
+            modalRoot.activeCategory = "all"
+            modalRoot.searchQuery = targetPid
+            if (searchInput.text !== targetPid) searchInput.text = targetPid
+        } else {
+            modalRoot.searchQuery = ""
+            if (searchInput.text !== "") searchInput.text = ""
+        }
+        resetPage()
+        if (modalRoot.isStoreView) PluginStoreController.ensureCatalogLoaded()
+    }
+
+    function openStoreForPlugin(pluginId: string): void {
+        const pid = pluginId ? pluginId.trim() : ""
+        modalRoot.activeSection = "store"
+        modalRoot.activeCategory = "all"
+        modalRoot.searchQuery = pid
+        if (searchInput.text !== pid) searchInput.text = pid
+        resetPage()
+        PluginStoreController.ensureCatalogLoaded()
+    }
+
     function clearPendingPreview(): void {
         modalRoot.hasPendingPreview = false
         modalRoot.pendingImportPreview = null
@@ -195,18 +224,18 @@ MGlassSplitModal {
     }
 
     Component.onCompleted: {
-        if (open) syncFromController()
+        if (open) {
+            applyInitialNavigation()
+            syncFromController()
+        }
     }
     onOpenChanged: {
         clearPendingPreview()
         navGroup.resetHover()
         actGroup.resetHover()
         if (open) {
-            searchQuery = ""
-            if (searchInput.text !== "") searchInput.text = ""
-            resetPage()
+            applyInitialNavigation()
             syncFromController()
-            if (modalRoot.isStoreView) PluginStoreController.ensureCatalogLoaded()
         } else {
             modalRoot.expandedDetailsMap = ({})
             modalRoot.expandedStoreDetailsMap = ({})
