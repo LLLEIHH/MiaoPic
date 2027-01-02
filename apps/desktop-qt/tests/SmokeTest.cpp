@@ -1387,10 +1387,11 @@ int main(int argc, char* argv[]) {
                                                     QCoreApplication::processEvents();
                                                 }
 
-                                                // 6) 验证堆叠素材右键就地展开/收拢 + 命名与左上角胶囊排版 + 堆叠素材窗口（标题文案、非封面图注册、边缘拖拽缩放、选中后空格大图预览与关闭恢复）
+                                                // 6) 验证堆叠素材右键就地展开/收拢 + 命名与左上角胶囊排版 + 堆叠素材窗口（有/无名称标题、空白区拖拽移动、非封面图注册、边缘拖拽缩放、选中后空格大图预览与关闭恢复）
                                                 bool stackInlineCtxOk = false;
                                                 bool stackRenameOk = false;
                                                 bool stackTitleOk = false;
+                                                bool stackDragMoveOk = false;
                                                 bool stackMediaRegOk = false;
                                                 bool stackResizeOk = false;
                                                 bool stackSpacePreviewOk = false;
@@ -1927,10 +1928,12 @@ int main(int argc, char* argv[]) {
                                                                 const QString modalTitle =
                                                                     stackModal->property("title")
                                                                         .toString();
-                                                                stackTitleOk =
-                                                                    modalTitle.startsWith(
+                                                                const bool namedTitleOk =
+                                                                    modalTitle ==
                                                                         QStringLiteral(
-                                                                            "堆叠素材 · 角色草图")) &&
+                                                                            "角色草图 (2 项)") &&
+                                                                    !modalTitle.contains(
+                                                                        QStringLiteral("堆叠素材")) &&
                                                                     !modalTitle.contains(
                                                                         QStringLiteral("衍生血缘叠")) &&
                                                                     !modalTitle.contains(
@@ -1984,13 +1987,9 @@ int main(int argc, char* argv[]) {
                                                                     const auto* dev =
                                                                         QPointingDevice::
                                                                             primaryPointingDevice();
-                                                                    auto dragBr = [&](qreal dx,
-                                                                                      qreal dy) {
-                                                                        const QPointF p0 =
-                                                                            brEdge->mapToScene(QPointF(
-                                                                                brEdge->width() * 0.5,
-                                                                                brEdge->height() *
-                                                                                    0.5));
+                                                                    auto dragFrom = [&](const QPointF& p0,
+                                                                                        qreal dx,
+                                                                                        qreal dy) {
                                                                         const QPointF p1(
                                                                             p0.x() + dx,
                                                                             p0.y() + dy);
@@ -2031,12 +2030,91 @@ int main(int argc, char* argv[]) {
                                                                         QCoreApplication::
                                                                             processEvents();
                                                                     };
+                                                                    auto dragBr = [&](qreal dx,
+                                                                                      qreal dy) {
+                                                                        dragFrom(
+                                                                            brEdge->mapToScene(
+                                                                                QPointF(
+                                                                                    brEdge->width() *
+                                                                                        0.5,
+                                                                                    brEdge->height() *
+                                                                                        0.5)),
+                                                                            dx, dy);
+                                                                    };
                                                                     w0 = modalCard->width();
                                                                     h0 = modalCard->height();
-                                                                    // 先向内拖动缩小，再向外拖动放大（兼容小尺寸测试窗口）
+                                                                    // 先向内拖动缩小，测试空白处拖动窗口位置（标题栏空白 + 网格底部空白），再向外拖动放大
                                                                     dragBr(-120.0, -80.0);
                                                                     w1 = modalCard->width();
                                                                     h1 = modalCard->height();
+
+                                                                    auto* hdrRow = findItemRec(
+                                                                        findItemRec, stackModal,
+                                                                        QStringLiteral(
+                                                                            "modalHeaderRow"));
+                                                                    auto* memGrid = findItemRec(
+                                                                        findItemRec, stackModal,
+                                                                        QStringLiteral(
+                                                                            "stackMemberGrid"));
+                                                                    bool hdrDragOk = false;
+                                                                    bool gridDragOk = false;
+                                                                    if (hdrRow && memGrid) {
+                                                                        const qreal x0 =
+                                                                            modalCard->x();
+                                                                        const qreal y0 =
+                                                                            modalCard->y();
+                                                                        dragFrom(
+                                                                            hdrRow->mapToScene(
+                                                                                QPointF(
+                                                                                    hdrRow->width() *
+                                                                                        0.45,
+                                                                                    hdrRow->height() *
+                                                                                        0.5)),
+                                                                            45.0, 24.0);
+                                                                        const qreal x1 =
+                                                                            modalCard->x();
+                                                                        const qreal y1 =
+                                                                            modalCard->y();
+                                                                        hdrDragOk =
+                                                                            (x1 > x0 + 30.0) &&
+                                                                            (y1 > y0 + 14.0);
+
+                                                                        dragFrom(
+                                                                            memGrid->mapToScene(
+                                                                                QPointF(
+                                                                                    memGrid->width() *
+                                                                                        0.5,
+                                                                                    memGrid
+                                                                                            ->height() -
+                                                                                        14.0)),
+                                                                            -50.0, -18.0);
+                                                                        const qreal x2 =
+                                                                            modalCard->x();
+                                                                        const qreal y2 =
+                                                                            modalCard->y();
+                                                                        gridDragOk =
+                                                                            (x2 < x1 - 35.0) &&
+                                                                            (y2 < y1 - 10.0);
+                                                                        qInfo().noquote()
+                                                                            << QStringLiteral(
+                                                                                   "[Smoke StackDrag] "
+                                                                                   "pos=(%1,%2->%3,%4->%5,%6) "
+                                                                                   "hdr=%7 grid=%8")
+                                                                                   .arg(x0, 0, 'f', 0)
+                                                                                   .arg(y0, 0, 'f', 0)
+                                                                                   .arg(x1, 0, 'f', 0)
+                                                                                   .arg(y1, 0, 'f', 0)
+                                                                                   .arg(x2, 0, 'f', 0)
+                                                                                   .arg(y2, 0, 'f', 0)
+                                                                                   .arg(hdrDragOk ? 1
+                                                                                                  : 0)
+                                                                                   .arg(gridDragOk
+                                                                                            ? 1
+                                                                                            : 0);
+                                                                    }
+                                                                    stackDragMoveOk =
+                                                                        hdrDragOk && gridDragOk;
+
                                                                     dragBr(80.0, 50.0);
                                                                     w2 = modalCard->width();
                                                                     h2 = modalCard->height();
@@ -2142,6 +2220,27 @@ int main(int argc, char* argv[]) {
                                                                 stackSpacePreviewOk =
                                                                     selNonCover && openedNonCover &&
                                                                     navToCoverOk && resumeOk;
+
+                                                                // 清空堆叠组名称后，窗口左上角标题应自动回退为「堆叠素材 (2 项)」
+                                                                qmlAiMcpCtrl->renameStack(
+                                                                    createdStackId, QString());
+                                                                QElapsedTimer clearTitleWait;
+                                                                clearTitleWait.start();
+                                                                while (stackModal->property("title")
+                                                                               .toString() !=
+                                                                           QStringLiteral(
+                                                                               "堆叠素材 (2 项)") &&
+                                                                       clearTitleWait.elapsed() <
+                                                                           3000) {
+                                                                    QCoreApplication::processEvents(
+                                                                        QEventLoop::AllEvents, 20);
+                                                                }
+                                                                const bool unnamedTitleOk =
+                                                                    stackModal->property("title")
+                                                                        .toString() ==
+                                                                    QStringLiteral("堆叠素材 (2 项)");
+                                                                stackTitleOk =
+                                                                    namedTitleOk && unnamedTitleOk;
                                                             }
                                                             qmlAiMcpCtrl->dissolveStack(
                                                                 createdStackId);
@@ -2187,6 +2286,7 @@ int main(int argc, char* argv[]) {
                                                                              stackInlineCtxOk &&
                                                                              stackRenameOk &&
                                                                              stackTitleOk &&
+                                                                             stackDragMoveOk &&
                                                                              stackMediaRegOk &&
                                                                              stackResizeOk &&
                                                                              stackSpacePreviewOk;
@@ -2197,8 +2297,9 @@ int main(int argc, char* argv[]) {
                                                            "folderBlocked=%4 maxImg=%5 "
                                                            "hudRestored=%6 maxVid=%7 "
                                                            "stackCtx=%8 stackRen=%9 "
-                                                           "stackTitle=%10 stackReg=%11 "
-                                                           "stackResize=%12 stackSpace=%13")
+                                                           "stackTitle=%10 stackDrag=%11 "
+                                                           "stackReg=%12 stackResize=%13 "
+                                                           "stackSpace=%14")
                                                            .arg(galleryMenuOpened ? 1 : 0)
                                                            .arg(lbOpened ? 1 : 0)
                                                            .arg(assetMenuBlocked ? 1 : 0)
@@ -2209,6 +2310,7 @@ int main(int argc, char* argv[]) {
                                                            .arg(stackInlineCtxOk ? 1 : 0)
                                                            .arg(stackRenameOk ? 1 : 0)
                                                            .arg(stackTitleOk ? 1 : 0)
+                                                           .arg(stackDragMoveOk ? 1 : 0)
                                                            .arg(stackMediaRegOk ? 1 : 0)
                                                            .arg(stackResizeOk ? 1 : 0)
                                                            .arg(stackSpacePreviewOk ? 1 : 0);

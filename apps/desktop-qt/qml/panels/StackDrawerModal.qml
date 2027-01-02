@@ -137,11 +137,12 @@ MModal {
 
     open: AiMcpController.stackDrawerOpen
     resizable: true
+    draggable: true
     dialogWidth: 760
     dialogHeight: 540
     minDialogWidth: 520
     minDialogHeight: 380
-    title: (drawerModal.customTitle.length > 0 ? ("堆叠素材 · " + drawerModal.customTitle) : "堆叠素材")
+    title: (drawerModal.customTitle.length > 0 ? drawerModal.customTitle : "堆叠素材")
         + " (" + drawerModal.stackItems.length + " 项)"
     onClosed: AiMcpController.closeStackDrawer()
 
@@ -235,6 +236,35 @@ MModal {
             cellHeight: Math.round(Math.max(196, Math.min(280, cellWidth * 0.94)))
             model: drawerModal.stackItems
             ScrollBar.vertical: MScrollBar {}
+
+            // 成员网格空白区域左键拖拽窗口（置于 contentItem 内 z=-1，卡片与滚动条优先响应，滚轮透传给 GridView）
+            MouseArea {
+                id: gridEmptyDragArea
+                objectName: "stackGridEmptyDragArea"
+                parent: memberGrid.contentItem
+                x: 0
+                y: memberGrid.contentY
+                width: memberGrid.width
+                height: memberGrid.height
+                z: -1
+                enabled: drawerModal.open && drawerModal.draggable
+                acceptedButtons: Qt.LeftButton
+                preventStealing: true
+                cursorShape: drawerModal.dragging ? Qt.ClosedHandCursor : Qt.ArrowCursor
+                onPressed: (mouse) => {
+                    drawerModal.forceActiveFocus()
+                    const p = gridEmptyDragArea.mapToItem(drawerModal, mouse.x, mouse.y)
+                    drawerModal.beginCardDrag(p.x, p.y)
+                    mouse.accepted = true
+                }
+                onPositionChanged: (mouse) => {
+                    if (!pressed) return
+                    const p = gridEmptyDragArea.mapToItem(drawerModal, mouse.x, mouse.y)
+                    drawerModal.updateCardDrag(p.x, p.y)
+                }
+                onReleased: drawerModal.endCardDrag()
+                onCanceled: drawerModal.endCardDrag()
+            }
 
             delegate: Item {
                 id: mWrap
@@ -381,6 +411,7 @@ MModal {
 
         // Tab 2: 衍生血缘 DAG 关系链
         ListView {
+            id: dagList
             visible: drawerModal.activeTab === "dag"
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -388,6 +419,34 @@ MModal {
             spacing: 8
             model: drawerModal.lineageEdges
             ScrollBar.vertical: MScrollBar {}
+
+            MouseArea {
+                id: dagEmptyDragArea
+                objectName: "stackDagEmptyDragArea"
+                parent: dagList.contentItem
+                x: 0
+                y: dagList.contentY
+                width: dagList.width
+                height: dagList.height
+                z: -1
+                enabled: drawerModal.open && drawerModal.draggable
+                acceptedButtons: Qt.LeftButton
+                preventStealing: true
+                cursorShape: drawerModal.dragging ? Qt.ClosedHandCursor : Qt.ArrowCursor
+                onPressed: (mouse) => {
+                    drawerModal.forceActiveFocus()
+                    const p = dagEmptyDragArea.mapToItem(drawerModal, mouse.x, mouse.y)
+                    drawerModal.beginCardDrag(p.x, p.y)
+                    mouse.accepted = true
+                }
+                onPositionChanged: (mouse) => {
+                    if (!pressed) return
+                    const p = dagEmptyDragArea.mapToItem(drawerModal, mouse.x, mouse.y)
+                    drawerModal.updateCardDrag(p.x, p.y)
+                }
+                onReleased: drawerModal.endCardDrag()
+                onCanceled: drawerModal.endCardDrag()
+            }
 
             MText {
                 anchors.centerIn: parent

@@ -34,6 +34,8 @@ Item {
     property bool stackDrawerPausedForLightbox: false
     property int stackDrawerWidth: 760
     property int stackDrawerHeight: 540
+    property int stackDrawerOffsetX: 0
+    property int stackDrawerOffsetY: 0
 
     readonly property bool commandPaletteOpen: commandPalette.open
     readonly property bool compareOpen: ctxOverlays.compareOpen
@@ -616,9 +618,12 @@ Item {
             StackDrawerModal {
                 dialogWidth: host.stackDrawerWidth
                 dialogHeight: host.stackDrawerHeight
+                cardOffsetX: host.stackDrawerOffsetX
+                cardOffsetY: host.stackDrawerOffsetY
                 pausedForLightbox: host.stackDrawerPausedForLightbox
                 shortcutsEnabled: !host.modalAboveStackDrawer
                 onResized: (w, h) => { host.stackDrawerWidth = w; host.stackDrawerHeight = h }
+                onMoved: (ox, oy) => { host.stackDrawerOffsetX = ox; host.stackDrawerOffsetY = oy }
                 onRequestCompare: (ids) => host.openCompare(ids)
                 onRequestLocateAsset: (aid) => LibraryController.locateAssetInLibrary(aid)
                 onRequestRenameStack: (sid, title) => host.openFolderAction("renameStack", sid, title, "")

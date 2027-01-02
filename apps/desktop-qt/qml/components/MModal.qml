@@ -19,6 +19,7 @@ Item {
     property int dialogWidth: 448
     property int dialogHeight: 0
     property bool resizable: false
+    property bool draggable: false
     property int minDialogWidth: 420
     property int minDialogHeight: 320
     property real cardOffsetX: 0
@@ -26,6 +27,13 @@ Item {
     property real _resizedWidth: 0
     property real _resizedHeight: 0
     property bool resizing: false
+    property bool dragging: false
+    property real _dragStartMouseX: 0
+    property real _dragStartMouseY: 0
+    property real _dragStartCardX: 0
+    property real _dragStartCardY: 0
+    property bool _dragMoved: false
+    readonly property bool _allowCardOffset: modal.resizable || modal.draggable
     readonly property real effectiveDialogWidth: modal._resizedWidth > 0 ? modal._resizedWidth : modal.dialogWidth
     readonly property real effectiveDialogHeight: modal._resizedHeight > 0 ? modal._resizedHeight : modal.dialogHeight
     property int topPadding: 14
@@ -38,6 +46,47 @@ Item {
 
     signal closed()
     signal resized(int width, int height)
+    signal moved(int offsetX, int offsetY)
+
+    function beginCardDrag(mx: real, my: real): void {
+        if (!modal.draggable || !modal.open || modal.resizing) return
+        modal._dragStartMouseX = mx
+        modal._dragStartMouseY = my
+        modal._dragStartCardX = modalCard.x
+        modal._dragStartCardY = modalCard.y
+        modal._dragMoved = false
+    }
+
+    function updateCardDrag(mx: real, my: real): void {
+        if (!modal.draggable || !modal.open || modal.resizing) return
+        const dx = mx - modal._dragStartMouseX
+        const dy = my - modal._dragStartMouseY
+        if (!modal._dragMoved) {
+            if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return
+            modal._dragMoved = true
+            modal.dragging = true
+        }
+        const availW = modal.width - modalCard.width
+        const availH = modal.height - modalCard.height
+        const centerX = availW * 0.5
+        const centerY = availH * 0.5
+        const targetX = availW <= 36
+            ? Math.round(centerX)
+            : Math.max(18, Math.min(modal.width - modalCard.width - 18, modal._dragStartCardX + dx))
+        const targetY = availH <= 48
+            ? Math.round(centerY)
+            : Math.max(24, Math.min(modal.height - modalCard.height - 24, modal._dragStartCardY + dy))
+        modal.cardOffsetX = targetX - centerX
+        modal.cardOffsetY = targetY - centerY
+    }
+
+    function endCardDrag(): void {
+        if (!modal._dragMoved && !modal.dragging) return
+        modal.dragging = false
+        modal._dragMoved = false
+        modal.moved(Math.round(modal.cardOffsetX), Math.round(modal.cardOffsetY))
+        modal.bumpGlassCapture()
+    }
 
     function applyResize(newWidth: int, newHeight: int): void {
         if (!modal.resizable) return
@@ -90,6 +139,8 @@ Item {
         else {
             openSettleTimer.stop()
             modal.resizing = false
+            modal.dragging = false
+            modal._dragMoved = false
         }
     }
     onWidthChanged: modal.bumpGlassCapture()
@@ -150,12 +201,12 @@ Item {
         height: modal.effectiveDialogHeight > 0
             ? Math.min(Math.max(modal.resizable ? modal.minDialogHeight : 0, modal.effectiveDialogHeight), maxAvailH)
             : Math.min(dialogCol.implicitHeight + modal.topPadding + modal.bottomPadding, parent.height - 48)
-        x: modal.resizable
+        x: modal._allowCardOffset
             ? ((parent.width - width) <= 36
                 ? Math.round((parent.width - width) * 0.5)
                 : Math.max(18, Math.min(parent.width - width - 18, Math.round((parent.width - width) * 0.5 + modal.cardOffsetX))))
             : Math.round((parent.width - width) * 0.5)
-        y: modal.resizable
+        y: modal._allowCardOffset
             ? ((parent.height - height) <= 48
                 ? Math.round((parent.height - height) * 0.5)
                 : Math.max(24, Math.min(parent.height - height - 24, Math.round((parent.height - height) * 0.5 + modal.cardOffsetY))))
@@ -175,7 +226,7 @@ Item {
             readonly property Item resolvedBackdrop: modal.backdropSource !== null ? modal.backdropSource : modal.autoBackdropSource
             backdropSource: resolvedBackdrop
             enableBackdropBlur: modal.enableBackdropBlur && resolvedBackdrop !== null
-            liveBackdrop: modal.resizing
+            liveBackdrop: modal.resizing || modal.dragging
             captureEpoch: modal.glassEpoch
             tintColor: (modal.enableBackdropBlur && resolvedBackdrop !== null) ? Theme.glassModal : Theme.bgPopover
             luminosityOpacity: Theme.glassModalLuminosity
@@ -188,10 +239,30 @@ Item {
         }
 
         MouseArea {
+            id: cardDragArea
+            objectName: "modalDragArea"
             anchors.fill: parent
             enabled: modal.open
             hoverEnabled: true
+            acceptedButtons: Qt.LeftButton
+            preventStealing: modal.draggable
+            cursorShape: (modal.draggable && modal.dragging) ? Qt.ClosedHandCursor : Qt.ArrowCursor
             onWheel: (wheel) => { wheel.accepted = true }
+            onPressed: (mouse) => {
+                if (modal.draggable) {
+                    modal.forceActiveFocus()
+                    const p = cardDragArea.mapToItem(modal, mouse.x, mouse.y)
+                    modal.beginCardDrag(p.x, p.y)
+                }
+                mouse.accepted = true
+            }
+            onPositionChanged: (mouse) => {
+                if (!pressed || !modal.draggable) return
+                const p = cardDragArea.mapToItem(modal, mouse.x, mouse.y)
+                modal.updateCardDrag(p.x, p.y)
+            }
+            onReleased: if (modal.draggable) modal.endCardDrag()
+            onCanceled: if (modal.draggable) modal.endCardDrag()
         }
 
         ColumnLayout {
@@ -376,6 +447,7 @@ Item {
                     if (modal._resizedWidth > 0 && modal._resizedHeight > 0) {
                         modal.resized(Math.round(modal._resizedWidth), Math.round(modal._resizedHeight))
                     }
+                    modal.moved(Math.round(modal.cardOffsetX), Math.round(modal.cardOffsetY))
                     modal.bumpGlassCapture()
                 }
                 onCanceled: {
