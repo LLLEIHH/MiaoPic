@@ -27,14 +27,13 @@ $V3Root = (Resolve-Path (Join-Path $ScriptDir "..")).Path
 $ParentRoot = (Resolve-Path (Join-Path $V3Root "..")).Path
 $RepoRoot = if (Test-Path -LiteralPath (Join-Path $V3Root "LICENSE")) { $V3Root } else { $ParentRoot }
 
+$PluginId = "miaopic-video-ffmpeg"
 if ([string]::IsNullOrWhiteSpace($ReleaseTag)) {
-    $ReleaseTag = "video-ffmpeg-v$Version"
+    $ReleaseTag = "$PluginId-v$Version"
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
     $OutDir = Join-Path $V3Root "dist"
 }
-
-$PluginId = "miaopic-video-ffmpeg"
 $StageRoot = Join-Path $OutDir "video-plugin-stage"
 $StagePluginDir = Join-Path $StageRoot $PluginId
 $PackageFileName = "$PluginId-v$Version-win-x64.mplugin"
