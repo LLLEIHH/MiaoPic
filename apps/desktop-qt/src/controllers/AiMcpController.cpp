@@ -42,12 +42,14 @@ AiMcpController::~AiMcpController() {
 
 void AiMcpController::initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                                  OrganizeController* organizeCtrl, BoardController* boardCtrl,
-                                 AppShellController* shellCtrl, const QString& customConfigDir) {
+                                 AppShellController* shellCtrl, const QString& customConfigDir,
+                                 MediaRegistry* mediaRegistry) {
     m_engine = engineCtrl;
     m_library = libraryCtrl;
     m_organize = organizeCtrl;
     m_board = boardCtrl;
     m_shell = shellCtrl;
+    m_mediaRegistry = mediaRegistry;
 
     const QString cfgFile = AppPaths::resolveConfigFile(
         customConfigDir, QStringLiteral("ai-providers.json"), QStringLiteral("ai-providers.json"));

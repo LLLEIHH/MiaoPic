@@ -17,6 +17,17 @@ Item {
     property int glassEpoch: 0
     property string title: ""
     property int dialogWidth: 448
+    property int dialogHeight: 0
+    property bool resizable: false
+    property int minDialogWidth: 420
+    property int minDialogHeight: 320
+    property real cardOffsetX: 0
+    property real cardOffsetY: 0
+    property real _resizedWidth: 0
+    property real _resizedHeight: 0
+    property bool resizing: false
+    readonly property real effectiveDialogWidth: modal._resizedWidth > 0 ? modal._resizedWidth : modal.dialogWidth
+    readonly property real effectiveDialogHeight: modal._resizedHeight > 0 ? modal._resizedHeight : modal.dialogHeight
     property int topPadding: 14
     property int bottomPadding: 18
     property int sidePadding: 20
@@ -26,6 +37,17 @@ Item {
     property alias headerActions: headerActionSlot.data
 
     signal closed()
+    signal resized(int width, int height)
+
+    function applyResize(newWidth: int, newHeight: int): void {
+        if (!modal.resizable) return
+        const maxW = Math.max(modal.minDialogWidth, modal.width - 36)
+        const maxH = Math.max(modal.minDialogHeight, modal.height - 48)
+        modal._resizedWidth = Math.max(modal.minDialogWidth, Math.min(maxW, newWidth))
+        modal._resizedHeight = Math.max(modal.minDialogHeight, Math.min(maxH, newHeight))
+        modal.resized(Math.round(modal._resizedWidth), Math.round(modal._resizedHeight))
+        modal.bumpGlassCapture()
+    }
 
     function resolveWorkspaceBackdrop(): Item {
         if (modal.backdropSource !== null) return modal.backdropSource
@@ -65,7 +87,10 @@ Item {
     onOpenChanged: {
         modal.bumpGlassCapture()
         if (modal.open) openSettleTimer.restart()
-        else openSettleTimer.stop()
+        else {
+            openSettleTimer.stop()
+            modal.resizing = false
+        }
     }
     onWidthChanged: modal.bumpGlassCapture()
     onHeightChanged: modal.bumpGlassCapture()
@@ -116,9 +141,25 @@ Item {
 
     Item {
         id: modalCard
-        anchors.centerIn: parent
-        width: Math.min(modal.dialogWidth, parent.width - 36)
-        height: Math.min(dialogCol.implicitHeight + modal.topPadding + modal.bottomPadding, parent.height - 48)
+        objectName: "modalCardItem"
+        readonly property real maxAvailW: Math.max(240, parent.width - 36)
+        readonly property real maxAvailH: Math.max(200, parent.height - 48)
+        width: modal.resizable
+            ? Math.min(Math.max(modal.minDialogWidth, modal.effectiveDialogWidth), maxAvailW)
+            : Math.min(modal.dialogWidth, parent.width - 36)
+        height: modal.effectiveDialogHeight > 0
+            ? Math.min(Math.max(modal.resizable ? modal.minDialogHeight : 0, modal.effectiveDialogHeight), maxAvailH)
+            : Math.min(dialogCol.implicitHeight + modal.topPadding + modal.bottomPadding, parent.height - 48)
+        x: modal.resizable
+            ? ((parent.width - width) <= 36
+                ? Math.round((parent.width - width) * 0.5)
+                : Math.max(18, Math.min(parent.width - width - 18, Math.round((parent.width - width) * 0.5 + modal.cardOffsetX))))
+            : Math.round((parent.width - width) * 0.5)
+        y: modal.resizable
+            ? ((parent.height - height) <= 48
+                ? Math.round((parent.height - height) * 0.5)
+                : Math.max(24, Math.min(parent.height - height - 24, Math.round((parent.height - height) * 0.5 + modal.cardOffsetY))))
+            : Math.round((parent.height - height) * 0.5)
         opacity: modal.visualOpen ? 1.0 : 0.0
         scale: modal.visualOpen ? 1.0 : 0.965
         transform: Translate {
@@ -134,7 +175,7 @@ Item {
             readonly property Item resolvedBackdrop: modal.backdropSource !== null ? modal.backdropSource : modal.autoBackdropSource
             backdropSource: resolvedBackdrop
             enableBackdropBlur: modal.enableBackdropBlur && resolvedBackdrop !== null
-            liveBackdrop: false
+            liveBackdrop: modal.resizing
             captureEpoch: modal.glassEpoch
             tintColor: (modal.enableBackdropBlur && resolvedBackdrop !== null) ? Theme.glassModal : Theme.bgPopover
             luminosityOpacity: Theme.glassModalLuminosity
@@ -216,6 +257,131 @@ Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 spacing: 12
+            }
+        }
+
+        // 右下角极简斜线缩放提示（仅可缩放弹窗展示，零视觉噪音）
+        Item {
+            visible: modal.resizable && modal.open
+            anchors { right: parent.right; bottom: parent.bottom; rightMargin: 6; bottomMargin: 6 }
+            width: 10; height: 10; z: 19
+            opacity: modal.resizing ? 0.85 : 0.42
+            Behavior on opacity { NumberAnimation { duration: Theme.animMicro } }
+
+            Rectangle {
+                width: 9; height: 1.2; radius: 0.6
+                color: Theme.textMuted
+                anchors.centerIn: parent
+                rotation: -45
+                antialiasing: true
+            }
+            Rectangle {
+                width: 4.5; height: 1.2; radius: 0.6
+                color: Theme.textMuted
+                x: 4.5; y: 6.5
+                rotation: -45
+                antialiasing: true
+            }
+        }
+
+        // 可缩放弹窗八向边缘与四角拖拽热区（仅当 resizable: true 时挂载）
+        Repeater {
+            model: modal.resizable ? [
+                { l: true,  r: false, t: false, b: false, cur: Qt.SizeHorCursor },
+                { l: false, r: true,  t: false, b: false, cur: Qt.SizeHorCursor },
+                { l: false, r: false, t: true,  b: false, cur: Qt.SizeVerCursor },
+                { l: false, r: false, t: false, b: true,  cur: Qt.SizeVerCursor },
+                { l: true,  r: false, t: true,  b: false, cur: Qt.SizeFDiagCursor },
+                { l: false, r: true,  t: true,  b: false, cur: Qt.SizeBDiagCursor },
+                { l: true,  r: false, t: false, b: true,  cur: Qt.SizeBDiagCursor },
+                { l: false, r: true,  t: false, b: true,  cur: Qt.SizeFDiagCursor }
+            ] : []
+            delegate: MouseArea {
+                id: edgeZone
+                required property var modelData
+                readonly property bool isCorner: (edgeZone.modelData.l || edgeZone.modelData.r) && (edgeZone.modelData.t || edgeZone.modelData.b)
+                readonly property int edgeSize: isCorner ? 12 : 7
+                property real startMouseX: 0
+                property real startMouseY: 0
+                property real startCardX: 0
+                property real startCardY: 0
+                property real startCardW: 0
+                property real startCardH: 0
+
+                objectName: "modalResizeEdge_"
+                    + (edgeZone.modelData.t ? "t" : (edgeZone.modelData.b ? "b" : ""))
+                    + (edgeZone.modelData.l ? "l" : (edgeZone.modelData.r ? "r" : ""))
+                visible: modal.open && modal.resizable
+                enabled: modal.open && modal.resizable
+                hoverEnabled: true
+                preventStealing: true
+                x: edgeZone.modelData.l ? -2 : (edgeZone.modelData.r ? modalCard.width - edgeSize + 2 : 10)
+                y: edgeZone.modelData.t ? -2 : (edgeZone.modelData.b ? modalCard.height - edgeSize + 2 : 10)
+                width: (edgeZone.modelData.l || edgeZone.modelData.r) ? edgeSize : Math.max(0, modalCard.width - 20)
+                height: (edgeZone.modelData.t || edgeZone.modelData.b) ? edgeSize : Math.max(0, modalCard.height - 20)
+                z: isCorner ? 22 : 20
+                cursorShape: edgeZone.modelData.cur
+
+                onPressed: (mouse) => {
+                    const p = edgeZone.mapToItem(modal, mouse.x, mouse.y)
+                    edgeZone.startMouseX = p.x
+                    edgeZone.startMouseY = p.y
+                    edgeZone.startCardX = modalCard.x
+                    edgeZone.startCardY = modalCard.y
+                    edgeZone.startCardW = modalCard.width
+                    edgeZone.startCardH = modalCard.height
+                    modal.resizing = true
+                    mouse.accepted = true
+                }
+                onPositionChanged: (mouse) => {
+                    if (!pressed) return
+                    const p = edgeZone.mapToItem(modal, mouse.x, mouse.y)
+                    const dx = p.x - edgeZone.startMouseX
+                    const dy = p.y - edgeZone.startMouseY
+                    const marginX = 18
+                    const marginY = 24
+                    const maxRight = Math.max(marginX + 240, modal.width - marginX)
+                    const maxBottom = Math.max(marginY + 200, modal.height - marginY)
+                    const minW = Math.min(modal.minDialogWidth, maxRight - marginX)
+                    const minH = Math.min(modal.minDialogHeight, maxBottom - marginY)
+
+                    let newX = edgeZone.startCardX
+                    let newY = edgeZone.startCardY
+                    let newW = edgeZone.startCardW
+                    let newH = edgeZone.startCardH
+
+                    if (edgeZone.modelData.r) {
+                        newW = Math.max(minW, Math.min(maxRight - edgeZone.startCardX, edgeZone.startCardW + dx))
+                    } else if (edgeZone.modelData.l) {
+                        const fixedRight = edgeZone.startCardX + edgeZone.startCardW
+                        newW = Math.max(minW, Math.min(fixedRight - marginX, edgeZone.startCardW - dx))
+                        newX = fixedRight - newW
+                    }
+
+                    if (edgeZone.modelData.b) {
+                        newH = Math.max(minH, Math.min(maxBottom - edgeZone.startCardY, edgeZone.startCardH + dy))
+                    } else if (edgeZone.modelData.t) {
+                        const fixedBottom = edgeZone.startCardY + edgeZone.startCardH
+                        newH = Math.max(minH, Math.min(fixedBottom - marginY, edgeZone.startCardH - dy))
+                        newY = fixedBottom - newH
+                    }
+
+                    modal._resizedWidth = Math.round(newW)
+                    modal._resizedHeight = Math.round(newH)
+                    modal.cardOffsetX = (newX + newW * 0.5) - modal.width * 0.5
+                    modal.cardOffsetY = (newY + newH * 0.5) - modal.height * 0.5
+                }
+                onReleased: {
+                    modal.resizing = false
+                    if (modal._resizedWidth > 0 && modal._resizedHeight > 0) {
+                        modal.resized(Math.round(modal._resizedWidth), Math.round(modal._resizedHeight))
+                    }
+                    modal.bumpGlassCapture()
+                }
+                onCanceled: {
+                    modal.resizing = false
+                    modal.bumpGlassCapture()
+                }
             }
         }
     }

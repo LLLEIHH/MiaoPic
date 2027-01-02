@@ -12,6 +12,7 @@ Item {
     property int totalCount: 0
     property bool standaloneMode: false
     property var standaloneMeta: null
+    property var customItems: null
 
     readonly property bool hovered: stripHover.hovered
 
@@ -74,9 +75,11 @@ Item {
         delegate: Rectangle {
             id: cell
             required property int index
-            readonly property var meta: stripRoot.standaloneMode
-                ? (stripRoot.standaloneMeta || ({}))
-                : LibraryController.assetAt(cell.index)
+            readonly property var meta: (stripRoot.customItems !== null && stripRoot.customItems !== undefined && stripRoot.customItems.length > 0)
+                ? ((cell.index >= 0 && cell.index < stripRoot.customItems.length) ? stripRoot.customItems[cell.index] : ({}))
+                : (stripRoot.standaloneMode
+                    ? (stripRoot.standaloneMeta || ({}))
+                    : LibraryController.assetAt(cell.index))
             readonly property bool isCurrent: stripRoot.standaloneMode
                 ? (cell.index === 0)
                 : (cell.index === stripRoot.currentIndex)

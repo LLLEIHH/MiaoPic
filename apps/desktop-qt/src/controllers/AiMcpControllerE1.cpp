@@ -8,6 +8,7 @@
 #include "controllers/LibraryController.h"
 #include "controllers/OrganizeController.h"
 #include "miaopic_ffi.h"
+#include "providers/MediaRegistry.h"
 
 namespace miaopic {
 
@@ -36,7 +37,58 @@ void AiMcpController::openStackDrawer(const QString& stackId) {
                 emit stackDrawerChanged();
                 return;
             }
-            m_activeStackDetail = detailVal.toObject().toVariantMap();
+            const QJsonObject detailObj = detailVal.toObject();
+            const QJsonArray itemsArr = detailObj.value(QStringLiteral("items")).toArray();
+
+            MediaRegistry* reg = m_mediaRegistry ? m_mediaRegistry : MediaRegistry::globalInstance();
+            QVector<QPair<QString, MediaSourceEntry>> mediaEntries;
+            mediaEntries.reserve(itemsArr.size());
+
+            QVariantList enrichedItems;
+            enrichedItems.reserve(itemsArr.size());
+            for (const QJsonValue& iv : itemsArr) {
+                if (!iv.isObject()) continue;
+                const QJsonObject io = iv.toObject();
+                QVariantMap im = io.toVariantMap();
+                const QString id = io.value(QStringLiteral("id")).toString();
+                const QString absPath = io.value(QStringLiteral("absPath")).toString();
+                const bool isOffline = io.value(QStringLiteral("isOffline")).toBool(false);
+                const QString fileHash = io.value(QStringLiteral("fileHash")).toString();
+                if (!id.isEmpty() && !absPath.isEmpty()) {
+                    mediaEntries.append(
+                        {QStringLiteral("asset/") + id, MediaSourceEntry{absPath, isOffline, fileHash}});
+                }
+
+                const int nw = io.value(QStringLiteral("naturalWidth")).toInt();
+                const int nh = io.value(QStringLiteral("naturalHeight")).toInt();
+                const QString extUp = io.value(QStringLiteral("ext")).toString().toUpper();
+                const QString hdrType = io.value(QStringLiteral("hdrType")).toString();
+                const QString mediaKind = io.value(QStringLiteral("mediaKind")).toString();
+                im.insert(QStringLiteral("ext"), extUp);
+                im.insert(QStringLiteral("dimensions"),
+                          (nw > 0 && nh > 0) ? QStringLiteral("%1×%2 px").arg(nw).arg(nh)
+                                             : QStringLiteral("—"));
+                im.insert(QStringLiteral("isHdr"),
+                          io.value(QStringLiteral("isHdr")).toBool(false) ||
+                              (!hdrType.isEmpty() && hdrType != QStringLiteral("none")));
+                im.insert(QStringLiteral("isVideo"), mediaKind == QStringLiteral("video"));
+                im.insert(QStringLiteral("thumbUrl"),
+                          (isOffline || id.isEmpty())
+                              ? QString()
+                              : QStringLiteral("image://miaopic-thumb/asset/%1").arg(id));
+                im.insert(QStringLiteral("previewUrl"),
+                          (isOffline || id.isEmpty())
+                              ? QString()
+                              : QStringLiteral("image://miaopic-preview/asset/%1").arg(id));
+                enrichedItems.append(std::move(im));
+            }
+            if (reg != nullptr && !mediaEntries.isEmpty()) {
+                reg->upsertSources(mediaEntries);
+            }
+
+            QVariantMap detailMap = detailObj.toVariantMap();
+            detailMap.insert(QStringLiteral("items"), enrichedItems);
+            m_activeStackDetail = std::move(detailMap);
             m_stackDrawerOpen = true;
             emit stackDrawerChanged();
         },

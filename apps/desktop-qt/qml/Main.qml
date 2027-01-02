@@ -213,6 +213,7 @@ Window {
         id: globalShortcuts
         anyModalOpen: root.anyModalOpen
         commandPaletteOpen: modalsHost.commandPaletteOpen
+        stackDrawerPreviewOk: modalsHost.stackDrawerPreviewReady
         editingText: root.editingText
         pageIndex: root.currentPageIndex
         boardCropActive: boardLoader.item !== null && Boolean(boardLoader.item.cropOverlayActive)
@@ -225,6 +226,7 @@ Window {
         onFocusSearchBar: topSearchHud.focusOmniBar()
         onCloseLightboxRequested: lightbox.close()
         onOpenLightboxRequested: root.openLightboxAtSelection()
+        onOpenStackLightboxRequested: modalsHost.openSelectedStackItemInLightbox()
         onLightboxCall: (fn) => lightbox.lbCall(fn)
         onLightboxToggle: (prop) => lightbox.lbToggle(prop)
         onBoardAction: (act) => root.boardCall(act)
@@ -834,12 +836,28 @@ Window {
                 }
                 if (item) item.openStandalone(fallbackMeta)
             }
+            function openCustomList(items: var, index: int): void {
+                if (!items || items.length === 0) return
+                lightboxUnloadTimer.stop()
+                if (!active) active = true
+                if (item) item.openCustomList(items, index)
+            }
             function close(): void {
                 if (!item || !item.open) return
+                const wasCustomList = Boolean(item.customListMode)
+                const lastAssetId = String(item.currentAssetId || "")
                 const landed = Number(item.currentIndex)
-                if (landed >= 0 && landed !== galleryView.selectedCardIndex) galleryView.scrollToAndSelectIndexSilent(landed)
-                const targetRect = (landed >= 0 && root.currentPageIndex === 0) ? galleryView.cardMediaRectIn(landed, shellRoot) : null
+                if (!wasCustomList && landed >= 0 && landed !== galleryView.selectedCardIndex) galleryView.scrollToAndSelectIndexSilent(landed)
+                const targetRect = (!wasCustomList && landed >= 0 && root.currentPageIndex === 0) ? galleryView.cardMediaRectIn(landed, shellRoot) : null
                 item.close(targetRect)
+                if (modalsHost.stackDrawerPausedForLightbox) {
+                    modalsHost.resumeStackDrawerFromLightbox(lastAssetId)
+                }
+            }
+            onOpenChanged: {
+                if (!open && modalsHost.stackDrawerPausedForLightbox) {
+                    modalsHost.resumeStackDrawerFromLightbox(lightbox.currentAssetId)
+                }
             }
             function lbCall(fn: string): void { if (item && typeof item[fn] === "function") item[fn]() }
             function lbToggle(prop: string): void { if (item) item[prop] = !item[prop] }
@@ -938,6 +956,7 @@ Window {
             onClearGallerySelection: galleryView.clearSelection()
             onCloseLightboxRequested: lightbox.close()
             onResetAllFiltersRequested: root.resetAllFilters()
+            onOpenStackLightboxRequested: (items, idx) => lightbox.openCustomList(items, idx)
             onSelectedAssetIdsChanged: AiMcpController.syncUiSelection(
                 lightbox.open ? "lightbox" : (AppShellController.activePage === "board" ? "board" : "gallery"),
                 galleryView.selectedAssetIds

@@ -19,6 +19,7 @@ Item {
     property var heroRect: null
     property bool pendingOpenReveal: false
     property var standaloneMeta: null
+    property var customItems: null
     property string trackedAssetId: ""
     property int snapshotRev: 0
 
@@ -49,17 +50,27 @@ Item {
     property int hdrToneMapMode: 0
     property bool rawLinearDevelop: false
 
-    readonly property bool standaloneMode: lightbox.standaloneMeta !== null
+    readonly property bool customListMode: lightbox.customItems !== null && lightbox.customItems !== undefined && lightbox.customItems.length > 0
+    readonly property bool standaloneMode: !lightbox.customListMode && lightbox.standaloneMeta !== null
     readonly property bool activeDisplay: lightbox.open || lightbox.closing
-    readonly property int totalCount: lightbox.standaloneMode ? 1 : LibraryController.currentAssetCount
+    readonly property int totalCount: lightbox.customListMode
+        ? lightbox.customItems.length
+        : (lightbox.standaloneMode ? 1 : LibraryController.currentAssetCount)
+    function metaAt(index: int): var {
+        if (lightbox.customListMode) {
+            return (index >= 0 && index < lightbox.customItems.length) ? lightbox.customItems[index] : ({})
+        }
+        if (lightbox.standaloneMode) return lightbox.standaloneMeta || ({})
+        if (index >= 0 && index < LibraryController.currentAssetCount) {
+            return LibraryController.assetAt(index)
+        }
+        return ({})
+    }
     readonly property var currentMeta: {
         const _rev = lightbox.snapshotRev
         if (!lightbox.activeDisplay) return ({})
         if (lightbox.standaloneMode) return lightbox.standaloneMeta
-        if (lightbox.currentIndex >= 0 && lightbox.currentIndex < LibraryController.currentAssetCount) {
-            return LibraryController.assetAt(lightbox.currentIndex)
-        }
-        return ({})
+        return lightbox.metaAt(lightbox.currentIndex)
     }
     readonly property string currentAssetId: currentMeta && currentMeta.id ? String(currentMeta.id) : ""
     readonly property string currentThumbUrl: currentMeta && currentMeta.thumbUrl ? String(currentMeta.thumbUrl) : ""
@@ -288,6 +299,7 @@ Item {
         lightbox.debouncedPreviewUrl = ""
         lightbox.currentIndex = -1
         lightbox.standaloneMeta = null
+        lightbox.customItems = null
         lightbox.trackedAssetId = ""
         lightbox.closeFinished()
     }
@@ -486,6 +498,7 @@ Item {
 
     function openAt(index: int, sourceRect: var): void {
         if (LibraryController.currentAssetCount <= 0) return
+        lightbox.customItems = null
         lightbox.standaloneMeta = null
         const clamped = Math.max(0, Math.min(LibraryController.currentAssetCount - 1, index))
         if (lightbox.open && clamped === lightbox.currentIndex) { lightbox.wakeChrome(); return }
@@ -495,7 +508,17 @@ Item {
 
     function openStandalone(meta: var): void {
         if (!meta || !meta.id || String(meta.id).length === 0) return
+        lightbox.customItems = null
         lightbox.resetSessionForOpen(-1, meta, null, true, false)
+    }
+
+    function openCustomList(items: var, index: int): void {
+        if (!items || items.length === 0) return
+        const copied = []
+        for (let i = 0; i < items.length; ++i) copied.push(items[i])
+        const clamped = Math.max(0, Math.min(copied.length - 1, index))
+        lightbox.customItems = copied
+        lightbox.resetSessionForOpen(clamped, null, null, true, true)
     }
 
     function close(targetRect: var): void {
@@ -534,7 +557,7 @@ Item {
             lightbox.revealProgress = 1.0
         }
         lightbox.heroRect = null
-        const nextMeta = LibraryController.assetAt(clamped)
+        const nextMeta = lightbox.metaAt(clamped)
         if ((nextMeta && nextMeta.absPath ? String(nextMeta.absPath) : "") !== lightbox.currentAbsPath) {
             hdrStageItem.prepareForSwitch()
             tiledStageItem.prepareForSwitch()
@@ -573,14 +596,14 @@ Item {
     Connections {
         target: LibraryController
         function onSingleCardDataChanged(cardIndex: int): void {
-            if (lightbox.open && !lightbox.standaloneMode && cardIndex === lightbox.currentIndex) {
+            if (lightbox.open && !lightbox.standaloneMode && !lightbox.customListMode && cardIndex === lightbox.currentIndex) {
                 lightbox.snapshotRev += 1
             }
         }
         function onSnapshotChanged(): void {
             lightbox.snapshotRev += 1
             if (!lightbox.open) return
-            if (lightbox.standaloneMode) return
+            if (lightbox.standaloneMode || lightbox.customListMode) return
             if (LibraryController.currentAssetCount <= 0) {
                 hdrStageItem.prepareForSwitch()
                 tiledStageItem.prepareForSwitch()
@@ -705,7 +728,7 @@ Item {
             for (const offset of [-1, 1]) {
                 const idx = lightbox.currentIndex + offset
                 if (idx >= 0 && idx < lightbox.totalCount) {
-                    const m = LibraryController.assetAt(idx)
+                    const m = lightbox.metaAt(idx)
                     if (m && m.id) neighbors.push(String(m.id))
                 }
             }
@@ -1355,6 +1378,7 @@ Item {
             totalCount: lightbox.totalCount
             standaloneMode: lightbox.standaloneMode
             standaloneMeta: lightbox.standaloneMeta
+            customItems: lightbox.customItems
             onSelectIndex: (idx) => lightbox.goTo(idx)
         }
 

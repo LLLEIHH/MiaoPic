@@ -31,16 +31,26 @@ Item {
     property var folderDeletePlan: ({})
     property bool folderDissolveConfirmOpen: false
     property var folderDissolvePlan: ({})
+    property bool stackDrawerPausedForLightbox: false
+    property int stackDrawerWidth: 760
+    property int stackDrawerHeight: 540
 
     readonly property bool commandPaletteOpen: commandPalette.open
     readonly property bool compareOpen: ctxOverlays.compareOpen
+    readonly property bool modalAboveStackDrawer: pluginActionDialog.open || AiMcpController.confirmOpen
+        || commandPalette.open || LibraryController.lockConflictOpen || ctxOverlays.anyModalOpen
+        || AiMcpController.diffPreviewOpen || AiMcpController.suggestedTagsModalOpen
+    readonly property bool stackDrawerPreviewReady: AiMcpController.stackDrawerOpen
+        && !host.stackDrawerPausedForLightbox && !host.modalAboveStackDrawer
+        && stackDrawerLoader.item !== null && Boolean(stackDrawerLoader.item.canSpacePreview)
     readonly property bool anyModalOpen: host.preferencesModalOpen || host.pluginModalOpen
         || host.syncModalOpen || host.libraryManagerModalOpen || host.importModalOpen
         || host.duplicateStudioOpen || host.insightsModalOpen || host.batchExportModalOpen
         || host.trashConfirmOpen || host.folderDeleteChoiceOpen || host.folderDeleteConfirmOpen || host.folderDissolveConfirmOpen
         || folderActionModal.open || folderColorPickerModal.open || indexedFolderActionModal.open
         || LibraryController.lockConflictOpen || commandPalette.open
-        || pluginActionDialog.open || AiMcpController.confirmOpen || AiMcpController.stackDrawerOpen
+        || pluginActionDialog.open || AiMcpController.confirmOpen
+        || (AiMcpController.stackDrawerOpen && !host.stackDrawerPausedForLightbox)
         || AiMcpController.diffPreviewOpen || AiMcpController.suggestedTagsModalOpen || AiMcpController.cullingModalOpen
         || AiMcpController.referencePackModalOpen || AiMcpController.watchInboxModalOpen
         || ctxOverlays.anyModalOpen
@@ -48,6 +58,7 @@ Item {
     signal clearGallerySelection()
     signal closeLightboxRequested()
     signal resetAllFiltersRequested()
+    signal openStackLightboxRequested(var items, int index)
 
     // 两阶段延迟卸载弹窗 Loader：打开时立即同步挂载，关闭时保持挂载至退场动效结束后再安全卸载
     component ModalLoader: Loader {
@@ -125,6 +136,27 @@ Item {
     function openRelocateOffline(): void { ctxOverlays.openRelocateOffline() }
     function closeAllPopups(): void { ctxOverlays.closeAllPopups() }
 
+    function openSelectedStackItemInLightbox(): void {
+        if (stackDrawerLoader.item && typeof stackDrawerLoader.item.openSelectedInLightbox === "function") {
+            stackDrawerLoader.item.openSelectedInLightbox()
+        }
+    }
+
+    function resumeStackDrawerFromLightbox(lastAssetId: string): void {
+        if (!host.stackDrawerPausedForLightbox) return
+        host.stackDrawerPausedForLightbox = false
+        if (AiMcpController.stackDrawerOpen && stackDrawerLoader.item) {
+            if (lastAssetId && lastAssetId.length > 0 && typeof stackDrawerLoader.item.selectAssetById === "function") {
+                stackDrawerLoader.item.selectAssetById(lastAssetId)
+            }
+            Qt.callLater(() => {
+                if (stackDrawerLoader.item && AiMcpController.stackDrawerOpen && !host.stackDrawerPausedForLightbox) {
+                    stackDrawerLoader.item.forceActiveFocus()
+                }
+            })
+        }
+    }
+
     function dismissTopModal(): bool {
         // 按视觉 Z 轴从顶到底依次关闭（确认窗/插件窗 → 命令面板 → 锁冲突/上下文窗 → 常规功能窗）
         if (pluginActionDialog.open) { pluginActionDialog.open = false; return true }
@@ -137,7 +169,7 @@ Item {
         if (AiMcpController.cullingModalOpen) { AiMcpController.setCullingModalOpen(false); return true }
         if (AiMcpController.referencePackModalOpen) { AiMcpController.setReferencePackModalOpen(false); return true }
         if (AiMcpController.watchInboxModalOpen) { AiMcpController.setWatchInboxModalOpen(false); return true }
-        if (AiMcpController.stackDrawerOpen) { AiMcpController.closeStackDrawer(); return true }
+        if (AiMcpController.stackDrawerOpen && !host.stackDrawerPausedForLightbox) { AiMcpController.closeStackDrawer(); return true }
         if (host.duplicateStudioOpen) { host.duplicateStudioOpen = false; return true }
         if (host.insightsModalOpen) { host.insightsModalOpen = false; return true }
         if (host.batchExportModalOpen) { host.batchExportModalOpen = false; return true }
@@ -156,6 +188,12 @@ Item {
         return false
     }
 
+    Connections {
+        target: AiMcpController
+        function onStackDrawerChanged(): void {
+            if (!AiMcpController.stackDrawerOpen) host.stackDrawerPausedForLightbox = false
+        }
+    }
     Connections {
         target: OrganizeController
         function onFolderDissolveConfirmRequested(plan: var): void { host.folderDissolvePlan = plan || ({}); host.folderDissolveConfirmOpen = true }
@@ -563,12 +601,24 @@ Item {
         sourceComponent: Component { AiConfirmModal {} }
     }
     ModalLoader {
+        id: stackDrawerLoader
         shown: AiMcpController.stackDrawerOpen
+        visible: !host.stackDrawerPausedForLightbox
+        enabled: !host.stackDrawerPausedForLightbox
         z: 28
         sourceComponent: Component {
             StackDrawerModal {
+                dialogWidth: host.stackDrawerWidth
+                dialogHeight: host.stackDrawerHeight
+                pausedForLightbox: host.stackDrawerPausedForLightbox
+                shortcutsEnabled: !host.modalAboveStackDrawer
+                onResized: (w, h) => { host.stackDrawerWidth = w; host.stackDrawerHeight = h }
                 onRequestCompare: (ids) => host.openCompare(ids)
                 onRequestLocateAsset: (aid) => LibraryController.locateAssetInLibrary(aid)
+                onRequestOpenLightbox: (items, idx) => {
+                    host.stackDrawerPausedForLightbox = true
+                    host.openStackLightboxRequested(items, idx)
+                }
             }
         }
     }

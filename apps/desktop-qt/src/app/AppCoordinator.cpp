@@ -121,7 +121,8 @@ void AppCoordinator::initialize(QGuiApplication& app, const FontLoadSummary& fon
     m_pluginController.initialize(&m_engineController, &m_libraryController, &m_organizeController,
                                   &m_appShellController, opts.customConfigDir);
     m_aiMcpController.initialize(&m_engineController, &m_libraryController, &m_organizeController,
-                                 &m_boardController, &m_appShellController, opts.customConfigDir);
+                                 &m_boardController, &m_appShellController, opts.customConfigDir,
+                                 m_mediaLabController.registry());
     m_syncController.initialize(&m_engineController, &m_libraryController, &m_boardController,
                                 m_mediaLabController.registry(), &m_appShellController,
                                 opts.customConfigDir);

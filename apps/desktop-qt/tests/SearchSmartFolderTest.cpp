@@ -243,7 +243,7 @@ void SearchSmartFolderTest::stackCollapseAcrossAllViewsSearchAndLocate() {
     miaopic::SearchController sc(nullptr);
     sc.initialize(&engine, &lib, &shell);
     miaopic::AiMcpController ai(nullptr);
-    ai.initialize(&engine, &lib, &org, nullptr, &shell, cfgDir);
+    ai.initialize(&engine, &lib, &org, nullptr, &shell, cfgDir, &registry);
 
     QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
     imp.importPaths({imgDir}, QStringLiteral("indexed"));
@@ -267,6 +267,37 @@ void SearchSmartFolderTest::stackCollapseAcrossAllViewsSearchAndLocate() {
     QVERIFY(!stackId.isEmpty());
     QCOMPARE(coverCard.value(QStringLiteral("stackCount")).toInt(), 2);
     QCOMPARE(lib.indexForAssetId(id2), -1);
+
+    // 模拟重开库后收拢态快照仅注册封面 s1、未注册被收拢的非封面成员 s2；
+    // 打开堆叠素材窗口后，所有成员（含非封面 s2）都必须完成 MediaRegistry 注册并具备缩略图/预览 URL
+    lib.closeLibrary();
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen() && lib.currentAssetCount() == 2, 5000);
+    miaopic::MediaSourceEntry beforeEntry;
+    QVERIFY(registry.lookupSource(QStringLiteral("asset/") + id1, &beforeEntry));
+    QVERIFY(!registry.lookupSource(QStringLiteral("asset/") + id2, &beforeEntry));
+
+    ai.openStackDrawer(stackId);
+    QTRY_VERIFY_WITH_TIMEOUT(ai.stackDrawerOpen(), 5000);
+    miaopic::MediaSourceEntry afterCover;
+    miaopic::MediaSourceEntry afterMember;
+    QVERIFY(registry.lookupSource(QStringLiteral("asset/") + id1, &afterCover));
+    QVERIFY(registry.lookupSource(QStringLiteral("asset/") + id2, &afterMember));
+    QVERIFY(!afterCover.sourcePath.isEmpty());
+    QVERIFY(!afterMember.sourcePath.isEmpty());
+
+    const QVariantList drawerItems =
+        ai.activeStackDetail().value(QStringLiteral("items")).toList();
+    QCOMPARE(drawerItems.size(), 2);
+    for (const QVariant& iv : drawerItems) {
+        const QVariantMap m = iv.toMap();
+        QVERIFY(!m.value(QStringLiteral("thumbUrl")).toString().isEmpty());
+        QVERIFY(!m.value(QStringLiteral("previewUrl")).toString().isEmpty());
+        QVERIFY(!m.value(QStringLiteral("absPath")).toString().isEmpty());
+        QVERIFY(!m.value(QStringLiteral("dimensions")).toString().isEmpty());
+    }
+    ai.closeStackDrawer();
+    QVERIFY(!ai.stackDrawerOpen());
 
     // 重置筛选不得意外关闭素材叠收拢状态
     lib.resetAllFilters();

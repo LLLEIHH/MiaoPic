@@ -9,6 +9,7 @@ Item {
 
     property bool anyModalOpen: false
     property bool commandPaletteOpen: false
+    property bool stackDrawerPreviewOk: false
     property bool editingText: false
     property int pageIndex: 0
     property bool boardCropActive: false
@@ -28,6 +29,7 @@ Item {
     signal focusSearchBar()
     signal closeLightboxRequested()
     signal openLightboxRequested()
+    signal openStackLightboxRequested()
     signal lightboxCall(string fnName)
     signal lightboxToggle(string propName)
     signal boardAction(string actionName)
@@ -101,9 +103,12 @@ Item {
     }
     Shortcut {
         sequence: ShortcutRegistry.seqOpenLightbox
-        enabled: scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen)
+        enabled: (scRoot.baseOk && (scRoot.pageIndex === 0 || scRoot.lightboxOpen))
+            || (scRoot.stackDrawerPreviewOk && !scRoot.editingText && !AppShellController.shortcutRecording)
         onActivated: {
-            if (scRoot.lightboxOpen) {
+            if (scRoot.stackDrawerPreviewOk && !scRoot.lightboxOpen) {
+                scRoot.openStackLightboxRequested()
+            } else if (scRoot.lightboxOpen) {
                 if (scRoot.lightboxIsVideo) scRoot.lightboxCall("toggleVideoPlay")
                 else scRoot.closeLightboxRequested()
             } else {

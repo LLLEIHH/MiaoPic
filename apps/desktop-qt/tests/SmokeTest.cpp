@@ -907,8 +907,9 @@ int main(int argc, char* argv[]) {
                                                 QTimer::singleShot(
                                                     400, smokeWin,
                                                     [smokeWin, qmlShellCtrl, qmlLibraryCtrl,
-                                                     qmlBoardCtrl, assetMenu, listBox, ctxMenu,
-                                                     sendClick, smokePngPath]() {
+                                                     qmlImportCtrl, qmlBoardCtrl, qmlAiMcpCtrl,
+                                                     assetMenu, listBox, ctxMenu, sendClick,
+                                                     smokePngPath]() {
                                                         auto* viewport =
                                                             smokeWin->findChild<QQuickItem*>(
                                                     QStringLiteral("galleryViewport"));
@@ -1386,6 +1387,336 @@ int main(int argc, char* argv[]) {
                                                     QCoreApplication::processEvents();
                                                 }
 
+                                                // 6) 验证堆叠素材窗口：标题文案、非封面图注册、边缘拖拽缩放、选中后空格大图预览与关闭恢复
+                                                bool stackTitleOk = false;
+                                                bool stackMediaRegOk = false;
+                                                bool stackResizeOk = false;
+                                                bool stackSpacePreviewOk = false;
+                                                {
+                                                    const QString stackTmpDir = QDir::cleanPath(
+                                                        QFileInfo(smokePngPath)
+                                                            .dir()
+                                                            .absoluteFilePath(QStringLiteral(
+                                                                "../smoke-stack-tmp")));
+                                                    QDir().mkpath(stackTmpDir);
+                                                    const QString smokeStackPng2 =
+                                                        QDir(stackTmpDir)
+                                                            .filePath(QStringLiteral(
+                                                                "smoke_stack_member2.png"));
+                                                    QImage secondImg(96, 72,
+                                                                     QImage::Format_RGBA8888);
+                                                    secondImg.fill(QColor(48, 126, 214, 255));
+                                                    secondImg.save(smokeStackPng2, "PNG");
+                                                    qmlImportCtrl->importPaths(
+                                                        {smokeStackPng2},
+                                                        QStringLiteral("indexed"));
+                                                    QElapsedTimer imp2Wait;
+                                                    imp2Wait.start();
+                                                    while (qmlLibraryCtrl->currentAssetCount() < 2 &&
+                                                           imp2Wait.elapsed() < 4000) {
+                                                        QCoreApplication::processEvents(
+                                                            QEventLoop::AllEvents, 20);
+                                                    }
+                                                    if (qmlLibraryCtrl->currentAssetCount() >= 2) {
+                                                        QString origId;
+                                                        QString tempId;
+                                                        for (int ci = 0;
+                                                             ci < qmlLibraryCtrl->currentAssetCount();
+                                                             ++ci) {
+                                                            const QVariantMap cm =
+                                                                qmlLibraryCtrl->assetAt(ci);
+                                                            if (cm.value(QStringLiteral("fileName"))
+                                                                    .toString() ==
+                                                                QStringLiteral(
+                                                                    "smoke_stack_member2.png")) {
+                                                                tempId = cm.value(QStringLiteral("id"))
+                                                                             .toString();
+                                                            } else if (origId.isEmpty()) {
+                                                                origId = cm.value(QStringLiteral("id"))
+                                                                             .toString();
+                                                            }
+                                                        }
+                                                        const QString idA = origId;
+                                                        const QString idB = tempId;
+                                                        qmlAiMcpCtrl->createStack({idA, idB},
+                                                                                  QString());
+                                                        QString createdStackId;
+                                                        QElapsedTimer stackWait;
+                                                        stackWait.start();
+                                                        while (createdStackId.isEmpty() &&
+                                                               stackWait.elapsed() < 4000) {
+                                                            QCoreApplication::processEvents(
+                                                                QEventLoop::AllEvents, 20);
+                                                            createdStackId =
+                                                                qmlLibraryCtrl->assetById(idA)
+                                                                    .value(QStringLiteral("stackId"))
+                                                                    .toString();
+                                                        }
+                                                        if (!createdStackId.isEmpty()) {
+                                                            qmlAiMcpCtrl->openStackDrawer(
+                                                                createdStackId);
+                                                            QQuickItem* stackModal = nullptr;
+                                                            QElapsedTimer drawerWait;
+                                                            drawerWait.start();
+                                                            while (drawerWait.elapsed() < 4000) {
+                                                                QCoreApplication::processEvents(
+                                                                    QEventLoop::AllEvents, 20);
+                                                                if (qmlAiMcpCtrl->stackDrawerOpen()) {
+                                                                    stackModal =
+                                                                        smokeWin->findChild<QQuickItem*>(
+                                                                            QStringLiteral(
+                                                                                "stackDrawerModal"));
+                                                                    if (stackModal) break;
+                                                                }
+                                                            }
+                                                            if (stackModal) {
+                                                                const QString modalTitle =
+                                                                    stackModal->property("title")
+                                                                        .toString();
+                                                                stackTitleOk =
+                                                                    modalTitle.startsWith(
+                                                                        QStringLiteral("堆叠素材")) &&
+                                                                    !modalTitle.contains(
+                                                                        QStringLiteral("衍生血缘叠")) &&
+                                                                    !modalTitle.contains(
+                                                                        QStringLiteral("素材叠详情"));
+
+                                                                if (auto* reg = miaopic::MediaRegistry::
+                                                                        globalInstance()) {
+                                                                    miaopic::MediaSourceEntry ea;
+                                                                    miaopic::MediaSourceEntry eb;
+                                                                    stackMediaRegOk =
+                                                                        reg->lookupSource(
+                                                                            QStringLiteral("asset/") +
+                                                                                idA,
+                                                                            &ea) &&
+                                                                        reg->lookupSource(
+                                                                            QStringLiteral("asset/") +
+                                                                                idB,
+                                                                            &eb) &&
+                                                                        !ea.sourcePath.isEmpty() &&
+                                                                        !eb.sourcePath.isEmpty();
+                                                                }
+
+                                                                auto findItemRec = [](auto&& self, QQuickItem* root,
+                                                                                      const QString& name) -> QQuickItem* {
+                                                                    if (!root) return nullptr;
+                                                                    if (root->objectName() == name) return root;
+                                                                    for (QQuickItem* ch : root->childItems()) {
+                                                                        if (auto* hit = self(self, ch, name)) {
+                                                                            return hit;
+                                                                        }
+                                                                    }
+                                                                    return nullptr;
+                                                                };
+                                                                auto* modalCard = findItemRec(
+                                                                    findItemRec, stackModal,
+                                                                    QStringLiteral("modalCardItem"));
+                                                                auto* brEdge = findItemRec(
+                                                                    findItemRec, stackModal,
+                                                                    QStringLiteral(
+                                                                        "modalResizeEdge_br"));
+                                                                qreal w0 = 0, h0 = 0, w1 = 0, h1 = 0,
+                                                                      w2 = 0, h2 = 0;
+                                                                if (modalCard && brEdge) {
+                                                                    // 等待模态开场动效稳定
+                                                                    QElapsedTimer animWait;
+                                                                    animWait.start();
+                                                                    while (animWait.elapsed() < 260) {
+                                                                        QCoreApplication::processEvents(
+                                                                            QEventLoop::AllEvents, 16);
+                                                                    }
+                                                                    const auto* dev =
+                                                                        QPointingDevice::
+                                                                            primaryPointingDevice();
+                                                                    auto dragBr = [&](qreal dx,
+                                                                                      qreal dy) {
+                                                                        const QPointF p0 =
+                                                                            brEdge->mapToScene(QPointF(
+                                                                                brEdge->width() * 0.5,
+                                                                                brEdge->height() *
+                                                                                    0.5));
+                                                                        const QPointF p1(
+                                                                            p0.x() + dx,
+                                                                            p0.y() + dy);
+                                                                        QMouseEvent pressEv(
+                                                                            QEvent::MouseButtonPress,
+                                                                            p0, p0,
+                                                                            smokeWin->mapToGlobal(
+                                                                                p0),
+                                                                            Qt::LeftButton,
+                                                                            Qt::LeftButton,
+                                                                            Qt::NoModifier, dev);
+                                                                        pressEv.setTimestamp(200);
+                                                                        QMouseEvent moveEv(
+                                                                            QEvent::MouseMove, p1,
+                                                                            p1,
+                                                                            smokeWin->mapToGlobal(
+                                                                                p1),
+                                                                            Qt::NoButton,
+                                                                            Qt::LeftButton,
+                                                                            Qt::NoModifier, dev);
+                                                                        moveEv.setTimestamp(220);
+                                                                        QMouseEvent releaseEv(
+                                                                            QEvent::
+                                                                                MouseButtonRelease,
+                                                                            p1, p1,
+                                                                            smokeWin->mapToGlobal(
+                                                                                p1),
+                                                                            Qt::LeftButton,
+                                                                            Qt::NoButton,
+                                                                            Qt::NoModifier, dev);
+                                                                        releaseEv.setTimestamp(240);
+                                                                        QCoreApplication::sendEvent(
+                                                                            smokeWin, &pressEv);
+                                                                        QCoreApplication::sendEvent(
+                                                                            smokeWin, &moveEv);
+                                                                        QCoreApplication::sendEvent(
+                                                                            smokeWin, &releaseEv);
+                                                                        QCoreApplication::
+                                                                            processEvents();
+                                                                    };
+                                                                    w0 = modalCard->width();
+                                                                    h0 = modalCard->height();
+                                                                    // 先向内拖动缩小，再向外拖动放大（兼容小尺寸测试窗口）
+                                                                    dragBr(-120.0, -80.0);
+                                                                    w1 = modalCard->width();
+                                                                    h1 = modalCard->height();
+                                                                    dragBr(80.0, 50.0);
+                                                                    w2 = modalCard->width();
+                                                                    h2 = modalCard->height();
+                                                                    stackResizeOk =
+                                                                        (w1 < w0 - 60.0) &&
+                                                                        (h1 < h0 - 40.0) &&
+                                                                        (w2 > w1 + 40.0) &&
+                                                                        (h2 > h1 + 25.0);
+                                                                }
+
+                                                                QMetaObject::invokeMethod(
+                                                                    stackModal, "selectIndex",
+                                                                    Q_ARG(int, 1));
+                                                                QCoreApplication::processEvents();
+                                                                const QString selAfter =
+                                                                    stackModal
+                                                                        ->property("selectedAssetId")
+                                                                        .toString();
+                                                                const bool kbReady =
+                                                                    stackModal
+                                                                        ->property("keyboardReady")
+                                                                        .toBool();
+                                                                const bool selNonCover =
+                                                                    (selAfter == idB);
+                                                                QTest::keyClick(smokeWin,
+                                                                                Qt::Key_Space);
+                                                                QCoreApplication::processEvents();
+                                                                auto* stackLbItem =
+                                                                    lightboxLoader->property("item")
+                                                                        .value<QObject*>();
+                                                                const bool lbOpenAfterSpace =
+                                                                    lightboxLoader->property("open")
+                                                                        .toBool();
+                                                                const QString lbIdAfterSpace =
+                                                                    lightboxLoader
+                                                                        ->property("currentAssetId")
+                                                                        .toString();
+                                                                const bool openedNonCover =
+                                                                    lbOpenAfterSpace &&
+                                                                    lbIdAfterSpace == idB &&
+                                                                    stackLbItem != nullptr &&
+                                                                    stackLbItem
+                                                                        ->property("customListMode")
+                                                                        .toBool() &&
+                                                                    stackLbItem
+                                                                        ->property("totalCount")
+                                                                        .toInt() == 2 &&
+                                                                    stackModal
+                                                                        ->property(
+                                                                            "pausedForLightbox")
+                                                                        .toBool();
+                                                                bool navToCoverOk = false;
+                                                                bool resumeOk = false;
+                                                                if (openedNonCover && stackLbItem) {
+                                                                    QMetaObject::invokeMethod(
+                                                                        stackLbItem, "prev");
+                                                                    QCoreApplication::processEvents();
+                                                                    navToCoverOk =
+                                                                        lightboxLoader
+                                                                            ->property(
+                                                                                "currentAssetId")
+                                                                            .toString() == idA;
+                                                                    QMetaObject::invokeMethod(
+                                                                        lightboxLoader, "close");
+                                                                    QCoreApplication::processEvents();
+                                                                    resumeOk =
+                                                                        !lightboxLoader
+                                                                             ->property("open")
+                                                                             .toBool() &&
+                                                                        !stackModal
+                                                                             ->property(
+                                                                                 "pausedForLightbox")
+                                                                             .toBool() &&
+                                                                        stackModal
+                                                                            ->property(
+                                                                                "selectedAssetId")
+                                                                            .toString() == idA;
+                                                                }
+                                                                qInfo().noquote()
+                                                                    << QStringLiteral(
+                                                                           "[Smoke Stack] win=%1x%2 "
+                                                                           "card=(%3x%4->%5x%6->%7x%8) "
+                                                                           "kbReady=%9 sel=%10 "
+                                                                           "lbOpen=%11 lbMatch=%12 "
+                                                                           "nav=%13 resume=%14")
+                                                                           .arg(smokeWin->width())
+                                                                           .arg(smokeWin->height())
+                                                                           .arg(w0, 0, 'f', 0)
+                                                                           .arg(h0, 0, 'f', 0)
+                                                                           .arg(w1, 0, 'f', 0)
+                                                                           .arg(h1, 0, 'f', 0)
+                                                                           .arg(w2, 0, 'f', 0)
+                                                                           .arg(h2, 0, 'f', 0)
+                                                                           .arg(kbReady ? 1 : 0)
+                                                                           .arg(selNonCover ? 1 : 0)
+                                                                           .arg(lbOpenAfterSpace ? 1
+                                                                                                 : 0)
+                                                                           .arg(openedNonCover ? 1
+                                                                                               : 0)
+                                                                           .arg(navToCoverOk ? 1
+                                                                                             : 0)
+                                                                           .arg(resumeOk ? 1 : 0);
+                                                                stackSpacePreviewOk =
+                                                                    selNonCover && openedNonCover &&
+                                                                    navToCoverOk && resumeOk;
+                                                            }
+                                                            qmlAiMcpCtrl->dissolveStack(
+                                                                createdStackId);
+                                                            QElapsedTimer disWait;
+                                                            disWait.start();
+                                                            while (qmlAiMcpCtrl->stackDrawerOpen() &&
+                                                                   disWait.elapsed() < 3000) {
+                                                                QCoreApplication::processEvents(
+                                                                    QEventLoop::AllEvents, 20);
+                                                            }
+                                                        }
+                                                        if (!idB.isEmpty()) {
+                                                            if (auto* orgCtrl =
+                                                                    miaopic::OrganizeController::
+                                                                        singletonSlot()) {
+                                                                orgCtrl->removeAssets(
+                                                                    {idB},
+                                                                    QStringLiteral("permanent"));
+                                                                QElapsedTimer rmWait;
+                                                                rmWait.start();
+                                                                while (qmlLibraryCtrl->countAll() > 1 &&
+                                                                       rmWait.elapsed() < 3000) {
+                                                                    QCoreApplication::processEvents(
+                                                                        QEventLoop::AllEvents, 20);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
                                                 const bool lightboxGuardOk = galleryMenuOpened &&
                                                                              lbOpened &&
                                                                              assetMenuBlocked &&
@@ -1397,20 +1728,30 @@ int main(int argc, char* argv[]) {
                                                                              tallActualOk &&
                                                                              tallHiResDecodedOk &&
                                                                              tallCleanupOk &&
-                                                                             inspActionsOk;
+                                                                             inspActionsOk &&
+                                                                             stackTitleOk &&
+                                                                             stackMediaRegOk &&
+                                                                             stackResizeOk &&
+                                                                             stackSpacePreviewOk;
                                                 qInfo().noquote()
                                                     << QStringLiteral(
                                                            "[Smoke Lightbox] galleryMenu=%1 "
                                                            "lbOpen=%2 assetBlocked=%3 "
                                                            "folderBlocked=%4 maxImg=%5 "
-                                                           "hudRestored=%6 maxVid=%7")
+                                                           "hudRestored=%6 maxVid=%7 "
+                                                           "stackTitle=%8 stackReg=%9 "
+                                                           "stackResize=%10 stackSpace=%11")
                                                            .arg(galleryMenuOpened ? 1 : 0)
                                                            .arg(lbOpened ? 1 : 0)
                                                            .arg(assetMenuBlocked ? 1 : 0)
                                                            .arg(folderMenuBlocked ? 1 : 0)
                                                            .arg(lbMaxControlsOk ? 1 : 0)
                                                            .arg(topHudHitRestored ? 1 : 0)
-                                                           .arg(lbVideoMaxOk ? 1 : 0);
+                                                           .arg(lbVideoMaxOk ? 1 : 0)
+                                                           .arg(stackTitleOk ? 1 : 0)
+                                                           .arg(stackMediaRegOk ? 1 : 0)
+                                                           .arg(stackResizeOk ? 1 : 0)
+                                                           .arg(stackSpacePreviewOk ? 1 : 0);
                                                 if (!lightboxGuardOk) {
                                                     QCoreApplication::exit(15);
                                                     return;

@@ -20,6 +20,7 @@ class AppShellController;
 class BoardController;
 class EngineController;
 class LibraryController;
+class MediaRegistry;
 class OrganizeController;
 
 /// MiaoPic v3 内置 AI 模型配置中心 & 混合形态 MCP Server 控制器（QML 单例）。
@@ -121,7 +122,8 @@ public:
 
     void initialize(EngineController* engineCtrl, LibraryController* libraryCtrl,
                     OrganizeController* organizeCtrl, BoardController* boardCtrl,
-                    AppShellController* shellCtrl, const QString& customConfigDir = QString());
+                    AppShellController* shellCtrl, const QString& customConfigDir = QString(),
+                    MediaRegistry* mediaRegistry = nullptr);
 
     void shutdown();
 
@@ -390,6 +392,7 @@ private:
     OrganizeController* m_organize = nullptr;
     BoardController* m_board = nullptr;
     AppShellController* m_shell = nullptr;
+    MediaRegistry* m_mediaRegistry = nullptr;
     SafeEventHandle m_rustEventHandle;
 
     QString m_configDir;
