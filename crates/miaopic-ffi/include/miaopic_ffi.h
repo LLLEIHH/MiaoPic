@@ -165,6 +165,16 @@ typedef struct MiaoFfiLayoutConfig {
 } MiaoFfiLayoutConfig;
 
 /**
+ * 通用零拷贝字节缓冲返回结构（用于 HDR 视频帧离线编码等二进制载荷回传）。
+ */
+typedef struct MiaoFfiBytesResult {
+    struct MiaoFfiResult status;
+    uint8_t *data_ptr;
+    uintptr_t data_len;
+    uintptr_t data_cap;
+} MiaoFfiBytesResult;
+
+/**
  * Lightbox GPU 预览解码结果：
  * - `has_gain_map_dual == false`：`rgba16f_*` 承载线性 `RGBA16F`（`color_space`: `0 = scRGB`, `1 = Linear Display P3`）
  * - `has_gain_map_dual == true`：`base_rgba8_*` + `gainmap_rgba8_*` 承载 UltraHDR 零 CPU 合成双纹理
@@ -1135,6 +1145,24 @@ void miaopic_media_unload_video_runtime(void);
  * 查询当前 Rust 核心视频桥接是否就绪及已加载的动态库路径。
  */
 struct MiaoFfiResult miaopic_media_video_runtime_status(void);
+
+/**
+ * 将线性 scRGB `RGBA16F` 视频帧编码为 UltraHDR JPEG / OpenEXR / SDR PNG 字节流。
+ */
+struct MiaoFfiBytesResult miaopic_media_encode_hdr_frame(const uint16_t *rgba16f_ptr,
+                                                         uintptr_t rgba16f_len,
+                                                         uint32_t width,
+                                                         uint32_t height,
+                                                         float max_nits,
+                                                         const char *format_utf8,
+                                                         uint8_t quality,
+                                                         float exposure_ev,
+                                                         int32_t tone_map_mode);
+
+/**
+ * 释放 `miaopic_media_encode_hdr_frame` 返回的 `MiaoFfiBytesResult` 及其底层字节缓冲区。
+ */
+void miaopic_ffi_bytes_result_free(struct MiaoFfiBytesResult result);
 
 void miaopic_ffi_rgba16f_vec_free(uint16_t *ptr, uintptr_t len, uintptr_t cap);
 

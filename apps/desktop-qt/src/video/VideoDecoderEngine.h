@@ -12,7 +12,8 @@ namespace miaopic {
 
 enum class VideoFrameFormat : uint8_t {
     Nv12 = 0,          // plane0 = Y (R8), plane1 = interleaved UV (RG8)
-    Rgba8Premul = 1    // plane0 = RGBA8888 Premultiplied（带透明通道或特殊格式）
+    Rgba8Premul = 1,   // plane0 = RGBA8888 Premultiplied（带透明通道或特殊格式）
+    P010 = 2           // plane0 = Y (R16 LE, 高 10 位有效), plane1 = interleaved UV (RG16 LE, 高 10 位有效)
 };
 
 struct DecodedVideoFrame {
@@ -29,6 +30,7 @@ struct DecodedVideoFrame {
     int64_t frameIndex = 0;
 
     // Nv12: plane0 = Y (size >= stride0 * height), plane1 = UV (size >= stride1 * (height/2))
+    // P010: plane0 = Y16 (size >= stride0 * height), plane1 = UV16 (size >= stride1 * (height/2))
     // Rgba8Premul: plane0 = RGBA8 (size >= stride0 * height)
     std::vector<uint8_t> plane0;
     uint32_t stride0 = 0;
@@ -108,10 +110,20 @@ public:
     /// 返回当前画面帧的拷贝引用（线程安全，供截图/复制当前帧零等待直取）。
     [[nodiscard]] std::shared_ptr<const DecodedVideoFrame> currentFrame() const;
 
+    /// 返回当前视频流的 HDR 静态元数据快照（线程安全，含 MaxCLL / Mastering Display / 推荐峰值亮度）。
+    [[nodiscard]] MiaoVideoHdrMetadata hdrMetadata() const;
+
     /// 将指定 DecodedVideoFrame 以原始全分辨率转换为非预乘 RGBA8（已应用容器旋正 + 可选用户镜像/旋转）。
     static bool convertFrameToRgba8(const DecodedVideoFrame& frame, bool mirrorX, bool mirrorY,
                                     int userRotationDeg, std::vector<uint8_t>& outRgba,
                                     uint32_t& outW, uint32_t& outH);
+
+    /// 将指定 DecodedVideoFrame 以原始全分辨率转换为线性 Rec.709 (scRGB, 1.0 = 203 nits) RGBA16F
+    /// （支持 P010 / NV12 / RGBA8，已应用容器旋正 + 可选用户镜像/旋转，并输出实测峰值亮度 nits）。
+    static bool convertFrameToRgba16f(const DecodedVideoFrame& frame, bool mirrorX, bool mirrorY,
+                                      int userRotationDeg, std::vector<uint16_t>& outRgba16f,
+                                      uint32_t& outW, uint32_t& outH,
+                                      float* outPeakNits = nullptr);
 
 private:
     struct Impl;

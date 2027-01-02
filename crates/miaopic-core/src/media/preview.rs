@@ -383,8 +383,9 @@ impl Router {
             let (img, probe) = super::video::extract_video_frame_rgba(source, -1, target_edge)?;
             let nat_w = if probe.width > 0 { probe.width } else { img.width };
             let nat_h = if probe.height > 0 { probe.height } else { img.height };
+            let cm = if probe.is_hdr() { "HDR".to_string() } else { "RGB".to_string() };
             return self.finalize_direct(
-                img, nat_w, nat_h, "RGB".to_string(), 8, None, target_edge, true, source_hash, shared_arc, cancel,
+                img, nat_w, nat_h, cm, probe.inferred_bit_depth(), None, target_edge, true, source_hash, shared_arc, cancel,
             );
         }
 

@@ -1136,6 +1136,32 @@ pub(crate) fn probe_header_from_slice(
     }
     let probe_slice = &header[..header.len().min(MAGIC_PROBE_LEN)];
     let fmt = crate::media::format::detect_format(path, probe_slice).ok()?;
+    if fmt == ImageFormat::Video {
+        let probe_opt = crate::media::video::probe_video(path).ok();
+        let (width, height) = probe_opt
+            .as_ref()
+            .filter(|p| p.width > 0 && p.height > 0)
+            .map(|p| (p.width, p.height))
+            .unwrap_or((0, 0));
+        let (color_mode, bit_depth, hdr_type) = match probe_opt.as_ref() {
+            Some(p) => (
+                if p.is_hdr() { "HDR".to_string() } else { "RGB".to_string() },
+                p.inferred_bit_depth(),
+                p.hdr_type_str().to_string(),
+            ),
+            None => ("RGB".to_string(), 8, "none".to_string()),
+        };
+        return Some(MediaMetadata {
+            hash: known_hash.to_string(),
+            format: fmt,
+            width,
+            height,
+            color_mode,
+            bit_depth,
+            hdr_type,
+            icc_profile: None,
+        });
+    }
     let (width, height) = probe_dimensions_lightweight(path, fmt, header).unwrap_or((0, 0));
     let ext = path
         .extension()

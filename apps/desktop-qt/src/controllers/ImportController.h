@@ -73,6 +73,11 @@ public:
     void importVideoFrameImage(const QImage& frameImage, const QString& fileName,
                                const QString& sourceAssetId, qint64 ptsMs, qint64 frameIndex,
                                const QString& targetFolderId = QString());
+    /// 将已编码的视频帧字节流（UltraHDR JPG / OpenEXR / SDR PNG）直接异步入库至目标文件夹并记录 `video_frame` 血缘。
+    void importVideoFrameBytes(QByteArray encodedBytes, const QString& fileName,
+                               const QString& formatLabel, const QString& sourceAssetId,
+                               qint64 ptsMs, qint64 frameIndex,
+                               const QString& targetFolderId = QString());
     Q_INVOKABLE void confirmPendingIndexedImport(const QString& strategy);
     Q_INVOKABLE void cancelPendingIndexedImport();
     Q_INVOKABLE void rescanIndexedLibrary(bool silent = false);

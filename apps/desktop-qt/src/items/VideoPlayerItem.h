@@ -1,8 +1,10 @@
 #pragma once
 
+#include <QByteArray>
 #include <QImage>
 #include <QMetaObject>
 #include <QQuickItem>
+#include <QRectF>
 #include <QString>
 #include <QUrl>
 #include <QtQmlIntegration/qqmlintegration.h>
@@ -16,24 +18,42 @@
 
 namespace miaopic {
 
+class HdrViewportWindow;
+struct Lut3DBuffer;
 class ReusableVideoPlaneTexture;
 
-/// 基于动态加载插件 `miaopic-video-ffmpeg`（`miaopic_video.dll` 纯 C ABI v2 + FFmpeg 8.1 LGPL）的 Qt 6 RHI 视频渲染组件。
+/// 基于动态加载插件 `miaopic-video-ffmpeg`（`miaopic_video.dll` 纯 C ABI v2/v3 + FFmpeg 8.1 LGPL）的 Qt 6 RHI 视频渲染组件。
 ///
 /// - 主程序零链接期依赖 FFmpeg；未安装视频引擎插件时自动进入 `status = "missing_engine"` 并由灯箱提示前往插件商店一键安装；
-/// - 默认采用 NV12（`R8` + `RG8` 双平面原地上传）GPU 直渲，零 CPU YUV->RGB 转换与零纹理抖动；
-/// - 带 Alpha 通道视频自动切换 `RGBA8` 预乘通道，无缝兼容灯箱棋盘格底；
-/// - 原生挂入 `LightboxOverlay.imageFrame`，缩放、平移、翻转、90° 旋转、灰阶、构图线与图钉全部生效；
-/// - 支持运行期插件安装后即时热恢复播放，以及卸载/更新前自动安全断开播放器释放 Windows DLL 句柄。
+/// - SDR 采用 NV12（`R8` + `RG8`）、HDR/10-bit 采用 P010（`R16` + `RG16`）双平面原地 GPU 直渲，零 8-bit 截断；
+/// - 在 HDR 显示器上可自动启用独立线性 scRGB `HdrViewportWindow` 子视口输出真 HDR 峰值亮度与广色域，弹出菜单或旋转时 0ms 无缝回落场景图；
+/// - HDR 截帧默认编码 UltraHDR JPG（ISO 21496-1 Gain Map, quality=95）并直接入库记录血缘，同时支持 OpenEXR 16-bit 与 SDR PNG。
 class VideoPlayerItem : public QQuickItem {
     Q_OBJECT
     QML_ELEMENT
 
     Q_PROPERTY(bool engineAvailable READ engineAvailable NOTIFY engineAvailableChanged)
+    Q_PROPERTY(bool hdrEngineSupported READ hdrEngineSupported NOTIFY engineAvailableChanged)
     Q_PROPERTY(QString sourcePath READ sourcePath WRITE setSourcePath NOTIFY sourceChanged)
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     Q_PROPERTY(bool autoPlay READ autoPlay WRITE setAutoPlay NOTIFY playbackConfigChanged)
     Q_PROPERTY(bool grayscale READ grayscale WRITE setGrayscale NOTIFY renderParamsChanged)
+    Q_PROPERTY(float exposureEv READ exposureEv WRITE setExposureEv NOTIFY renderParamsChanged)
+    Q_PROPERTY(int toneMapMode READ toneMapMode WRITE setToneMapMode NOTIFY renderParamsChanged)
+    Q_PROPERTY(float hdrHeadroom READ hdrHeadroom WRITE setHdrHeadroom NOTIFY renderParamsChanged)
+    Q_PROPERTY(float sdrScale READ sdrScale WRITE setSdrScale NOTIFY renderParamsChanged)
+    Q_PROPERTY(int bgMode READ bgMode WRITE setBgMode NOTIFY renderParamsChanged)
+    Q_PROPERTY(bool mirrorX READ mirrorX WRITE setMirrorX NOTIFY renderParamsChanged)
+    Q_PROPERTY(bool mirrorY READ mirrorY WRITE setMirrorY NOTIFY renderParamsChanged)
+    Q_PROPERTY(bool nativeHdrEnabled READ nativeHdrEnabled WRITE setNativeHdrEnabled NOTIFY viewportStateChanged)
+    Q_PROPERTY(QRectF viewportStageRect READ viewportStageRect WRITE setViewportStageRect NOTIFY viewportStateChanged)
+    Q_PROPERTY(QRectF imageTargetRect READ imageTargetRect WRITE setImageTargetRect NOTIFY viewportStateChanged)
+    Q_PROPERTY(bool nativeHdrWindowActive READ nativeHdrWindowActive NOTIFY viewportStateChanged)
+    Q_PROPERTY(bool isHdrVideo READ isHdrVideo NOTIFY hdrStateChanged)
+    Q_PROPERTY(QString hdrKind READ hdrKind NOTIFY hdrStateChanged)
+    Q_PROPERTY(float maxNits READ maxNits NOTIFY hdrStateChanged)
+    Q_PROPERTY(int bitDepth READ bitDepth NOTIFY hdrStateChanged)
+    Q_PROPERTY(QString colorPrimariesLabel READ colorPrimariesLabel NOTIFY hdrStateChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY stateChanged)
     Q_PROPERTY(bool scrubbing READ scrubbing NOTIFY stateChanged)
     Q_PROPERTY(bool eof READ eof NOTIFY stateChanged)
@@ -60,6 +80,7 @@ public:
     ~VideoPlayerItem() override;
 
     [[nodiscard]] bool engineAvailable() const noexcept { return m_engineAvailable; }
+    [[nodiscard]] bool hdrEngineSupported() const noexcept { return m_hdrEngineSupported; }
 
     [[nodiscard]] QString sourcePath() const { return m_sourcePath; }
     void setSourcePath(const QString& path);
@@ -72,6 +93,43 @@ public:
 
     [[nodiscard]] bool grayscale() const noexcept { return m_grayscale; }
     void setGrayscale(bool grayscale);
+
+    [[nodiscard]] float exposureEv() const noexcept { return m_exposureEv; }
+    void setExposureEv(float ev);
+
+    [[nodiscard]] int toneMapMode() const noexcept { return m_toneMapMode; }
+    void setToneMapMode(int mode);
+
+    [[nodiscard]] float hdrHeadroom() const noexcept { return m_hdrHeadroom; }
+    void setHdrHeadroom(float headroom);
+
+    [[nodiscard]] float sdrScale() const noexcept { return m_sdrScale; }
+    void setSdrScale(float scale);
+
+    [[nodiscard]] int bgMode() const noexcept { return m_bgMode; }
+    void setBgMode(int bgMode);
+
+    [[nodiscard]] bool mirrorX() const noexcept { return m_mirrorX; }
+    void setMirrorX(bool mirrorX);
+
+    [[nodiscard]] bool mirrorY() const noexcept { return m_mirrorY; }
+    void setMirrorY(bool mirrorY);
+
+    [[nodiscard]] bool nativeHdrEnabled() const noexcept { return m_nativeHdrEnabled; }
+    void setNativeHdrEnabled(bool enabled);
+
+    [[nodiscard]] QRectF viewportStageRect() const noexcept { return m_viewportStageRect; }
+    void setViewportStageRect(const QRectF& r);
+
+    [[nodiscard]] QRectF imageTargetRect() const noexcept { return m_imageTargetRect; }
+    void setImageTargetRect(const QRectF& r);
+
+    [[nodiscard]] bool nativeHdrWindowActive() const noexcept { return m_nativeHdrWindowActive; }
+    [[nodiscard]] bool isHdrVideo() const noexcept { return m_isHdrVideo; }
+    [[nodiscard]] QString hdrKind() const { return m_hdrKind; }
+    [[nodiscard]] float maxNits() const noexcept { return m_maxNits; }
+    [[nodiscard]] int bitDepth() const noexcept { return m_bitDepth; }
+    [[nodiscard]] QString colorPrimariesLabel() const { return m_colorPrimariesLabel; }
 
     [[nodiscard]] bool playing() const noexcept { return m_playing; }
     [[nodiscard]] bool scrubbing() const noexcept { return m_scrubbing; }
@@ -119,37 +177,47 @@ public:
     Q_INVOKABLE void stepBackward();
     Q_INVOKABLE void prepareForSwitch();
 
-    /// 生成推荐的截帧文件名：`{视频名}_frame_{HH-MM-SS-mmm}.png`
-    Q_INVOKABLE QString suggestedFrameFileName(const QString& videoFileName) const;
+    /// 生成推荐的截帧文件名：`{视频名}_frame_{HH-MM-SS-mmm}.{jpg|exr|png}`（HDR 视频默认 UltraHDR JPG）
+    Q_INVOKABLE QString suggestedFrameFileName(const QString& videoFileName,
+                                               const QString& format = QStringLiteral("auto")) const;
 
     /// 生成完整的合法本地保存 URL（自动清理非法文件名字符并锚定桌面/上次目录，避免无盘符 URL 指向 C:\ 根目录）。
     Q_INVOKABLE QUrl suggestedFrameSaveUrl(const QString& videoFileName,
-                                           const QUrl& preferredFolderUrl = QUrl()) const;
+                                           const QUrl& preferredFolderUrl = QUrl(),
+                                           const QString& format = QStringLiteral("auto")) const;
 
-    /// Windows 下直接调用原生 IFileSaveDialog（严格分离 SetFolder + SetFileName 并启用 FOS_NOTESTFILECREATE，
-    /// 彻底规避 Qt Quick FileDialog.selectedFile 传全路径触发的“没有权限在此位置中保存文件”误报）；
+    /// Windows 下直接调用原生 IFileSaveDialog（严格分离 SetFolder + SetFileName 并启用 FOS_NOTESTFILECREATE）；
+    /// HDR 视频默认提供 UltraHDR JPG (*.jpg) / OpenEXR 16-bit (*.exr) / SDR PNG (*.png) 三档格式；
     /// 返回 true 表示已由平台原生保存流程接管，false 表示由 QML FileDialog 兜底。
     Q_INVOKABLE bool promptAndSaveCurrentFrame(const QString& videoFileName,
                                                bool mirrorX = false, bool mirrorY = false,
-                                               int userRotationDeg = 0);
+                                               int userRotationDeg = 0,
+                                               const QString& format = QStringLiteral("auto"));
 
-    /// 截取当前帧并直接入库至指定文件夹（记录 `asset_lineage(relation_type = "video_frame")` 血缘）。
+    /// 截取当前帧并直接入库至指定文件夹（HDR 视频默认编码 UltraHDR JPG quality=95，并记录 `asset_lineage(relation_type = "video_frame")` 血缘）。
     Q_INVOKABLE void captureToLibrary(const QString& sourceAssetId, const QString& videoFileName,
                                       const QString& targetFolderId = QString(),
                                       bool mirrorX = false, bool mirrorY = false,
-                                      int userRotationDeg = 0);
+                                      int userRotationDeg = 0,
+                                      const QString& format = QStringLiteral("auto"));
 
-    /// 复制当前全分辨率帧到系统剪贴板。
+    /// 复制当前全分辨率帧（SDR 位图）到系统剪贴板。
     Q_INVOKABLE void copyCurrentFrameToClipboard(bool mirrorX = false, bool mirrorY = false,
                                                  int userRotationDeg = 0);
 
-    /// 将当前全分辨率帧无损另存为 PNG 文件。
+    /// 将当前全分辨率帧另存为文件（支持 UltraHDR JPG / OpenEXR / SDR PNG）。
     Q_INVOKABLE void saveCurrentFrameToFile(const QUrl& fileUrl, bool mirrorX = false,
-                                            bool mirrorY = false, int userRotationDeg = 0);
+                                            bool mirrorY = false, int userRotationDeg = 0,
+                                            const QString& format = QStringLiteral("auto"));
 
     /// 同步获取当前全分辨率帧（供 C++ 单元测试或高级管线使用）。
     [[nodiscard]] QImage grabCurrentFrameImage(bool mirrorX = false, bool mirrorY = false,
                                                int userRotationDeg = 0) const;
+
+    /// 同步获取当前帧编码后的字节流（`"auto"` / `"ultrahdr"` / `"exr"` / `"png"`，供 C++ 回归测试使用）。
+    [[nodiscard]] QByteArray grabEncodedFrameBytes(const QString& format = QStringLiteral("auto"),
+                                                   bool mirrorX = false, bool mirrorY = false,
+                                                   int userRotationDeg = 0) const;
 
 signals:
     void engineAvailableChanged();
@@ -157,11 +225,17 @@ signals:
     void activeChanged();
     void playbackConfigChanged();
     void renderParamsChanged();
+    void hdrStateChanged();
+    void viewportStateChanged();
     void audioChanged();
     void stateChanged();
     void positionChanged();
     void frameReadyChanged();
     void captureCompleted(bool ok, const QString& message);
+    void viewportWheelZoom(double stageX, double stageY, double angleDeltaY);
+    void viewportPanDelta(double dx, double dy);
+    void viewportDoubleClicked();
+    void viewportHovered();
 
 protected:
     void itemChange(ItemChange change, const ItemChangeData& value) override;
@@ -187,13 +261,41 @@ private:
     [[nodiscard]] bool isWindowActivelyShown() const noexcept;
     void handleEngineFrame(std::shared_ptr<const VideoFrameBuffer> frame);
     void handleEngineState(const MiaoVideoStateSnapshot& snap);
+    void updateHdrMetadataFromRuntime(const std::shared_ptr<const VideoFrameBuffer>& frame);
+    void resetHdrMetadata();
+    void refreshCanvasLut();
+    void syncNativeHdrViewport();
+    void destroyNativeViewport(bool emitSignal = true);
     void releaseSceneGraphTexturesAsync();
+    [[nodiscard]] QString resolveEffectiveCaptureFormat(
+        const std::shared_ptr<const VideoFrameBuffer>& frame,
+        const QString& requestedFormat) const;
 
     bool m_engineAvailable = false;
+    bool m_hdrEngineSupported = false;
     QString m_sourcePath;
     bool m_active = false;
     bool m_autoPlay = true;
     bool m_grayscale = false;
+    float m_exposureEv = 0.0f;
+    int m_toneMapMode = 0;
+    float m_hdrHeadroom = 1.0f;
+    float m_sdrScale = 2.5375f;
+    int m_bgMode = 0;
+    bool m_mirrorX = false;
+    bool m_mirrorY = false;
+    bool m_nativeHdrEnabled = false;
+    QRectF m_viewportStageRect;
+    QRectF m_imageTargetRect;
+    bool m_nativeHdrWindowActive = false;
+
+    bool m_isHdrVideo = false;
+    QString m_hdrKind = QStringLiteral("none");
+    float m_maxNits = 1000.0f;
+    int m_bitDepth = 8;
+    QString m_colorPrimariesLabel = QStringLiteral("BT.709");
+    bool m_hdrMetaSyncedForOpen = false;
+
     bool m_playing = false;
     bool m_scrubbing = false;
     bool m_eof = false;
@@ -220,6 +322,12 @@ private:
     std::shared_ptr<LoadedVideoRuntime> m_runtime;
     MiaoVideoPlayer* m_player = nullptr;
     std::unique_ptr<CallbackContext> m_cbCtx;
+
+    std::unique_ptr<HdrViewportWindow> m_hdrViewport;
+    std::shared_ptr<const Lut3DBuffer> m_hdrLutBuffer;
+    uint64_t m_lutGeneration = 0;
+    bool m_hdrLutActive = false;
+    bool m_lutDirty = true;
 
     mutable std::mutex m_frameMu;
     std::shared_ptr<const VideoFrameBuffer> m_latestFrame;

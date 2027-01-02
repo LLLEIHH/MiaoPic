@@ -259,6 +259,9 @@ pub(crate) fn generate_bucket_thumb_core(
             let (img, probe) = super::video::extract_video_frame_rgba(source, -1, bucket.max(768))?;
             let nat_w = if probe.width > 0 { probe.width } else { img.width };
             let nat_h = if probe.height > 0 { probe.height } else { img.height };
+            let video_bit_depth = probe.inferred_bit_depth();
+            let video_color_mode = if probe.is_hdr() { "HDR".to_string() } else { "RGB".to_string() };
+            let video_hdr_type = probe.hdr_type_str().to_string();
             let mut outcome = persist_decoded_to_bucket(
                 fmt,
                 source,
@@ -267,10 +270,10 @@ pub(crate) fn generate_bucket_thumb_core(
                 img,
                 nat_w,
                 nat_h,
-                8,
-                "RGB".to_string(),
+                video_bit_depth,
+                video_color_mode,
                 None,
-                "none".to_string(),
+                video_hdr_type,
                 None,
                 cache,
                 source_hash.clone(),
@@ -782,7 +785,8 @@ pub(crate) fn generate_lod_pixels(
             let (img, probe) = super::video::extract_video_frame_rgba(source, -1, safe_lod)?;
             let nw = if probe.width > 0 { probe.width } else { img.width };
             let nh = if probe.height > 0 { probe.height } else { img.height };
-            (source_hash, img, nw, nh, "RGB".to_string(), 8, None)
+            let cm = if probe.is_hdr() { "HDR".to_string() } else { "RGB".to_string() };
+            (source_hash, img, nw, nh, cm, probe.inferred_bit_depth(), None)
         }
         None => {
             if super::l3_host::has_decode_codec(&ext) {

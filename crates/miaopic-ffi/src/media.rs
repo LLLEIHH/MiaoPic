@@ -352,6 +352,118 @@ pub extern "C" fn miaopic_media_video_runtime_status() -> MiaoFfiResult {
     })
 }
 
+/// 通用零拷贝字节缓冲返回结构（用于 HDR 视频帧离线编码等二进制载荷回传）。
+#[repr(C)]
+pub struct MiaoFfiBytesResult {
+    pub status: MiaoFfiResult,
+    pub data_ptr: *mut u8,
+    pub data_len: usize,
+    pub data_cap: usize,
+}
+
+impl MiaoFfiBytesResult {
+    pub(crate) fn from_error(status: MiaoFfiResult) -> Self {
+        Self {
+            status,
+            data_ptr: ptr::null_mut(),
+            data_len: 0,
+            data_cap: 0,
+        }
+    }
+
+    pub(crate) fn from_bytes(buf: Vec<u8>) -> Self {
+        if buf.is_empty() {
+            return Self::from_error(MiaoFfiResult::ok());
+        }
+        let (data_ptr, data_len, data_cap) = into_raw_vec_u8(buf);
+        Self {
+            status: MiaoFfiResult::ok(),
+            data_ptr,
+            data_len,
+            data_cap,
+        }
+    }
+}
+
+/// 将线性 scRGB `RGBA16F` 视频帧编码为 UltraHDR JPEG / OpenEXR / SDR PNG 字节流。
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn miaopic_media_encode_hdr_frame(
+    rgba16f_ptr: *const u16,
+    rgba16f_len: usize,
+    width: u32,
+    height: u32,
+    max_nits: f32,
+    format_utf8: *const c_char,
+    quality: u8,
+    exposure_ev: f32,
+    tone_map_mode: i32,
+) -> MiaoFfiBytesResult {
+    let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rgba16f_ptr.is_null() || rgba16f_len == 0 {
+            return MiaoFfiBytesResult::from_error(MiaoFfiResult::err(
+                MiaoFfiErrorCode::InvalidArgs,
+                "rgba16f_ptr 不能为空且长度必须大于 0",
+            ));
+        }
+        if width == 0 || height == 0 {
+            return MiaoFfiBytesResult::from_error(MiaoFfiResult::err(
+                MiaoFfiErrorCode::InvalidArgs,
+                "width 与 height 必须大于 0",
+            ));
+        }
+        let fmt_str = if format_utf8.is_null() {
+            "ultrahdr"
+        } else {
+            match CStr::from_ptr(format_utf8).to_str() {
+                Ok(s) => s,
+                Err(_) => {
+                    return MiaoFfiBytesResult::from_error(MiaoFfiResult::err(
+                        MiaoFfiErrorCode::InvalidArgs,
+                        "format_utf8 不是合法 UTF-8",
+                    ));
+                }
+            }
+        };
+        let format = miaopic_core::media::hdr::frame_encode::HdrFrameEncodeFormat::parse(fmt_str);
+        let slice = std::slice::from_raw_parts(rgba16f_ptr, rgba16f_len);
+        match miaopic_core::media::hdr::frame_encode::encode_hdr_frame_bytes(
+            slice,
+            width,
+            height,
+            max_nits,
+            format,
+            quality,
+            exposure_ev,
+            tone_map_mode,
+        ) {
+            Ok(bytes) => MiaoFfiBytesResult::from_bytes(bytes),
+            Err(err) => MiaoFfiBytesResult::from_error(MiaoFfiResult::from_core_error(&err)),
+        }
+    }));
+    inner.unwrap_or_else(|payload| {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "Rust HDR 帧编码发生未知 panic".to_string());
+        MiaoFfiBytesResult::from_error(MiaoFfiResult::err(
+            MiaoFfiErrorCode::Unknown,
+            format!("panic: {detail}"),
+        ))
+    })
+}
+
+/// 释放 `miaopic_media_encode_hdr_frame` 返回的 `MiaoFfiBytesResult` 及其底层字节缓冲区。
+#[no_mangle]
+pub unsafe extern "C" fn miaopic_ffi_bytes_result_free(result: MiaoFfiBytesResult) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        free_ffi_result(result.status);
+        let cap = if result.data_cap > 0 { result.data_cap } else { result.data_len };
+        free_rgba_vec_buffer(result.data_ptr, result.data_len, cap);
+    }));
+}
+
 #[cfg(test)]
 #[path = "media_tests.rs"]
 mod tests;

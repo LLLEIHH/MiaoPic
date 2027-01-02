@@ -381,10 +381,17 @@ fn compute_refresh_updates(
         let hdr_meta = format::detect_format(abs, &probe_buf)
             .ok()
             .and_then(|fmt| hdr::probe_hdr_metadata(fmt, &ext, &probe_buf));
-        let hdr_type = match &hdr_meta {
-            Some(hm) => hm.kind.as_db_str(),
-            None if px.color_mode == "HDR" => "pq",
-            None => "none",
+        let hdr_type = if format::is_video_ext(&ext) {
+            crate::media::video::probe_video(abs)
+                .ok()
+                .map(|p| p.hdr_type_str())
+                .unwrap_or_else(|| if px.color_mode == "HDR" { "pq" } else { "none" })
+        } else {
+            match &hdr_meta {
+                Some(hm) => hm.kind.as_db_str(),
+                None if px.color_mode == "HDR" => "pq",
+                None => "none",
+            }
         };
         let icc_profile = hdr_meta
             .map(|hm| hm.profile_label.trim().to_string())

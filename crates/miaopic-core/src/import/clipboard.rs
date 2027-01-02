@@ -118,7 +118,7 @@ pub fn attach_existing_asset_to_folder(
     Ok(())
 }
 
-/// 在任何 DB 锁外解码剪贴板位图并单遍计算 BLAKE3、主色调与 64-bit dHash。
+/// 在任何 DB 锁外解码剪贴板/视频帧字节流（支持 PNG / UltraHDR JPEG / OpenEXR 等）并单遍计算 BLAKE3、主色调与 64-bit dHash。
 pub fn prepare_clipboard_media(
     bytes: &[u8],
     file_name: Option<&str>,
@@ -127,18 +127,37 @@ pub fn prepare_clipboard_media(
         return Err(MiaoError::InvalidArgs("剪贴板图像字节不能为空".into()));
     }
     let now_ms = crate::db::migrate::now_ms();
-    let final_name = file_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("clipboard-{now_ms}.png"));
+    let requested_name = file_name.map(str::trim).filter(|s| !s.is_empty());
+    let probe_path = requested_name.map(PathBuf::from).unwrap_or_default();
     let hash = content_hash(bytes);
-    let analysis = Router::analyze_for_import(&PathBuf::from(&final_name), bytes, Some(hash.clone()))?;
-    let orig_ext = Path::new(&final_name)
-        .extension()
+    let analysis = Router::analyze_for_import(&probe_path, bytes, Some(hash.clone()))?;
+    let orig_ext = requested_name
+        .and_then(|n| Path::new(n).extension())
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let resolved_ext = super::bundle::stored_ext(analysis.meta.format, orig_ext);
+    let final_name = match requested_name {
+        Some(raw) => {
+            if orig_ext.is_empty() {
+                let stem = raw.trim_end_matches('.');
+                if stem.is_empty() {
+                    format!("clipboard-{now_ms}.{resolved_ext}")
+                } else {
+                    format!("{stem}.{resolved_ext}")
+                }
+            } else if crate::media::format::format_from_ext(orig_ext) != Some(analysis.meta.format) {
+                let stem = Path::new(raw)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("clipboard");
+                format!("{stem}.{resolved_ext}")
+            } else {
+                raw.to_string()
+            }
+        }
+        None => format!("clipboard-{now_ms}.{resolved_ext}"),
+    };
     Ok(PreparedClipboardMedia { final_name, resolved_ext, hash, analysis, now_ms })
 }
 
@@ -422,5 +441,155 @@ mod tests {
         let second = import_clipboard_bytes(db.conn(), &root.id, tmp.path(), &png, Some("clip2.png"), None).unwrap();
         assert!(!second.duplicate);
         assert_ne!(second.asset_id, first.asset_id);
+    }
+
+    #[test]
+    fn video_frame_import_preserves_ultrahdr_jpg_openexr_and_sdr_png_without_reencoding() {
+        use crate::db::asset_detail::asset_detail;
+        use crate::media::hdr::frame_encode::{encode_hdr_frame_bytes, HdrFrameEncodeFormat};
+        use half::f16;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut db = Db::open(tmp.path().join("hdr_frames.db"), OpenMode::ReadWrite).unwrap();
+        crate::db::migrate::migrate(db.conn_mut()).unwrap();
+        let root = roots::create(
+            db.conn(),
+            NewLibraryRoot {
+                name: "托管库",
+                root_path: &tmp.path().to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: RootMode::Managed,
+            },
+        )
+        .unwrap();
+
+        // 插入父视频素材以验证 video_frame 血缘记录
+        db.conn()
+            .execute(
+                "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                     natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                                     hdr_type, media_kind, duration_ms, rating, note, source_url,
+                                     is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
+                 VALUES ('parent_vid', ?1, 'videos/src.mp4', 'src.mp4', 'mp4', 4096, 'vidhash',
+                         3840, 2160, 1.777, 'HDR', 10, 'pq', 'video', 12000, 0, '', '', 0, 0, 1, 1, 1, '')",
+                params![&root.id],
+            )
+            .unwrap();
+
+        let (w, h) = (32u32, 24u32);
+        let mid = f16::from_f32(0.5).to_bits();
+        let peak = f16::from_f32(4.0).to_bits();
+        let one = f16::from_f32(1.0).to_bits();
+        let mut rgba16f = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let v = if x < w / 2 { mid } else { peak };
+                rgba16f.extend_from_slice(&[v, v, v, one]);
+            }
+        }
+
+        // 1) UltraHDR JPEG（即使 file_name 为 None 或误带 .png 后缀也须识别为 .jpg 且保留字节原样）
+        let uhdr_bytes = encode_hdr_frame_bytes(
+            &rgba16f,
+            w,
+            h,
+            1000.0,
+            HdrFrameEncodeFormat::UltraHdrJpeg,
+            95,
+            0.0,
+            0,
+        )
+        .unwrap();
+        let uhdr_out = import_clipboard_bytes(
+            db.conn(),
+            &root.id,
+            tmp.path(),
+            &uhdr_bytes,
+            Some("frame_001.png"),
+            None,
+        )
+        .unwrap();
+        assert!(!uhdr_out.duplicate);
+        assert_eq!(uhdr_out.file_name, "frame_001.jpg");
+        crate::db::lineage::upsert_lineage(
+            db.conn(),
+            &uhdr_out.asset_id,
+            "parent_vid",
+            "video_frame",
+            "miaopic_video",
+            "",
+            "",
+            "",
+            &serde_json::json!({"ptsMs": 1500, "frameIndex": 45}),
+        )
+        .unwrap();
+
+        let uhdr_detail = asset_detail(db.conn(), &uhdr_out.asset_id).unwrap().unwrap();
+        assert_eq!(uhdr_detail.ext, "jpg");
+        assert_eq!(uhdr_detail.hdr_type, "gain_map");
+        assert!(uhdr_detail.is_hdr);
+        assert_eq!(uhdr_detail.bit_depth, 10);
+        assert_eq!(std::fs::read(&uhdr_detail.abs_path).unwrap(), uhdr_bytes);
+
+        let parents = crate::db::lineage::list_parents(db.conn(), &uhdr_out.asset_id).unwrap();
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].parent_asset_id, "parent_vid");
+        assert_eq!(parents[0].relation_type, "video_frame");
+
+        // 2) OpenEXR（file_name 为 None 时自动推导出 .exr）
+        let exr_bytes = encode_hdr_frame_bytes(
+            &rgba16f,
+            w,
+            h,
+            1000.0,
+            HdrFrameEncodeFormat::OpenExr,
+            95,
+            0.0,
+            0,
+        )
+        .unwrap();
+        let exr_out = import_clipboard_bytes(
+            db.conn(),
+            &root.id,
+            tmp.path(),
+            &exr_bytes,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(exr_out.file_name.ends_with(".exr"), "file_name={}", exr_out.file_name);
+        let exr_detail = asset_detail(db.conn(), &exr_out.asset_id).unwrap().unwrap();
+        assert_eq!(exr_detail.ext, "exr");
+        assert_eq!(exr_detail.hdr_type, "scene_linear");
+        assert!(exr_detail.is_hdr);
+        assert_eq!(exr_detail.bit_depth, 16);
+        assert_eq!(std::fs::read(&exr_detail.abs_path).unwrap(), exr_bytes);
+
+        // 3) SDR PNG
+        let png_bytes = encode_hdr_frame_bytes(
+            &rgba16f,
+            w,
+            h,
+            1000.0,
+            HdrFrameEncodeFormat::SdrPng,
+            95,
+            0.0,
+            0,
+        )
+        .unwrap();
+        let png_out = import_clipboard_bytes(
+            db.conn(),
+            &root.id,
+            tmp.path(),
+            &png_bytes,
+            Some("frame_sdr.png"),
+            None,
+        )
+        .unwrap();
+        let png_detail = asset_detail(db.conn(), &png_out.asset_id).unwrap().unwrap();
+        assert_eq!(png_detail.ext, "png");
+        assert_eq!(png_detail.hdr_type, "none");
+        assert!(!png_detail.is_hdr);
+        assert_eq!(png_detail.bit_depth, 8);
     }
 }

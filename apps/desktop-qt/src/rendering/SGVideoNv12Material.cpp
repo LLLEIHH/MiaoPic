@@ -1,23 +1,36 @@
 #include "rendering/SGVideoNv12Material.h"
 
+#include <algorithm>
+#include <cmath>
+
+#include "rendering/HdrUniformMath.h"
+
 namespace miaopic {
 
 namespace {
 
 struct alignas(16) VideoNv12UniformBlock {
-    float matrix[16];     // offset 0  (64B)
-    float opacity;        // offset 64 (4B)
-    float grayscale;      // offset 68 (4B)
-    float colorMatrix;    // offset 72 (4B)
-    float fullRange;      // offset 76 (4B)
-    float hdrTransfer;    // offset 80 (4B)
-    float colorPrimaries; // offset 84 (4B)
-    float pad0;           // offset 88 (4B)
-    float pad1;           // offset 92 (4B) -> total 96B
+    float matrix[16];     // offset 0   (64B)
+    float opacity;        // offset 64  (4B)
+    float grayscale;      // offset 68  (4B)
+    float colorMatrix;    // offset 72  (4B)
+    float fullRange;      // offset 76  (4B)
+    float hdrTransfer;    // offset 80  (4B)
+    float colorPrimaries; // offset 84  (4B)
+    float isP010;         // offset 88  (4B)
+    float exposureEv;     // offset 92  (4B)
+    float toneMapMode;    // offset 96  (4B)
+    float maxNits;        // offset 100 (4B)
+    float btMaxLumPq;     // offset 104 (4B)
+    float btMaxLumNorm;   // offset 108 (4B)
+    float btKs;           // offset 112 (4B)
+    float pad0;           // offset 116 (4B)
+    float pad1;           // offset 120 (4B)
+    float pad2;           // offset 124 (4B) -> total 128B
 };
 
-static_assert(sizeof(VideoNv12UniformBlock) == 96,
-              "VideoNv12UniformBlock 必须严格对齐 96 字节 std140");
+static_assert(sizeof(VideoNv12UniformBlock) == 128,
+              "VideoNv12UniformBlock 必须严格对齐 128 字节 std140");
 
 class SGVideoNv12Shader final : public sg::SGShaderBase {
 public:
@@ -38,14 +51,29 @@ public:
             oldMat->colorMatrix() != mat->colorMatrix() ||
             oldMat->fullRange() != mat->fullRange() ||
             oldMat->hdrTransfer() != mat->hdrTransfer() ||
-            oldMat->colorPrimaries() != mat->colorPrimaries()) {
+            oldMat->colorPrimaries() != mat->colorPrimaries() ||
+            oldMat->isP010() != mat->isP010() ||
+            oldMat->exposureEv() != mat->exposureEv() ||
+            oldMat->toneMapMode() != mat->toneMapMode() ||
+            oldMat->maxNits() != mat->maxNits()) {
             ubo->grayscale = mat->grayscale() ? 1.0f : 0.0f;
             ubo->colorMatrix = static_cast<float>(mat->colorMatrix());
             ubo->fullRange = mat->fullRange() ? 1.0f : 0.0f;
             ubo->hdrTransfer = static_cast<float>(mat->hdrTransfer());
             ubo->colorPrimaries = static_cast<float>(mat->colorPrimaries());
+            ubo->isP010 = mat->isP010() ? 1.0f : 0.0f;
+            ubo->exposureEv = mat->exposureEv();
+            ubo->toneMapMode = static_cast<float>(mat->toneMapMode());
+            const float peakNits = std::clamp(mat->maxNits(), kSdrRefWhiteNits + 1.0f, kPqMaxNits);
+            ubo->maxNits = peakNits;
+            const float maxLumPq = std::max(nitsToPqCpu(peakNits), 1e-5f);
+            const float maxLumNorm = std::clamp(nitsToPqCpu(kSdrRefWhiteNits) / maxLumPq, 0.0f, 1.0f);
+            ubo->btMaxLumPq = maxLumPq;
+            ubo->btMaxLumNorm = maxLumNorm;
+            ubo->btKs = std::clamp(1.5f * maxLumNorm - 0.5f, 0.0f, maxLumNorm);
             ubo->pad0 = 0.0f;
             ubo->pad1 = 0.0f;
+            ubo->pad2 = 0.0f;
             changed = true;
         }
         return changed;
@@ -81,7 +109,11 @@ int SGVideoNv12Material::compare(const QSGMaterial* other) const {
                             sg::compareKey(m_colorMatrix, o->m_colorMatrix),
                             sg::compareKey(m_fullRange, o->m_fullRange),
                             sg::compareKey(m_hdrTransfer, o->m_hdrTransfer),
-                            sg::compareKey(m_colorPrimaries, o->m_colorPrimaries));
+                            sg::compareKey(m_colorPrimaries, o->m_colorPrimaries),
+                            sg::compareKey(m_isP010, o->m_isP010),
+                            sg::compareKey(m_exposureEv, o->m_exposureEv),
+                            sg::compareKey(m_toneMapMode, o->m_toneMapMode),
+                            sg::compareKey(m_maxNits, o->m_maxNits));
 }
 
 }  // namespace miaopic

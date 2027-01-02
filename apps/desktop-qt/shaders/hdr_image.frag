@@ -20,9 +20,9 @@ layout(std140, binding = 0) uniform buf {
     vec4 solidColor;
     int inputColorSpace; // 0=scRGB (Linear Rec.709), 1=Linear Display P3
     int lutEnabled;      // 0=旁路, 1=启用 33^3 屏幕校准/软打样 3D LUT
-    int inputMode;       // 0=RGBA16F 线性主纹理, 1=UltraHDR 双纹理 (RGBA8 SDR Base + RGBA8 GainMap)
+    int inputMode;       // 0=RGBA16F 线性主纹理, 1=UltraHDR 双纹理, 2=视频双平面 YUV (P010/NV12)
     int basePrimaries;   // 0=Rec.709/sRGB, 1=Display P3, 2=BT.2020
-    vec4 gainMapMin;     // xyz = min log2 gain, w = hdrCapacityMin (log2)
+    vec4 gainMapMin;     // inputMode==1: xyz=min log2 gain, w=hdrCapacityMin; inputMode==2: (colorMatrix, fullRange, isP010, hdrTransfer)
     vec4 gainMapMax;     // xyz = max log2 gain, w = hdrCapacityMax (log2)
     vec4 gainMapGamma;   // xyz = gamma
     vec4 gainMapOffsetSdr;
@@ -70,6 +70,18 @@ float pqToScrgb(float v) {
     float num = max(vp - PQ_C1, 0.0);
     float den = max(PQ_C2 - PQ_C3 * vp, 1e-7);
     return pow(num / den, 1.0 / PQ_M1) * (PQ_MAX_NITS / SDR_REF_WHITE_NITS);
+}
+
+vec3 hlgToScrgb(vec3 e, vec3 lumaWeights) {
+    const float a = 0.17883277;
+    const float b = 0.28466892;
+    const float c = 0.55991073;
+    vec3 clamped = clamp(e, 0.0, 1.0);
+    vec3 lo = (clamped * clamped) / 3.0;
+    vec3 hi = (exp((clamped - vec3(c)) / a) + vec3(b)) / 12.0;
+    vec3 sceneLin = mix(lo, hi, step(vec3(0.5), clamped));
+    float ys = max(dot(sceneLin, lumaWeights), 1e-6);
+    return sceneLin * pow(ys, 0.2) * (1000.0 / SDR_REF_WHITE_NITS);
 }
 
 float bt2390Hermite(float e1Norm) {
@@ -207,6 +219,74 @@ void main() {
             composed = max((baseLin + gainMapOffsetSdr.xyz) * exp2(logBoost) - gainMapOffsetHdr.xyz, vec3(0.0));
         }
         rawRgb = composed * exp2(exposureEv);
+        if (basePrimaries == 1) {
+            rgb709 = P3_TO_REC709 * rawRgb;
+            preserveP3Direct = true;
+        } else if (basePrimaries == 2) {
+            rgb709 = BT2020_TO_REC709 * rawRgb;
+            preserveP3Direct = false;
+        } else {
+            rgb709 = rawRgb;
+            preserveP3Direct = false;
+        }
+    } else if (inputMode == 2) {
+        // 视频双平面 YUV（binding 1 = texY R16/R8，binding 3 = texUV RG16/RG8）直通线性 scRGB HDR 管线
+        alpha = qt_Opacity;
+        float yRaw = texel.r;
+        vec2 uvRaw = texture(gainmapTex, vTexCoord).rg;
+        float colorMatrix = gainMapMin.x;
+        float fullRange = gainMapMin.y;
+        float isP010 = gainMapMin.z;
+        float hdrTransfer = gainMapMin.w;
+
+        float y;
+        vec2 uv;
+        if (isP010 > 0.5) {
+            if (fullRange > 0.5) {
+                y = yRaw * (65535.0 / 65472.0);
+                uv = (uvRaw - vec2(32768.0 / 65535.0)) * (65535.0 / 65472.0);
+            } else {
+                y = (yRaw - 4096.0 / 65535.0) * (65535.0 / 56064.0);
+                uv = (uvRaw - vec2(32768.0 / 65535.0)) * (65535.0 / 57344.0);
+            }
+        } else {
+            if (fullRange > 0.5) {
+                y = yRaw;
+                uv = uvRaw - vec2(128.0 / 255.0);
+            } else {
+                y = (yRaw - 16.0 / 255.0) * (255.0 / 219.0);
+                uv = (uvRaw - vec2(128.0 / 255.0)) * (255.0 / 224.0);
+            }
+        }
+
+        vec3 rgb;
+        if (colorMatrix > 1.5) {
+            rgb.r = y + 1.4746 * uv.y;
+            rgb.g = y - 0.164553 * uv.x - 0.571353 * uv.y;
+            rgb.b = y + 1.8814 * uv.x;
+        } else if (colorMatrix > 0.5) {
+            rgb.r = y + 1.4020 * uv.y;
+            rgb.g = y - 0.344136 * uv.x - 0.714136 * uv.y;
+            rgb.b = y + 1.7720 * uv.x;
+        } else {
+            rgb.r = y + 1.5748 * uv.y;
+            rgb.g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+            rgb.b = y + 1.8556 * uv.x;
+        }
+        rgb = clamp(rgb, 0.0, 1.0);
+
+        vec3 lin;
+        if (hdrTransfer > 1.5) {
+            vec3 lumaW = (basePrimaries == 2) ? vec3(0.2627, 0.6780, 0.0593)
+                                              : vec3(0.2126, 0.7152, 0.0722);
+            lin = hlgToScrgb(rgb, lumaW);
+        } else if (hdrTransfer > 0.5) {
+            lin = vec3(pqToScrgb(rgb.r), pqToScrgb(rgb.g), pqToScrgb(rgb.b));
+        } else {
+            lin = srgbToLinear(rgb);
+        }
+
+        rawRgb = lin * exp2(exposureEv);
         if (basePrimaries == 1) {
             rgb709 = P3_TO_REC709 * rawRgb;
             preserveP3Direct = true;

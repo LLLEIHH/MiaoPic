@@ -42,6 +42,18 @@ public:
     void setColorPrimaries(uint8_t primaries) noexcept { m_colorPrimaries = primaries; }
     [[nodiscard]] uint8_t colorPrimaries() const noexcept { return m_colorPrimaries; }
 
+    void setIsP010(bool isP010) noexcept { m_isP010 = isP010; }
+    [[nodiscard]] bool isP010() const noexcept { return m_isP010; }
+
+    void setExposureEv(float exposureEv) noexcept { m_exposureEv = exposureEv; }
+    [[nodiscard]] float exposureEv() const noexcept { return m_exposureEv; }
+
+    void setToneMapMode(int toneMapMode) noexcept { m_toneMapMode = toneMapMode; }
+    [[nodiscard]] int toneMapMode() const noexcept { return m_toneMapMode; }
+
+    void setMaxNits(float maxNits) noexcept { m_maxNits = maxNits; }
+    [[nodiscard]] float maxNits() const noexcept { return m_maxNits; }
+
 private:
     QSGTexture* m_texY = nullptr;
     QSGTexture* m_texUV = nullptr;
@@ -50,6 +62,10 @@ private:
     bool m_fullRange = false;
     uint8_t m_hdrTransfer = 0;
     uint8_t m_colorPrimaries = 0;
+    bool m_isP010 = false;
+    float m_exposureEv = 0.0f;
+    int m_toneMapMode = 0;
+    float m_maxNits = 1000.0f;
 };
 
 /// 支持容器 0°/90°/180°/270° 零拷贝 UV 旋正的 NV12 视频四边形节点。
@@ -107,19 +123,28 @@ public:
 
     void syncMaterial(QSGTexture* texY, QSGTexture* texUV, bool grayscale, uint8_t colorMatrix,
                       bool fullRange, uint8_t hdrTransfer = 0, uint8_t colorPrimaries = 0,
-                      bool forceDirty = false) {
+                      bool forceDirty = false, bool isP010 = false, float exposureEv = 0.0f,
+                      int toneMapMode = 0, float maxNits = 1000.0f) {
         const bool changed = forceDirty || m_material.texY() != texY ||
                              m_material.texUV() != texUV || m_material.grayscale() != grayscale ||
                              m_material.colorMatrix() != colorMatrix ||
                              m_material.fullRange() != fullRange ||
                              m_material.hdrTransfer() != hdrTransfer ||
-                             m_material.colorPrimaries() != colorPrimaries;
+                             m_material.colorPrimaries() != colorPrimaries ||
+                             m_material.isP010() != isP010 ||
+                             m_material.exposureEv() != exposureEv ||
+                             m_material.toneMapMode() != toneMapMode ||
+                             m_material.maxNits() != maxNits;
         m_material.setTextures(texY, texUV);
         m_material.setGrayscale(grayscale);
         m_material.setColorMatrix(colorMatrix);
         m_material.setFullRange(fullRange);
         m_material.setHdrTransfer(hdrTransfer);
         m_material.setColorPrimaries(colorPrimaries);
+        m_material.setIsP010(isP010);
+        m_material.setExposureEv(exposureEv);
+        m_material.setToneMapMode(toneMapMode);
+        m_material.setMaxNits(maxNits);
         if (changed) markDirty(QSGNode::DirtyMaterial);
     }
 

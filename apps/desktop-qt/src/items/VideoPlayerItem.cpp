@@ -2,12 +2,14 @@
 
 #include <QClipboard>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QMetaObject>
 #include <QPoint>
 #include <QPointer>
 #include <QQuickWindow>
+#include <QSaveFile>
 #include <QSGSimpleTextureNode>
 #include <QSGTexture>
 #include <QStandardPaths>
@@ -29,9 +31,14 @@
 #include <vector>
 
 #include "controllers/AppShellController.h"
+#include "controllers/ColorController.h"
 #include "controllers/ControllerCommon.h"
 #include "controllers/ImportController.h"
 #include "controllers/TransferController.h"
+#include "miaopic_ffi.h"
+#include "platform/HdrDisplayMonitor.h"
+#include "providers/MediaRegistry.h"
+#include "rendering/HdrViewportWindow.h"
 #include "rendering/SGGrayscaleTextureMaterial.h"
 #include "rendering/SGVideoNv12Material.h"
 
@@ -45,6 +52,137 @@ qint64 nextVideoTexKey() noexcept {
 }
 
 constexpr std::array<double, 8> kSpeedPresets = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0};
+
+QRectF fitAspectRect(const QRectF& box, const QSize& imgSize) {
+    if (imgSize.width() <= 0 || imgSize.height() <= 0 || box.width() <= 0.0 || box.height() <= 0.0) {
+        return box;
+    }
+    const double imgAspect =
+        static_cast<double>(imgSize.width()) / static_cast<double>(imgSize.height());
+    const double boxAspect = box.width() / box.height();
+    const double drawW = (boxAspect > imgAspect) ? (box.height() * imgAspect) : box.width();
+    const double drawH = (boxAspect > imgAspect) ? box.height() : (box.width() / imgAspect);
+    return {box.x() + (box.width() - drawW) * 0.5, box.y() + (box.height() - drawH) * 0.5, drawW,
+            drawH};
+}
+
+QString hdrTransferToKind(uint8_t transfer) {
+    if (transfer == 1) return QStringLiteral("pq");
+    if (transfer == 2) return QStringLiteral("hlg");
+    return QStringLiteral("none");
+}
+
+int hdrKindToInt(const QString& kind) noexcept {
+    if (kind == QStringLiteral("pq")) return 2;
+    if (kind == QStringLiteral("hlg")) return 3;
+    return 0;
+}
+
+QString primariesToLabel(uint8_t primaries) {
+    if (primaries == 1) return QStringLiteral("BT.2020");
+    if (primaries == 2) return QStringLiteral("Display P3");
+    return QStringLiteral("BT.709");
+}
+
+QString captureFormatDisplayLabel(const QString& fmt) {
+    if (fmt == QStringLiteral("ultrahdr")) return QStringLiteral("UltraHDR JPG");
+    if (fmt == QStringLiteral("exr")) return QStringLiteral("OpenEXR HDR");
+    return QStringLiteral("PNG");
+}
+
+QString captureFormatExtension(const QString& fmt) {
+    if (fmt == QStringLiteral("ultrahdr")) return QStringLiteral("jpg");
+    if (fmt == QStringLiteral("exr")) return QStringLiteral("exr");
+    return QStringLiteral("png");
+}
+
+QString inferFormatFromPath(const QString& localPath, const QString& fallbackFmt) {
+    const QString ext = QFileInfo(localPath).suffix().toLower();
+    if (ext == QStringLiteral("exr")) return QStringLiteral("exr");
+    if (ext == QStringLiteral("jpg") || ext == QStringLiteral("jpeg")) {
+        return QStringLiteral("ultrahdr");
+    }
+    if (ext == QStringLiteral("png")) return QStringLiteral("png");
+    return fallbackFmt;
+}
+
+QByteArray encodeFrameBytesOnWorker(const std::shared_ptr<LoadedVideoRuntime>& rt,
+                                    const VideoFrameBuffer& frame, bool mirrorX, bool mirrorY,
+                                    int userRotationDeg, const QString& resolvedFormat,
+                                    float maxNits, float exposureEv, int toneMapMode) {
+    if (!rt) return {};
+    const bool useHdrPipeline =
+        (resolvedFormat == QStringLiteral("ultrahdr") || resolvedFormat == QStringLiteral("exr") ||
+         (resolvedFormat == QStringLiteral("png") && frame.hdrTransfer != 0)) &&
+        rt->api.convert_frame_to_rgba16f != nullptr;
+
+    if (useHdrPipeline) {
+        std::vector<uint16_t> rgba16f;
+        uint32_t outW = 0;
+        uint32_t outH = 0;
+        float peakNits = 0.0f;
+        if (VideoRuntimeLoader::convertFrameToRgba16f(rt, frame, mirrorX, mirrorY, userRotationDeg,
+                                                      rgba16f, outW, outH, peakNits) &&
+            !rgba16f.empty() && outW > 0 && outH > 0) {
+            const float effMaxNits = std::clamp(std::max(maxNits, peakNits), 250.0f, 10000.0f);
+            const QByteArray fmtUtf8 = resolvedFormat.toUtf8();
+            MiaoFfiBytesResult encoded = miaopic_media_encode_hdr_frame(
+                rgba16f.data(), static_cast<uintptr_t>(rgba16f.size()), outW, outH, effMaxNits,
+                fmtUtf8.constData(), /*quality=*/95u, exposureEv, toneMapMode);
+            QByteArray out;
+            if (encoded.status.code == MiaoFfiErrorCode_Ok && encoded.data_ptr != nullptr &&
+                encoded.data_len > 0) {
+                out = QByteArray(reinterpret_cast<const char*>(encoded.data_ptr),
+                                 static_cast<qsizetype>(encoded.data_len));
+            }
+            miaopic_ffi_bytes_result_free(encoded);
+            if (!out.isEmpty()) return out;
+        }
+        if (resolvedFormat == QStringLiteral("ultrahdr") ||
+            resolvedFormat == QStringLiteral("exr")) {
+            return {};
+        }
+    }
+
+    QImage img;
+    if (!VideoRuntimeLoader::convertFrameToRgba8(rt, frame, mirrorX, mirrorY, userRotationDeg,
+                                                 img) ||
+        img.isNull()) {
+        return {};
+    }
+    return encodeQImageToPngBytes(img);
+}
+
+bool writeBytesToLocalFile(const QString& localPath, const QByteArray& bytes, QString& errOut) {
+    if (localPath.isEmpty() || bytes.isEmpty()) {
+        errOut = QStringLiteral("编码数据为空");
+        return false;
+    }
+    QSaveFile sf(localPath);
+    if (sf.open(QIODevice::WriteOnly)) {
+        if (sf.write(bytes) == bytes.size() && sf.commit()) {
+            return true;
+        }
+        errOut = sf.errorString();
+        sf.cancelWriting();
+    } else {
+        errOut = sf.errorString();
+    }
+    // 兜底直接覆写目标文件，兼容禁止临时文件重命名的受控目录
+    QFile f(localPath);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        const qint64 written = f.write(bytes);
+        f.close();
+        if (written == bytes.size()) {
+            errOut.clear();
+            return true;
+        }
+        errOut = f.errorString();
+    } else if (errOut.isEmpty()) {
+        errOut = f.errorString();
+    }
+    return false;
+}
 
 QString formatMsFileStamp(qint64 ms) {
     const qint64 clamped = std::max<qint64>(0, ms);
@@ -62,11 +200,11 @@ QString formatMsFileStamp(qint64 ms) {
 
 }  // namespace
 
-/// 单平面可复用 RHI 纹理（支持 `QRhiTexture::R8` / `RG8` / `RGBA8` 按帧原地上传，零纹理重建抖动）。
+/// 单平面可复用 RHI 纹理（支持 `QRhiTexture::R8` / `RG8` / `R16` / `RG16` / `RGBA8` 按帧原地上传与动态格式切换）。
 class ReusableVideoPlaneTexture final : public QSGTexture {
 public:
     explicit ReusableVideoPlaneTexture(QRhiTexture::Format fmt)
-        : m_format(fmt), m_comparisonKey(nextVideoTexKey()) {
+        : m_format(fmt), m_pendingFormat(fmt), m_comparisonKey(nextVideoTexKey()) {
         setFiltering(QSGTexture::Linear);
         setMipmapFiltering(QSGTexture::None);
         setHorizontalWrapMode(QSGTexture::ClampToEdge);
@@ -76,9 +214,13 @@ public:
     ~ReusableVideoPlaneTexture() override { releaseRhiResources(); }
 
     void setPendingPlane(std::shared_ptr<const VideoFrameBuffer> holder, const uint8_t* ptr,
-                         QSize size, uint32_t stride, uint64_t gen) {
+                         QSize size, uint32_t stride, uint64_t gen,
+                         QRhiTexture::Format fmt = QRhiTexture::UnknownFormat) {
         if (!holder || ptr == nullptr || size.isEmpty()) return;
-        if (m_rhiTexture && m_uploadedGen == gen && m_rhiTexture->pixelSize() == size) {
+        const QRhiTexture::Format targetFmt =
+            (fmt == QRhiTexture::UnknownFormat) ? m_format : fmt;
+        if (m_rhiTexture && m_uploadedGen == gen && m_rhiTexture->pixelSize() == size &&
+            m_rhiTexture->format() == targetFmt) {
             return;
         }
         m_pendingHolder = std::move(holder);
@@ -86,6 +228,7 @@ public:
         m_pendingSize = size;
         m_pendingStride = stride;
         m_pendingGen = gen;
+        m_pendingFormat = targetFmt;
         m_size = size;
     }
 
@@ -119,13 +262,24 @@ public:
                 m_rhiTexture.reset(
                     rhi->newTexture(m_format, QSize(1, 1), 1, QRhiTexture::Flags{}));
                 if (m_rhiTexture && m_rhiTexture->create()) {
-                    const uint32_t bpp =
-                        (m_format == QRhiTexture::R8) ? 1u
-                                                      : (m_format == QRhiTexture::RG8 ? 2u : 4u);
+                    uint32_t bpp = 4u;
+                    if (m_format == QRhiTexture::R8) {
+                        bpp = 1u;
+                    } else if (m_format == QRhiTexture::RG8 || m_format == QRhiTexture::R16) {
+                        bpp = 2u;
+                    } else if (m_format == QRhiTexture::RG16 || m_format == QRhiTexture::RGBA8) {
+                        bpp = 4u;
+                    }
                     QByteArray zero(static_cast<qsizetype>(bpp), '\0');
                     if (m_format == QRhiTexture::RG8) {
                         zero[0] = static_cast<char>(128);
                         zero[1] = static_cast<char>(128);
+                    } else if (m_format == QRhiTexture::RG16) {
+                        // 16-bit LE 中性色度 32768 (0x8000)
+                        zero[0] = static_cast<char>(0x00);
+                        zero[1] = static_cast<char>(0x80);
+                        zero[2] = static_cast<char>(0x00);
+                        zero[3] = static_cast<char>(0x80);
                     }
                     QRhiTextureSubresourceUploadDescription desc(zero);
                     desc.setSourceSize(QSize(1, 1));
@@ -143,15 +297,17 @@ public:
         }
 
         if (m_rhiTexture && m_uploadedGen == m_pendingGen &&
-            m_rhiTexture->pixelSize() == m_pendingSize) {
+            m_rhiTexture->pixelSize() == m_pendingSize &&
+            m_rhiTexture->format() == m_pendingFormat) {
             m_pendingHolder.reset();
             m_pendingPtr = nullptr;
             return;
         }
 
-        if (!m_rhiTexture || m_rhiTexture->pixelSize() != m_pendingSize) {
+        if (!m_rhiTexture || m_rhiTexture->pixelSize() != m_pendingSize ||
+            m_rhiTexture->format() != m_pendingFormat) {
             std::unique_ptr<QRhiTexture> nextTex(
-                rhi->newTexture(m_format, m_pendingSize, 1, QRhiTexture::Flags{}));
+                rhi->newTexture(m_pendingFormat, m_pendingSize, 1, QRhiTexture::Flags{}));
             if (!nextTex || !nextTex->create()) {
                 m_pendingHolder.reset();
                 m_pendingPtr = nullptr;
@@ -161,6 +317,7 @@ public:
                 m_retired.push_back(std::move(m_rhiTexture));
             }
             m_rhiTexture = std::move(nextTex);
+            m_format = m_pendingFormat;
             m_size = m_pendingSize;
             m_comparisonKey = nextVideoTexKey();
         }
@@ -180,6 +337,7 @@ public:
 
 private:
     QRhiTexture::Format m_format;
+    QRhiTexture::Format m_pendingFormat;
     std::shared_ptr<const VideoFrameBuffer> m_pendingHolder;
     const uint8_t* m_pendingPtr = nullptr;
     QSize m_pendingSize;
@@ -252,13 +410,19 @@ VideoPlayerItem::VideoPlayerItem(QQuickItem* parent) : QQuickItem(parent) {
     setFlag(ItemHasContents, true);
     auto& loader = VideoRuntimeLoader::instance();
     m_engineAvailable = loader.isAvailable();
+    m_hdrEngineSupported = loader.hdrVideoSupported();
     connect(&loader, &VideoRuntimeLoader::aboutToUnload, this,
             &VideoPlayerItem::onRuntimeAboutToUnload, Qt::DirectConnection);
     connect(&loader, &VideoRuntimeLoader::availabilityChanged, this,
             &VideoPlayerItem::onRuntimeAvailabilityChanged);
+    if (auto* colorCtrl = ColorController::singletonSlot()) {
+        connect(colorCtrl, &ColorController::canvasLutChanged, this,
+                &VideoPlayerItem::refreshCanvasLut, Qt::UniqueConnection);
+    }
 }
 
 VideoPlayerItem::~VideoPlayerItem() {
+    destroyNativeViewport(false);
     detachPlayerHandle();
     releaseSceneGraphTexturesAsync();
 }
@@ -354,7 +518,15 @@ void VideoPlayerItem::detachPlayerHandle() {
 
 void VideoPlayerItem::onRuntimeAboutToUnload() {
     m_wasPlayingBeforeWindowHide = false;
+    if (m_hdrViewport) {
+        m_hdrViewport->setViewportActive(false, QRect());
+    }
+    if (m_nativeHdrWindowActive) {
+        m_nativeHdrWindowActive = false;
+        emit viewportStateChanged();
+    }
     detachPlayerHandle();
+    resetHdrMetadata();
     {
         std::lock_guard<std::mutex> lk(m_frameMu);
         m_latestFrame.reset();
@@ -379,9 +551,12 @@ void VideoPlayerItem::onRuntimeAboutToUnload() {
 }
 
 void VideoPlayerItem::onRuntimeAvailabilityChanged() {
-    const bool nowAvail = VideoRuntimeLoader::instance().isAvailable();
-    if (m_engineAvailable != nowAvail) {
+    auto& loader = VideoRuntimeLoader::instance();
+    const bool nowAvail = loader.isAvailable();
+    const bool nowHdr = loader.hdrVideoSupported();
+    if (m_engineAvailable != nowAvail || m_hdrEngineSupported != nowHdr) {
         m_engineAvailable = nowAvail;
+        m_hdrEngineSupported = nowHdr;
         emit engineAvailableChanged();
     }
     if (m_active && !m_sourcePath.isEmpty()) {
@@ -398,10 +573,13 @@ void VideoPlayerItem::onRuntimeAvailabilityChanged() {
 bool VideoPlayerItem::ensureEngine() {
     if (m_player != nullptr && m_runtime) return true;
 
-    auto rt = VideoRuntimeLoader::instance().acquireRuntime();
+    auto& loader = VideoRuntimeLoader::instance();
+    auto rt = loader.acquireRuntime();
     const bool nowAvail = (rt != nullptr);
-    if (m_engineAvailable != nowAvail) {
+    const bool nowHdr = loader.hdrVideoSupported();
+    if (m_engineAvailable != nowAvail || m_hdrEngineSupported != nowHdr) {
         m_engineAvailable = nowAvail;
+        m_hdrEngineSupported = nowHdr;
         emit engineAvailableChanged();
     }
     if (!rt) return false;
@@ -427,6 +605,11 @@ void VideoPlayerItem::itemChange(ItemChange change, const ItemChangeData& value)
     QQuickItem::itemChange(change, value);
     if (change == ItemSceneChange) {
         bindWindowVisibility(value.window);
+        if (!value.window) {
+            destroyNativeViewport();
+        } else {
+            syncNativeHdrViewport();
+        }
     }
 }
 
@@ -468,6 +651,25 @@ void VideoPlayerItem::setActive(bool active) {
     if (m_active == active) return;
     m_active = active;
     emit activeChanged();
+    if (!m_active) {
+        if (m_hdrViewport) {
+            m_hdrViewport->setLutBuffer(nullptr, 0, false);
+            if (m_hdrViewport->isRhiFailed()) {
+                destroyNativeViewport();
+            } else {
+                m_hdrViewport->setViewportActive(false, QRect());
+            }
+        }
+        if (m_nativeHdrWindowActive) {
+            m_nativeHdrWindowActive = false;
+            emit viewportStateChanged();
+        }
+        m_hdrLutBuffer.reset();
+        m_hdrLutActive = false;
+        m_lutDirty = true;
+    } else if (m_lutDirty) {
+        refreshCanvasLut();
+    }
     reopenIfReady();
 }
 
@@ -481,7 +683,90 @@ void VideoPlayerItem::setGrayscale(bool grayscale) {
     if (m_grayscale == grayscale) return;
     m_grayscale = grayscale;
     emit renderParamsChanged();
+    syncNativeHdrViewport();
     update();
+}
+
+void VideoPlayerItem::setExposureEv(float ev) {
+    const float clamped = std::clamp(ev, -3.0f, 3.0f);
+    if (std::abs(m_exposureEv - clamped) < 1e-4f) return;
+    m_exposureEv = clamped;
+    emit renderParamsChanged();
+    syncNativeHdrViewport();
+    update();
+}
+
+void VideoPlayerItem::setToneMapMode(int mode) {
+    const int clamped = std::clamp(mode, 0, 4);
+    if (m_toneMapMode == clamped) return;
+    m_toneMapMode = clamped;
+    emit renderParamsChanged();
+    syncNativeHdrViewport();
+    update();
+}
+
+void VideoPlayerItem::setHdrHeadroom(float headroom) {
+    const float clamped = std::clamp(headroom, 1.0f, 16.0f);
+    if (std::abs(m_hdrHeadroom - clamped) < 1e-4f) return;
+    m_hdrHeadroom = clamped;
+    emit renderParamsChanged();
+    syncNativeHdrViewport();
+    update();
+}
+
+void VideoPlayerItem::setSdrScale(float scale) {
+    const float clamped = std::clamp(scale, 1.0f, 12.0f);
+    if (std::abs(m_sdrScale - clamped) < 1e-4f) return;
+    m_sdrScale = clamped;
+    emit renderParamsChanged();
+    syncNativeHdrViewport();
+    update();
+}
+
+void VideoPlayerItem::setBgMode(int bgMode) {
+    if (m_bgMode == bgMode) return;
+    m_bgMode = bgMode;
+    emit renderParamsChanged();
+    syncNativeHdrViewport();
+    update();
+}
+
+void VideoPlayerItem::setMirrorX(bool mirrorX) {
+    if (m_mirrorX == mirrorX) return;
+    m_mirrorX = mirrorX;
+    emit renderParamsChanged();
+    syncNativeHdrViewport();
+    update();
+}
+
+void VideoPlayerItem::setMirrorY(bool mirrorY) {
+    if (m_mirrorY == mirrorY) return;
+    m_mirrorY = mirrorY;
+    emit renderParamsChanged();
+    syncNativeHdrViewport();
+    update();
+}
+
+void VideoPlayerItem::setNativeHdrEnabled(bool enabled) {
+    if (m_nativeHdrEnabled == enabled) return;
+    m_nativeHdrEnabled = enabled;
+    emit viewportStateChanged();
+    syncNativeHdrViewport();
+    update();
+}
+
+void VideoPlayerItem::setViewportStageRect(const QRectF& r) {
+    if (m_viewportStageRect == r) return;
+    m_viewportStageRect = r;
+    emit viewportStateChanged();
+    syncNativeHdrViewport();
+}
+
+void VideoPlayerItem::setImageTargetRect(const QRectF& r) {
+    if (m_imageTargetRect == r) return;
+    m_imageTargetRect = r;
+    emit viewportStateChanged();
+    syncNativeHdrViewport();
 }
 
 void VideoPlayerItem::setMuted(bool muted) {
@@ -548,6 +833,14 @@ void VideoPlayerItem::reopenIfReady() {
         m_latestFrame.reset();
         ++m_frameGen;
     }
+    resetHdrMetadata();
+    if (m_hdrViewport) {
+        m_hdrViewport->hideForSwitch();
+    }
+    if (m_nativeHdrWindowActive) {
+        m_nativeHdrWindowActive = false;
+        emit viewportStateChanged();
+    }
     m_hasFrame = false;
     m_playing = false;
     m_eof = false;
@@ -568,6 +861,17 @@ void VideoPlayerItem::reopenIfReady() {
 
 void VideoPlayerItem::prepareForSwitch() {
     m_wasPlayingBeforeWindowHide = false;
+    if (m_hdrViewport) {
+        if (!m_active) {
+            m_hdrViewport->setViewportActive(false, QRect());
+        } else {
+            m_hdrViewport->hideForSwitch();
+        }
+    }
+    if (m_nativeHdrWindowActive) {
+        m_nativeHdrWindowActive = false;
+        emit viewportStateChanged();
+    }
     if (m_player != nullptr && m_runtime) {
         m_runtime->api.player_close(m_player);
     }
@@ -576,6 +880,7 @@ void VideoPlayerItem::prepareForSwitch() {
         m_latestFrame.reset();
         ++m_frameGen;
     }
+    resetHdrMetadata();
     const bool hadFrame = m_hasFrame;
     m_hasFrame = false;
     m_playing = false;
@@ -624,9 +929,9 @@ void VideoPlayerItem::stepSpeed(int delta) {
     int nearest = 3;  // 1.0x
     double bestDist = 1e9;
     for (int i = 0; i < static_cast<int>(kSpeedPresets.size()); ++i) {
-        const double d = std::abs(kSpeedPresets[static_cast<size_t>(i)] - m_speed);
-        if (d < bestDist) {
-            bestDist = d;
+        const double dist = std::abs(kSpeedPresets[static_cast<size_t>(i)] - m_speed);
+        if (dist < bestDist) {
+            bestDist = dist;
             nearest = i;
         }
     }
@@ -679,6 +984,212 @@ void VideoPlayerItem::stepBackward() {
     if (m_player != nullptr && m_runtime) m_runtime->api.player_step_backward(m_player);
 }
 
+void VideoPlayerItem::resetHdrMetadata() {
+    m_hdrMetaSyncedForOpen = false;
+    const bool changed = m_isHdrVideo || m_hdrKind != QStringLiteral("none") ||
+                         std::abs(m_maxNits - 1000.0f) > 1e-2f || m_bitDepth != 8 ||
+                         m_colorPrimariesLabel != QStringLiteral("BT.709");
+    m_isHdrVideo = false;
+    m_hdrKind = QStringLiteral("none");
+    m_maxNits = 1000.0f;
+    m_bitDepth = 8;
+    m_colorPrimariesLabel = QStringLiteral("BT.709");
+    if (changed) emit hdrStateChanged();
+}
+
+void VideoPlayerItem::updateHdrMetadataFromRuntime(
+    const std::shared_ptr<const VideoFrameBuffer>& frame) {
+    bool nextIsHdr = frame ? (frame->hdrTransfer != 0) : false;
+    QString nextKind = frame ? hdrTransferToKind(frame->hdrTransfer) : QStringLiteral("none");
+    float nextMaxNits = nextIsHdr ? 1000.0f : 203.0f;
+    int nextBitDepth =
+        (frame && frame->format == MIAOPIC_VIDEO_FMT_P010) ? 10 : (nextIsHdr ? 10 : 8);
+    QString nextPri =
+        frame ? primariesToLabel(frame->colorPrimaries) : QStringLiteral("BT.709");
+
+    if (m_runtime && m_player != nullptr) {
+        MiaoVideoHdrMetadata meta{};
+        if (VideoRuntimeLoader::getPlayerHdrMetadata(m_runtime, m_player, &meta)) {
+            if (meta.is_hdr != 0 || meta.hdr_transfer != 0) {
+                nextIsHdr = true;
+                nextKind = hdrTransferToKind(meta.hdr_transfer);
+            }
+            if (meta.bit_depth >= 8) {
+                nextBitDepth = static_cast<int>(meta.bit_depth);
+            }
+            if (meta.effective_max_nits >= 200.0f && meta.effective_max_nits <= 10000.0f) {
+                nextMaxNits = meta.effective_max_nits;
+            }
+            nextPri = primariesToLabel(meta.color_primaries);
+            m_hdrMetaSyncedForOpen = true;
+        }
+    }
+
+    const bool changed = (m_isHdrVideo != nextIsHdr) || (m_hdrKind != nextKind) ||
+                         (std::abs(m_maxNits - nextMaxNits) > 0.5f) ||
+                         (m_bitDepth != nextBitDepth) || (m_colorPrimariesLabel != nextPri);
+    m_isHdrVideo = nextIsHdr;
+    m_hdrKind = nextKind;
+    m_maxNits = nextMaxNits;
+    m_bitDepth = nextBitDepth;
+    m_colorPrimariesLabel = nextPri;
+    if (changed) emit hdrStateChanged();
+}
+
+void VideoPlayerItem::refreshCanvasLut() {
+    if (!m_active) {
+        m_lutDirty = true;
+        m_hdrLutActive = false;
+        m_hdrLutBuffer.reset();
+        return;
+    }
+    m_lutDirty = false;
+    auto* colorCtrl = ColorController::singletonSlot();
+    if (colorCtrl == nullptr) {
+        m_hdrLutActive = false;
+        m_hdrLutBuffer.reset();
+        return;
+    }
+    bool nextHdrActive = false;
+    m_hdrLutBuffer = colorCtrl->buildCanvasLut3D(true, &nextHdrActive);
+    m_hdrLutActive = nextHdrActive && static_cast<bool>(m_hdrLutBuffer);
+    ++m_lutGeneration;
+    syncNativeHdrViewport();
+}
+
+void VideoPlayerItem::destroyNativeViewport(bool emitSignal) {
+    if (m_hdrViewport) {
+        HdrViewportWindow* oldViewport = m_hdrViewport.release();
+        oldViewport->disconnect(this);
+        oldViewport->setViewportActive(false, QRect());
+        if (emitSignal) {
+            oldViewport->deleteLater();
+        } else {
+            delete oldViewport;
+        }
+    }
+    if (m_nativeHdrWindowActive) {
+        m_nativeHdrWindowActive = false;
+        if (emitSignal) emit viewportStateChanged();
+    }
+}
+
+void VideoPlayerItem::syncNativeHdrViewport() {
+    std::shared_ptr<const VideoFrameBuffer> frame;
+    uint64_t gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_frameMu);
+        frame = m_latestFrame;
+        gen = m_frameGen;
+    }
+
+    QQuickWindow* win = window();
+    const bool frameSupportsYuv =
+        frame &&
+        (frame->format == MIAOPIC_VIDEO_FMT_P010 || frame->format == MIAOPIC_VIDEO_FMT_NV12) &&
+        !frame->plane0.empty() && !frame->plane1.empty();
+    const bool wantNative = m_active && m_nativeHdrEnabled && m_isHdrVideo && m_hasFrame &&
+                            frameSupportsYuv && win != nullptr &&
+                            m_viewportStageRect.width() >= 32.0 &&
+                            m_viewportStageRect.height() >= 32.0 && m_bgMode != 3;
+
+    if (!wantNative) {
+        if (m_hdrViewport) {
+            if (m_hdrViewport->isRhiFailed()) {
+                destroyNativeViewport();
+            } else if (!m_active) {
+                m_hdrViewport->setViewportActive(false, QRect());
+            } else {
+                m_hdrViewport->hideForSwitch();
+            }
+        }
+        if (m_nativeHdrWindowActive) {
+            m_nativeHdrWindowActive = false;
+            emit viewportStateChanged();
+        }
+        update();
+        return;
+    }
+
+    if (!m_hdrViewport) {
+        m_hdrViewport = std::make_unique<HdrViewportWindow>(win);
+        connect(m_hdrViewport.get(), &HdrViewportWindow::wheelZoomRequested, this,
+                [this](double x, double y, double dy) {
+                    emit viewportWheelZoom(m_viewportStageRect.x() + x, m_viewportStageRect.y() + y,
+                                           dy);
+                });
+        connect(m_hdrViewport.get(), &HdrViewportWindow::dragPanDelta, this,
+                &VideoPlayerItem::viewportPanDelta);
+        connect(m_hdrViewport.get(), &HdrViewportWindow::doubleClicked, this,
+                &VideoPlayerItem::viewportDoubleClicked);
+        connect(m_hdrViewport.get(), &HdrViewportWindow::pointerActivity, this,
+                &VideoPlayerItem::viewportHovered);
+        connect(m_hdrViewport.get(), &HdrViewportWindow::rhiHdrInfoDetected, this,
+                [](bool scrgbOk, float maxNits, float sdrWhiteNits) {
+                    if (auto* mon = HdrDisplayMonitor::instance()) {
+                        mon->applyRhiSwapChainHint(scrgbOk, maxNits, sdrWhiteNits);
+                    }
+                },
+                Qt::QueuedConnection);
+        connect(
+            m_hdrViewport.get(), &HdrViewportWindow::viewportFallbackRequired, this,
+            [this]() {
+                if (m_nativeHdrWindowActive) {
+                    m_nativeHdrWindowActive = false;
+                    emit viewportStateChanged();
+                }
+                update();
+            },
+            Qt::QueuedConnection);
+        connect(
+            m_hdrViewport.get(), &HdrViewportWindow::exposedFramePresented, this,
+            [this]() {
+                if (!m_hdrViewport || !m_active || !m_nativeHdrEnabled || !m_isHdrVideo ||
+                    !m_hasFrame) {
+                    return;
+                }
+                const bool nowActive = m_hdrViewport->isVisible() && !m_hdrViewport->isRhiFailed() &&
+                                       (m_hdrViewport->hasExposedFrameForCurrent() ||
+                                        m_hdrViewport->hasAnyExposedFrame());
+                if (nowActive && !m_nativeHdrWindowActive) {
+                    m_nativeHdrWindowActive = true;
+                    releaseSceneGraphTexturesAsync();
+                    emit viewportStateChanged();
+                    update();
+                }
+            },
+            Qt::QueuedConnection);
+    } else if (m_hdrViewport->parent() != win) {
+        m_hdrViewport->setParent(win);
+    }
+
+    m_hdrViewport->setVideoFrame(frame, gen);
+    m_hdrViewport->setLutBuffer(m_hdrLutBuffer, m_lutGeneration, m_hdrLutActive);
+    m_hdrViewport->setRenderParams(m_exposureEv, m_maxNits, m_hdrHeadroom, m_toneMapMode,
+                                   hdrKindToInt(m_hdrKind), m_sdrScale, true, m_bgMode, 0,
+                                   m_grayscale);
+
+    const QSize dispSize(static_cast<int>(std::max<uint32_t>(1u, frame->displayWidth())),
+                         static_cast<int>(std::max<uint32_t>(1u, frame->displayHeight())));
+    const QRectF localBox =
+        m_imageTargetRect.isEmpty()
+            ? QRectF(0.0, 0.0, m_viewportStageRect.width(), m_viewportStageRect.height())
+            : m_imageTargetRect.translated(-m_viewportStageRect.topLeft());
+    m_hdrViewport->setImageRect(fitAspectRect(localBox, dispSize), m_mirrorX, m_mirrorY, 0);
+    m_hdrViewport->setViewportActive(true, m_viewportStageRect.toAlignedRect());
+    if (!m_hdrViewport) return;
+
+    const bool nowActive = m_hdrViewport->isVisible() && !m_hdrViewport->isRhiFailed() &&
+                           (m_hdrViewport->hasExposedFrameForCurrent() ||
+                            (m_nativeHdrWindowActive && m_hdrViewport->hasAnyExposedFrame()));
+    if (m_nativeHdrWindowActive != nowActive) {
+        m_nativeHdrWindowActive = nowActive;
+        if (nowActive) releaseSceneGraphTexturesAsync();
+        emit viewportStateChanged();
+        update();
+    }
+}
+
 void VideoPlayerItem::handleEngineFrame(std::shared_ptr<const VideoFrameBuffer> frame) {
     if (!m_active || !frame) return;
     {
@@ -691,6 +1202,10 @@ void VideoPlayerItem::handleEngineFrame(std::shared_ptr<const VideoFrameBuffer> 
     const bool posChanged = (m_positionMs != frame->ptsMs) || (m_currentFrame != frame->frameIndex);
     m_positionMs = frame->ptsMs;
     m_currentFrame = frame->frameIndex;
+
+    if (first || !m_hdrMetaSyncedForOpen || (frame->hdrTransfer != 0) != m_isHdrVideo) {
+        updateHdrMetadataFromRuntime(frame);
+    }
 
     const int dw = static_cast<int>(frame->displayWidth());
     const int dh = static_cast<int>(frame->displayHeight());
@@ -708,7 +1223,12 @@ void VideoPlayerItem::handleEngineFrame(std::shared_ptr<const VideoFrameBuffer> 
     }
     if (first) emit frameReadyChanged();
     if (posChanged) emit positionChanged();
-    update();
+    if (m_isHdrVideo && m_nativeHdrEnabled) {
+        syncNativeHdrViewport();
+    }
+    if (!m_nativeHdrWindowActive) {
+        update();
+    }
 }
 
 void VideoPlayerItem::handleEngineState(const MiaoVideoStateSnapshot& snap) {
@@ -747,17 +1267,45 @@ void VideoPlayerItem::handleEngineState(const MiaoVideoStateSnapshot& snap) {
     if (posChanged) emit positionChanged();
 }
 
-QString VideoPlayerItem::suggestedFrameFileName(const QString& videoFileName) const {
+QString VideoPlayerItem::resolveEffectiveCaptureFormat(
+    const std::shared_ptr<const VideoFrameBuffer>& frame, const QString& requestedFormat) const {
+    const auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
+    const bool hdrCapable = (rt && rt->api.convert_frame_to_rgba16f != nullptr);
+    const QString req = requestedFormat.trimmed().toLower();
+    if (req == QStringLiteral("exr") || req == QStringLiteral("openexr")) {
+        return hdrCapable ? QStringLiteral("exr") : QStringLiteral("png");
+    }
+    if (req == QStringLiteral("ultrahdr") || req == QStringLiteral("jpg") ||
+        req == QStringLiteral("jpeg")) {
+        return hdrCapable ? QStringLiteral("ultrahdr") : QStringLiteral("png");
+    }
+    if (req == QStringLiteral("png") || req == QStringLiteral("sdr")) {
+        return QStringLiteral("png");
+    }
+    const bool isHdr = frame ? (frame->hdrTransfer != 0) : m_isHdrVideo;
+    return (isHdr && hdrCapable) ? QStringLiteral("ultrahdr") : QStringLiteral("png");
+}
+
+QString VideoPlayerItem::suggestedFrameFileName(const QString& videoFileName,
+                                                const QString& format) const {
     const QString rawStem =
         QFileInfo(videoFileName.isEmpty() ? m_sourcePath : videoFileName).completeBaseName();
     QString stem = AppPaths::sanitizeFileComponent(rawStem.trimmed());
     if (stem.isEmpty()) stem = QStringLiteral("video");
-    return QStringLiteral("%1_frame_%2.png").arg(stem, formatMsFileStamp(m_positionMs));
+    std::shared_ptr<const VideoFrameBuffer> frame;
+    {
+        std::lock_guard<std::mutex> lk(m_frameMu);
+        frame = m_latestFrame;
+    }
+    const QString effFmt = resolveEffectiveCaptureFormat(frame, format);
+    return QStringLiteral("%1_frame_%2.%3")
+        .arg(stem, formatMsFileStamp(m_positionMs), captureFormatExtension(effFmt));
 }
 
 QUrl VideoPlayerItem::suggestedFrameSaveUrl(const QString& videoFileName,
-                                            const QUrl& preferredFolderUrl) const {
-    const QString fileName = suggestedFrameFileName(videoFileName);
+                                            const QUrl& preferredFolderUrl,
+                                            const QString& format) const {
+    const QString fileName = suggestedFrameFileName(videoFileName, format);
     QString baseDir;
     if (preferredFolderUrl.isValid() && preferredFolderUrl.isLocalFile()) {
         const QString cand = AppPaths::toCleanLocalPath(preferredFolderUrl.toString());
@@ -782,7 +1330,8 @@ QUrl VideoPlayerItem::suggestedFrameSaveUrl(const QString& videoFileName,
 }
 
 bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bool mirrorX,
-                                                bool mirrorY, int userRotationDeg) {
+                                                bool mirrorY, int userRotationDeg,
+                                                const QString& format) {
 #ifdef Q_OS_WIN
     std::shared_ptr<const VideoFrameBuffer> frame;
     {
@@ -796,6 +1345,11 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
         }
         return true;
     }
+
+    const QString effFmt = resolveEffectiveCaptureFormat(frame, format);
+    const bool offerHdrFilters =
+        (rt->api.convert_frame_to_rgba16f != nullptr) &&
+        (frame->hdrTransfer != 0 || effFmt != QStringLiteral("png"));
 
     static QString s_lastSavedDir;
     QString initialDir = s_lastSavedDir;
@@ -812,7 +1366,7 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
         initialDir = QDir::homePath();
     }
 
-    const QString bareFileName = suggestedFrameFileName(videoFileName);
+    const QString bareFileName = suggestedFrameFileName(videoFileName, effFmt);
 
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const bool needCoUninit = SUCCEEDED(coHr);
@@ -835,12 +1389,32 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
         dlg->SetOptions(opts);
     }
 
-    static const COMDLG_FILTERSPEC kPngFilters[] = {
-        {L"PNG \u56fe\u50cf (*.png)", L"*.png"},
-    };
-    dlg->SetFileTypes(1, kPngFilters);
-    dlg->SetFileTypeIndex(1);
-    dlg->SetDefaultExtension(L"png");
+    if (offerHdrFilters) {
+        static const COMDLG_FILTERSPEC kHdrFilters[] = {
+            {L"UltraHDR JPEG (*.jpg)", L"*.jpg"},
+            {L"OpenEXR 16-bit HDR (*.exr)", L"*.exr"},
+            {L"PNG \u56fe\u50cf (SDR) (*.png)", L"*.png"},
+        };
+        dlg->SetFileTypes(3, kHdrFilters);
+        UINT initIdx = 1;
+        const wchar_t* defExt = L"jpg";
+        if (effFmt == QStringLiteral("exr")) {
+            initIdx = 2;
+            defExt = L"exr";
+        } else if (effFmt == QStringLiteral("png")) {
+            initIdx = 3;
+            defExt = L"png";
+        }
+        dlg->SetFileTypeIndex(initIdx);
+        dlg->SetDefaultExtension(defExt);
+    } else {
+        static const COMDLG_FILTERSPEC kPngFilters[] = {
+            {L"PNG \u56fe\u50cf (*.png)", L"*.png"},
+        };
+        dlg->SetFileTypes(1, kPngFilters);
+        dlg->SetFileTypeIndex(1);
+        dlg->SetDefaultExtension(L"png");
+    }
 
     if (!initialDir.isEmpty()) {
         const std::wstring nativeDir = QDir::toNativeSeparators(initialDir).toStdWString();
@@ -862,8 +1436,10 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
     }
 
     QString chosenPath;
+    UINT chosenFilterIdx = 1;
     const HRESULT showHr = dlg->Show(ownerHwnd);
     if (SUCCEEDED(showHr)) {
+        dlg->GetFileTypeIndex(&chosenFilterIdx);
         IShellItem* resultItem = nullptr;
         if (SUCCEEDED(dlg->GetResult(&resultItem)) && resultItem != nullptr) {
             PWSTR pszPath = nullptr;
@@ -889,26 +1465,45 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
         s_lastSavedDir = savedDir;
     }
 
+    QString filterFmt = effFmt;
+    if (offerHdrFilters) {
+        if (chosenFilterIdx == 2) {
+            filterFmt = QStringLiteral("exr");
+        } else if (chosenFilterIdx == 3) {
+            filterFmt = QStringLiteral("png");
+        } else {
+            filterFmt = QStringLiteral("ultrahdr");
+        }
+    }
+    const QString finalFmt = inferFormatFromPath(cleanPath, filterFmt);
+    const float maxNitsSnap = m_maxNits;
+    const float exposureSnap = m_exposureEv;
+    const int toneMapSnap = m_toneMapMode;
+
     UiAsync::runOnPool(
         nullptr, this,
-        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
-            QImage img;
-            VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, mirrorX, mirrorY, userRotationDeg,
-                                                    img);
-            return img;
+        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg, finalFmt, maxNitsSnap,
+         exposureSnap, toneMapSnap]() -> QByteArray {
+            return encodeFrameBytesOnWorker(rt, *frame, mirrorX, mirrorY, userRotationDeg, finalFmt,
+                                            maxNitsSnap, exposureSnap, toneMapSnap);
         },
-        [this, cleanPath](QImage img) {
-            if (img.isNull()) {
+        [this, cleanPath, finalFmt](QByteArray bytes) {
+            QString errMsg;
+            if (bytes.isEmpty() || !writeBytesToLocalFile(cleanPath, bytes, errMsg)) {
+                const QString msg = errMsg.isEmpty()
+                                        ? QStringLiteral("保存当前帧失败")
+                                        : QStringLiteral("保存当前帧失败（%1）").arg(errMsg);
                 if (auto* shell = AppShellController::singletonSlot()) {
-                    shell->showToast(QStringLiteral("保存当前帧失败"), QStringLiteral("error"));
+                    shell->showToast(msg, QStringLiteral("error"));
                 }
-                emit captureCompleted(false, QStringLiteral("保存当前帧失败"));
+                emit captureCompleted(false, msg);
                 return;
             }
-            if (auto* tc = TransferController::singletonSlot()) {
-                tc->saveRawImageToFile(img, cleanPath);
-            } else {
-                img.save(cleanPath, "PNG");
+            if (auto* shell = AppShellController::singletonSlot()) {
+                shell->showToast(QStringLiteral("已保存当前帧（%1）：%2")
+                                     .arg(captureFormatDisplayLabel(finalFmt),
+                                          QFileInfo(cleanPath).fileName()),
+                                 QStringLiteral("ok"));
             }
             emit captureCompleted(true, cleanPath);
         });
@@ -918,6 +1513,7 @@ bool VideoPlayerItem::promptAndSaveCurrentFrame(const QString& videoFileName, bo
     Q_UNUSED(mirrorX);
     Q_UNUSED(mirrorY);
     Q_UNUSED(userRotationDeg);
+    Q_UNUSED(format);
     return false;
 #endif
 }
@@ -937,9 +1533,24 @@ QImage VideoPlayerItem::grabCurrentFrameImage(bool mirrorX, bool mirrorY,
     return img;
 }
 
+QByteArray VideoPlayerItem::grabEncodedFrameBytes(const QString& format, bool mirrorX, bool mirrorY,
+                                                  int userRotationDeg) const {
+    std::shared_ptr<const VideoFrameBuffer> frame;
+    {
+        std::lock_guard<std::mutex> lk(m_frameMu);
+        frame = m_latestFrame;
+    }
+    auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
+    if (!frame || !rt) return {};
+
+    const QString effFmt = resolveEffectiveCaptureFormat(frame, format);
+    return encodeFrameBytesOnWorker(rt, *frame, mirrorX, mirrorY, userRotationDeg, effFmt,
+                                    m_maxNits, m_exposureEv, m_toneMapMode);
+}
+
 void VideoPlayerItem::captureToLibrary(const QString& sourceAssetId, const QString& videoFileName,
                                        const QString& targetFolderId, bool mirrorX, bool mirrorY,
-                                       int userRotationDeg) {
+                                       int userRotationDeg, const QString& format) {
     std::shared_ptr<const VideoFrameBuffer> frame;
     {
         std::lock_guard<std::mutex> lk(m_frameMu);
@@ -954,20 +1565,25 @@ void VideoPlayerItem::captureToLibrary(const QString& sourceAssetId, const QStri
         return;
     }
 
+    const QString effFmt = resolveEffectiveCaptureFormat(frame, format);
+    const QString fmtLabel = captureFormatDisplayLabel(effFmt);
     const qint64 ptsMs = frame->ptsMs;
     const qint64 frameIdx = frame->frameIndex;
-    const QString fileName = suggestedFrameFileName(videoFileName);
+    const QString fileName = suggestedFrameFileName(videoFileName, effFmt);
+    const float maxNitsSnap = m_maxNits;
+    const float exposureSnap = m_exposureEv;
+    const int toneMapSnap = m_toneMapMode;
 
     UiAsync::runOnPool(
         nullptr, this,
-        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
-            QImage img;
-            VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, mirrorX, mirrorY, userRotationDeg,
-                                                    img);
-            return img;
+        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg, effFmt, maxNitsSnap,
+         exposureSnap, toneMapSnap]() -> QByteArray {
+            return encodeFrameBytesOnWorker(rt, *frame, mirrorX, mirrorY, userRotationDeg, effFmt,
+                                            maxNitsSnap, exposureSnap, toneMapSnap);
         },
-        [this, sourceAssetId, fileName, targetFolderId, ptsMs, frameIdx](QImage img) {
-            if (img.isNull()) {
+        [this, sourceAssetId, fileName, fmtLabel, targetFolderId, ptsMs,
+         frameIdx](QByteArray encodedBytes) {
+            if (encodedBytes.isEmpty()) {
                 if (auto* shell = AppShellController::singletonSlot()) {
                     shell->showToast(QStringLiteral("截取当前帧失败"), QStringLiteral("error"));
                 }
@@ -975,8 +1591,8 @@ void VideoPlayerItem::captureToLibrary(const QString& sourceAssetId, const QStri
                 return;
             }
             if (auto* imp = ImportController::singletonSlot()) {
-                imp->importVideoFrameImage(img, fileName, sourceAssetId, ptsMs, frameIdx,
-                                           targetFolderId);
+                imp->importVideoFrameBytes(std::move(encodedBytes), fileName, fmtLabel,
+                                           sourceAssetId, ptsMs, frameIdx, targetFolderId);
                 emit captureCompleted(true, fileName);
             } else {
                 emit captureCompleted(false, QStringLiteral("导入控制器不可用"));
@@ -1024,7 +1640,7 @@ void VideoPlayerItem::copyCurrentFrameToClipboard(bool mirrorX, bool mirrorY, in
 }
 
 void VideoPlayerItem::saveCurrentFrameToFile(const QUrl& fileUrl, bool mirrorX, bool mirrorY,
-                                             int userRotationDeg) {
+                                             int userRotationDeg, const QString& format) {
     const QString localPath = AppPaths::toCleanLocalPath(fileUrl.toString());
     if (localPath.isEmpty()) return;
 
@@ -1036,26 +1652,35 @@ void VideoPlayerItem::saveCurrentFrameToFile(const QUrl& fileUrl, bool mirrorX, 
     auto rt = m_runtime ? m_runtime : VideoRuntimeLoader::instance().acquireRuntime();
     if (!frame || !rt) return;
 
+    const QString effFmt = inferFormatFromPath(localPath, resolveEffectiveCaptureFormat(frame, format));
+    const float maxNitsSnap = m_maxNits;
+    const float exposureSnap = m_exposureEv;
+    const int toneMapSnap = m_toneMapMode;
+
     UiAsync::runOnPool(
         nullptr, this,
-        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg]() -> QImage {
-            QImage img;
-            VideoRuntimeLoader::convertFrameToRgba8(rt, *frame, mirrorX, mirrorY, userRotationDeg,
-                                                    img);
-            return img;
+        [rt = std::move(rt), frame, mirrorX, mirrorY, userRotationDeg, effFmt, maxNitsSnap,
+         exposureSnap, toneMapSnap]() -> QByteArray {
+            return encodeFrameBytesOnWorker(rt, *frame, mirrorX, mirrorY, userRotationDeg, effFmt,
+                                            maxNitsSnap, exposureSnap, toneMapSnap);
         },
-        [this, localPath](QImage img) {
-            if (img.isNull()) {
+        [this, localPath, effFmt](QByteArray bytes) {
+            QString errMsg;
+            if (bytes.isEmpty() || !writeBytesToLocalFile(localPath, bytes, errMsg)) {
+                const QString msg = errMsg.isEmpty()
+                                        ? QStringLiteral("保存当前帧失败")
+                                        : QStringLiteral("保存当前帧失败（%1）").arg(errMsg);
                 if (auto* shell = AppShellController::singletonSlot()) {
-                    shell->showToast(QStringLiteral("保存当前帧失败"), QStringLiteral("error"));
+                    shell->showToast(msg, QStringLiteral("error"));
                 }
-                emit captureCompleted(false, QStringLiteral("保存当前帧失败"));
+                emit captureCompleted(false, msg);
                 return;
             }
-            if (auto* tc = TransferController::singletonSlot()) {
-                tc->saveRawImageToFile(img, localPath);
-            } else {
-                img.save(localPath, "PNG");
+            if (auto* shell = AppShellController::singletonSlot()) {
+                shell->showToast(QStringLiteral("已保存当前帧（%1）：%2")
+                                     .arg(captureFormatDisplayLabel(effFmt),
+                                          QFileInfo(localPath).fileName()),
+                                 QStringLiteral("ok"));
             }
             emit captureCompleted(true, localPath);
         });
@@ -1079,6 +1704,7 @@ void VideoPlayerItem::releaseSceneGraphTexturesAsync() {
 }
 
 void VideoPlayerItem::releaseResources() {
+    destroyNativeViewport();
     releaseSceneGraphTexturesAsync();
 }
 
@@ -1092,7 +1718,7 @@ QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
     }
 
     auto* root = static_cast<VideoRootNode*>(oldNode);
-    if (!frame || width() <= 0.0 || height() <= 0.0) {
+    if (!frame || m_nativeHdrWindowActive || width() <= 0.0 || height() <= 0.0) {
         if (root != nullptr) {
             root->setActiveChild(nullptr);
         }
@@ -1115,16 +1741,19 @@ QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
 
     QQuickWindow* win = window();
     const bool useRhi = (win != nullptr && win->rhi() != nullptr);
-    const bool canUseNv12Rhi =
-        useRhi && win->rhi()->isTextureFormatSupported(QRhiTexture::R8) &&
-        win->rhi()->isTextureFormatSupported(QRhiTexture::RG8);
+    const bool isP010 = (frame->format == MIAOPIC_VIDEO_FMT_P010);
+    const bool isNv12 = (frame->format == MIAOPIC_VIDEO_FMT_NV12);
+    const QRhiTexture::Format yFmt = isP010 ? QRhiTexture::R16 : QRhiTexture::R8;
+    const QRhiTexture::Format uvFmt = isP010 ? QRhiTexture::RG16 : QRhiTexture::RG8;
+    const bool canUseDualYuvRhi = useRhi && (isNv12 || isP010) &&
+                                  win->rhi()->isTextureFormatSupported(yFmt) &&
+                                  win->rhi()->isTextureFormatSupported(uvFmt);
 
-    if (canUseNv12Rhi && frame->format == MIAOPIC_VIDEO_FMT_NV12 && !frame->plane0.empty() &&
-        !frame->plane1.empty()) {
+    if (canUseDualYuvRhi && !frame->plane0.empty() && !frame->plane1.empty()) {
         if (root->nv12Node == nullptr) {
             root->nv12Node = new VideoNv12RhiNode();
-            root->nv12Node->texY = std::make_shared<ReusableVideoPlaneTexture>(QRhiTexture::R8);
-            root->nv12Node->texUV = std::make_shared<ReusableVideoPlaneTexture>(QRhiTexture::RG8);
+            root->nv12Node->texY = std::make_shared<ReusableVideoPlaneTexture>(yFmt);
+            root->nv12Node->texUV = std::make_shared<ReusableVideoPlaneTexture>(uvFmt);
             m_liveTexY = root->nv12Node->texY;
             m_liveTexUV = root->nv12Node->texUV;
         }
@@ -1133,16 +1762,17 @@ QSGNode* VideoPlayerItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*
         root->nv12Node->texY->setPendingPlane(
             frame, frame->plane0.data(),
             QSize(static_cast<int>(frame->width), static_cast<int>(frame->height)), frame->stride0,
-            gen);
+            gen, yFmt);
         root->nv12Node->texUV->setPendingPlane(
             frame, frame->plane1.data(),
             QSize(static_cast<int>(frame->width / 2), static_cast<int>(frame->height / 2)),
-            frame->stride1, gen);
+            frame->stride1, gen, uvFmt);
         root->nv12Node->setQuadRect(targetRect, frame->displayRotationDeg);
         root->nv12Node->syncMaterial(root->nv12Node->texY.get(), root->nv12Node->texUV.get(),
                                      m_grayscale, frame->colorMatrix, frame->colorFullRange,
                                      frame->hdrTransfer, frame->colorPrimaries,
-                                     /*forceDirty=*/true);
+                                     /*forceDirty=*/true, isP010, m_exposureEv, m_toneMapMode,
+                                     m_maxNits);
         root->setActiveChild(root->nv12Node);
         return root;
     }

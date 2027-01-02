@@ -78,31 +78,43 @@ void* openNativeLibrary(const QString& fullPath) {
 #endif
 }
 
-bool resolveFullApi(void* handle, MiaoVideoRuntimeApi& api) {
+bool resolveFullApi(void* handle, MiaoVideoRuntimeApi& api, uint32_t& outAbiVersion) {
+    outAbiVersion = 0;
     if (!resolveSym(handle, "miaopic_video_abi_version", api.abi_version)) return false;
-    if (api.abi_version == nullptr || api.abi_version() < 2u) return false;
+    if (api.abi_version == nullptr) return false;
+    const uint32_t abi = api.abi_version();
+    if (abi < 2u) return false;
 
-    return resolveSym(handle, "miaopic_video_probe", api.probe) &&
-           resolveSym(handle, "miaopic_video_extract_frame_rgba", api.extract_frame_rgba) &&
-           resolveSym(handle, "miaopic_video_free_buffer", api.free_buffer) &&
-           resolveSym(handle, "miaopic_video_player_create", api.player_create) &&
-           resolveSym(handle, "miaopic_video_player_destroy", api.player_destroy) &&
-           resolveSym(handle, "miaopic_video_player_open", api.player_open) &&
-           resolveSym(handle, "miaopic_video_player_close", api.player_close) &&
-           resolveSym(handle, "miaopic_video_player_play", api.player_play) &&
-           resolveSym(handle, "miaopic_video_player_pause", api.player_pause) &&
-           resolveSym(handle, "miaopic_video_player_toggle_play", api.player_toggle_play) &&
-           resolveSym(handle, "miaopic_video_player_set_speed", api.player_set_speed) &&
-           resolveSym(handle, "miaopic_video_player_set_volume", api.player_set_volume) &&
-           resolveSym(handle, "miaopic_video_player_set_muted", api.player_set_muted) &&
-           resolveSym(handle, "miaopic_video_player_set_loop", api.player_set_loop) &&
-           resolveSym(handle, "miaopic_video_player_begin_scrub", api.player_begin_scrub) &&
-           resolveSym(handle, "miaopic_video_player_scrub_to_ms", api.player_scrub_to_ms) &&
-           resolveSym(handle, "miaopic_video_player_end_scrub", api.player_end_scrub) &&
-           resolveSym(handle, "miaopic_video_player_seek_accurate_ms", api.player_seek_accurate_ms) &&
-           resolveSym(handle, "miaopic_video_player_step_forward", api.player_step_forward) &&
-           resolveSym(handle, "miaopic_video_player_step_backward", api.player_step_backward) &&
-           resolveSym(handle, "miaopic_video_convert_frame_to_rgba8", api.convert_frame_to_rgba8);
+    const bool coreOk =
+        resolveSym(handle, "miaopic_video_probe", api.probe) &&
+        resolveSym(handle, "miaopic_video_extract_frame_rgba", api.extract_frame_rgba) &&
+        resolveSym(handle, "miaopic_video_free_buffer", api.free_buffer) &&
+        resolveSym(handle, "miaopic_video_player_create", api.player_create) &&
+        resolveSym(handle, "miaopic_video_player_destroy", api.player_destroy) &&
+        resolveSym(handle, "miaopic_video_player_open", api.player_open) &&
+        resolveSym(handle, "miaopic_video_player_close", api.player_close) &&
+        resolveSym(handle, "miaopic_video_player_play", api.player_play) &&
+        resolveSym(handle, "miaopic_video_player_pause", api.player_pause) &&
+        resolveSym(handle, "miaopic_video_player_toggle_play", api.player_toggle_play) &&
+        resolveSym(handle, "miaopic_video_player_set_speed", api.player_set_speed) &&
+        resolveSym(handle, "miaopic_video_player_set_volume", api.player_set_volume) &&
+        resolveSym(handle, "miaopic_video_player_set_muted", api.player_set_muted) &&
+        resolveSym(handle, "miaopic_video_player_set_loop", api.player_set_loop) &&
+        resolveSym(handle, "miaopic_video_player_begin_scrub", api.player_begin_scrub) &&
+        resolveSym(handle, "miaopic_video_player_scrub_to_ms", api.player_scrub_to_ms) &&
+        resolveSym(handle, "miaopic_video_player_end_scrub", api.player_end_scrub) &&
+        resolveSym(handle, "miaopic_video_player_seek_accurate_ms", api.player_seek_accurate_ms) &&
+        resolveSym(handle, "miaopic_video_player_step_forward", api.player_step_forward) &&
+        resolveSym(handle, "miaopic_video_player_step_backward", api.player_step_backward) &&
+        resolveSym(handle, "miaopic_video_convert_frame_to_rgba8", api.convert_frame_to_rgba8);
+    if (!coreOk) return false;
+
+    outAbiVersion = abi;
+    if (abi >= 3u) {
+        resolveSym(handle, "miaopic_video_player_get_hdr_metadata", api.player_get_hdr_metadata);
+        resolveSym(handle, "miaopic_video_convert_frame_to_rgba16f", api.convert_frame_to_rgba16f);
+    }
+    return true;
 }
 
 void appendUniquePath(QStringList& list, const QString& path) {
@@ -196,7 +208,7 @@ std::shared_ptr<LoadedVideoRuntime> VideoRuntimeLoader::tryLoadLocked() const {
         auto rt = std::make_shared<LoadedVideoRuntime>();
         rt->nativeHandle = handle;
         rt->libraryPath = QDir::cleanPath(cand);
-        if (!resolveFullApi(handle, rt->api)) {
+        if (!resolveFullApi(handle, rt->api, rt->abiVersion)) {
             // rt 析构会自动关闭 nativeHandle
             continue;
         }
@@ -220,6 +232,17 @@ bool VideoRuntimeLoader::isAvailable() {
 QString VideoRuntimeLoader::loadedLibraryPath() const {
     std::lock_guard<std::recursive_mutex> lk(m_mu);
     return m_runtime ? m_runtime->libraryPath : QString();
+}
+
+uint32_t VideoRuntimeLoader::runtimeAbiVersion() const {
+    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    return m_runtime ? m_runtime->abiVersion : 0u;
+}
+
+bool VideoRuntimeLoader::hdrVideoSupported() const {
+    std::lock_guard<std::recursive_mutex> lk(m_mu);
+    return m_runtime != nullptr && m_runtime->abiVersion >= 3u &&
+           m_runtime->api.convert_frame_to_rgba16f != nullptr;
 }
 
 std::shared_ptr<LoadedVideoRuntime> VideoRuntimeLoader::acquireRuntime() {
@@ -395,6 +418,57 @@ bool VideoRuntimeLoader::convertFrameToRgba8(const std::shared_ptr<LoadedVideoRu
     runtime->api.free_buffer(rgba);
     outImage = std::move(img);
     return !outImage.isNull();
+}
+
+bool VideoRuntimeLoader::getPlayerHdrMetadata(const std::shared_ptr<LoadedVideoRuntime>& runtime,
+                                              MiaoVideoPlayer* player,
+                                              MiaoVideoHdrMetadata* outHdr) {
+    if (!runtime || player == nullptr || outHdr == nullptr) {
+        return false;
+    }
+    if (runtime->abiVersion < 3u || runtime->api.player_get_hdr_metadata == nullptr) {
+        return false;
+    }
+    return runtime->api.player_get_hdr_metadata(player, outHdr) == 0;
+}
+
+bool VideoRuntimeLoader::convertFrameToRgba16f(const std::shared_ptr<LoadedVideoRuntime>& runtime,
+                                               const VideoFrameBuffer& frame, bool mirrorX,
+                                               bool mirrorY, int userRotationDeg,
+                                               std::vector<uint16_t>& outRgba16f, uint32_t& outW,
+                                               uint32_t& outH, float& outPeakNits) {
+    outRgba16f.clear();
+    outW = 0;
+    outH = 0;
+    outPeakNits = 203.0f;
+    if (!runtime || runtime->abiVersion < 3u || runtime->api.convert_frame_to_rgba16f == nullptr ||
+        runtime->api.free_buffer == nullptr) {
+        return false;
+    }
+    const MiaoVideoFrameView view = frame.toView();
+    uint16_t* rawPtr = nullptr;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    size_t byteLen = 0;
+    float peakNits = 203.0f;
+    const int32_t rc = runtime->api.convert_frame_to_rgba16f(
+        &view, mirrorX ? 1u : 0u, mirrorY ? 1u : 0u, userRotationDeg, &rawPtr, &w, &h, &byteLen,
+        &peakNits);
+    const size_t expectedHalfCount = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    const size_t expectedBytes = expectedHalfCount * sizeof(uint16_t);
+    if (rc != 0 || rawPtr == nullptr || w == 0 || h == 0 || byteLen < expectedBytes) {
+        if (rawPtr != nullptr) {
+            runtime->api.free_buffer(reinterpret_cast<uint8_t*>(rawPtr));
+        }
+        return false;
+    }
+    outRgba16f.resize(expectedHalfCount);
+    std::memcpy(outRgba16f.data(), rawPtr, expectedBytes);
+    runtime->api.free_buffer(reinterpret_cast<uint8_t*>(rawPtr));
+    outW = w;
+    outH = h;
+    outPeakNits = peakNits;
+    return true;
 }
 
 }  // namespace miaopic

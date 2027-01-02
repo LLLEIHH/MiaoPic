@@ -93,11 +93,18 @@ struct MiaoVideoRuntimeApi {
     void (*player_step_backward)(MiaoVideoPlayer*) = nullptr;
     int32_t (*convert_frame_to_rgba8)(const MiaoVideoFrameView*, uint8_t, uint8_t, int32_t,
                                       uint8_t**, uint32_t*, uint32_t*, size_t*) = nullptr;
+
+    /* ABI v3 可选符号（兼容 ABI v2 插件时保持 nullptr） */
+    int32_t (*player_get_hdr_metadata)(MiaoVideoPlayer*, MiaoVideoHdrMetadata*) = nullptr;
+    int32_t (*convert_frame_to_rgba16f)(const MiaoVideoFrameView*, uint8_t, uint8_t, int32_t,
+                                        uint16_t**, uint32_t*, uint32_t*, size_t*,
+                                        float*) = nullptr;
 };
 
 struct LoadedVideoRuntime {
     void* nativeHandle = nullptr;
     QString libraryPath;
+    uint32_t abiVersion = 0;
     MiaoVideoRuntimeApi api{};
 
     LoadedVideoRuntime() = default;
@@ -119,6 +126,8 @@ public:
 
     [[nodiscard]] bool isAvailable();
     [[nodiscard]] QString loadedLibraryPath() const;
+    [[nodiscard]] uint32_t runtimeAbiVersion() const;
+    [[nodiscard]] bool hdrVideoSupported() const;
     [[nodiscard]] std::shared_ptr<LoadedVideoRuntime> acquireRuntime();
 
     /// 根据插件发现结果同步 C++ 与 Rust 两侧视频运行时的目录与启用态。
@@ -137,6 +146,12 @@ public:
     static bool convertFrameToRgba8(const std::shared_ptr<LoadedVideoRuntime>& runtime,
                                     const VideoFrameBuffer& frame, bool mirrorX, bool mirrorY,
                                     int userRotationDeg, QImage& outImage);
+    static bool getPlayerHdrMetadata(const std::shared_ptr<LoadedVideoRuntime>& runtime,
+                                     MiaoVideoPlayer* player, MiaoVideoHdrMetadata* outHdr);
+    static bool convertFrameToRgba16f(const std::shared_ptr<LoadedVideoRuntime>& runtime,
+                                      const VideoFrameBuffer& frame, bool mirrorX, bool mirrorY,
+                                      int userRotationDeg, std::vector<uint16_t>& outRgba16f,
+                                      uint32_t& outW, uint32_t& outH, float& outPeakNits);
 
 signals:
     void aboutToUnload();

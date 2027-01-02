@@ -19,10 +19,10 @@ extern "C" {
 #define MIAOPIC_VIDEO_API __attribute__((visibility("default")))
 #endif
 
-/* ABI v2：向后完全兼容 v1 的 probe / extract_frame_rgba / free_buffer，
- * 新增纯 C 不透明句柄视频播控接口，使主程序与 miaopic_video.dll 彻底零链接耦合、支持插件商店按需热加载。
+/* ABI v3：向后完全兼容 v1（probe / extract_frame_rgba / free_buffer）与 v2（纯 C 不透明句柄播控接口），
+ * 新增 10-bit P010 零降级帧格式、HDR 静态元数据查询与线性 scRGB RGBA16F 帧导出能力。
  */
-#define MIAOPIC_VIDEO_ABI_VERSION 2u
+#define MIAOPIC_VIDEO_ABI_VERSION 3u
 
 enum MiaoVideoColorMatrix {
     MIAOPIC_VIDEO_MATRIX_BT709 = 0,
@@ -32,7 +32,8 @@ enum MiaoVideoColorMatrix {
 
 enum MiaoVideoFrameFormat {
     MIAOPIC_VIDEO_FMT_NV12 = 0,
-    MIAOPIC_VIDEO_FMT_RGBA8_PREMUL = 1
+    MIAOPIC_VIDEO_FMT_RGBA8_PREMUL = 1,
+    MIAOPIC_VIDEO_FMT_P010 = 2
 };
 
 typedef struct MiaoVideoProbeInfo {
@@ -98,6 +99,18 @@ typedef struct MiaoVideoStateSnapshot {
     MiaoVideoProbeInfo info;
     char               error_message[256];
 } MiaoVideoStateSnapshot;
+
+typedef struct MiaoVideoHdrMetadata {
+    uint8_t  is_hdr;             /* 0 = SDR, 1 = HDR (PQ or HLG) */
+    uint8_t  hdr_transfer;       /* 0 = SDR, 1 = PQ (ST.2084), 2 = HLG */
+    uint8_t  color_primaries;    /* 0 = BT.709, 1 = BT.2020, 2 = Display-P3 */
+    uint8_t  bit_depth;          /* 8 / 10 / 12 */
+    float    max_cll_nits;       /* Content Light Level MaxCLL (0 if absent) */
+    float    max_fall_nits;      /* Content Light Level MaxFALL (0 if absent) */
+    float    mastering_max_nits; /* Mastering Display max luminance (0 if absent) */
+    float    mastering_min_nits; /* Mastering Display min luminance (0 if absent) */
+    float    effective_max_nits; /* Recommended peak luminance (clamped 250..10000, default 1000) */
+} MiaoVideoHdrMetadata;
 
 typedef void (*MiaoVideoFrameCallback)(const MiaoVideoFrameView* frame, void* user_data);
 typedef void (*MiaoVideoStateCallback)(const MiaoVideoStateSnapshot* state, void* user_data);
@@ -174,6 +187,23 @@ MIAOPIC_VIDEO_API int32_t miaopic_video_convert_frame_to_rgba8(
     uint32_t* out_width,
     uint32_t* out_height,
     size_t* out_len);
+
+/* ---- ABI v3（10-bit P010 零降级管线、HDR 静态元数据与线性 scRGB RGBA16F 帧导出） ---- */
+
+MIAOPIC_VIDEO_API int32_t miaopic_video_player_get_hdr_metadata(
+    MiaoVideoPlayer* player,
+    MiaoVideoHdrMetadata* out_hdr);
+
+MIAOPIC_VIDEO_API int32_t miaopic_video_convert_frame_to_rgba16f(
+    const MiaoVideoFrameView* frame,
+    uint8_t mirror_x,
+    uint8_t mirror_y,
+    int32_t user_rotation_deg,
+    uint16_t** out_rgba16f,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    size_t* out_byte_len,
+    float* out_peak_nits);
 
 #ifdef __cplusplus
 }

@@ -25,6 +25,7 @@ namespace miaopic {
 struct HdrPixelBuffer;
 struct Lut3DBuffer;
 struct Rgba8Buffer;
+struct VideoFrameBuffer;
 
 /// 独立无边框线性 scRGB (`QRhiSwapChain::HDRExtendedSrgbLinear`) 子视口窗口（跨 Win D3D11 / macOS Metal / Linux Vulkan）。
 class HdrViewportWindow final : public QWindow {
@@ -39,10 +40,11 @@ public:
     void setGainMapBuffers(std::shared_ptr<const Rgba8Buffer> baseRgba8, QSize baseSize,
                            std::shared_ptr<const Rgba8Buffer> gainMapRgba8, QSize gainMapSize,
                            const GainMapShaderParams& params, uint64_t generation);
+    void setVideoFrame(std::shared_ptr<const VideoFrameBuffer> frame, uint64_t generation);
     void setLutBuffer(std::shared_ptr<const Lut3DBuffer> lut, uint64_t generation, bool enabled);
     void clearCpuPixelBuffers();
     void clearPixelBuffer();
-    void setImageRect(const QRectF& logicalRect, bool mirrorX, bool mirrorY);
+    void setImageRect(const QRectF& logicalRect, bool mirrorX, bool mirrorY, int rotationDeg = 0);
     void setRenderParams(float exposureEv, float maxNits, float hdrHeadroom, int toneMapMode,
                          int hdrKind, float sdrScale, bool hdrOutputMode, int bgMode,
                          int inputColorSpace = 0, bool grayscale = false);
@@ -119,13 +121,17 @@ private:
     int m_healthyFramesSinceRecovery = 0;
     QTimer m_recoveryTimer;
 
+    enum class InputSource : uint8_t { Rgba16f = 0, GainMapDual = 1, VideoYuvDual = 2 };
+
     std::shared_ptr<const HdrPixelBuffer> m_pixelBytes;
     std::shared_ptr<const Rgba8Buffer> m_baseRgba8;
     std::shared_ptr<const Rgba8Buffer> m_gainMapRgba8;
+    std::shared_ptr<const VideoFrameBuffer> m_videoFrame;
     QSize m_imageSize;
     QSize m_gainMapSize;
-    bool m_isGainMapDual = false;
-    bool m_uploadedIsRgba8 = false;
+    InputSource m_inputSource = InputSource::Rgba16f;
+    int m_uploadedTexFmt = 0;
+    int m_uploadedAuxFmt = 0;
     GainMapShaderParams m_gainMapParams;
     uint64_t m_pixelGen = 0;
     uint64_t m_uploadedGen = 0;
@@ -142,6 +148,8 @@ private:
     QRectF m_imageRect;
     bool m_mirrorX = false;
     bool m_mirrorY = false;
+    int m_userRotationDeg = 0;
+    int m_videoRotationDeg = 0;
     bool m_vbufDirty = true;
 
     float m_exposureEv = 0.0f;

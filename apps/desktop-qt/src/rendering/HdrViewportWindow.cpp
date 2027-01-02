@@ -30,6 +30,7 @@
 #include "providers/MediaRegistry.h"
 #include "rendering/HdrRhiHelpers.h"
 #include "rendering/HdrUniformMath.h"
+#include "video/VideoRuntimeLoader.h"
 
 namespace miaopic {
 
@@ -38,6 +39,20 @@ namespace {
 struct QuadVertex {
     float x, y, u, v;
 };
+
+void uploadTexture2DStrided(QRhiResourceUpdateBatch* updates, QRhiTexture* tex,
+                            const uint8_t* ptr, size_t byteLen, QSize size, uint32_t stride) {
+    if (updates == nullptr || tex == nullptr || ptr == nullptr || size.isEmpty() || stride == 0) {
+        return;
+    }
+    const size_t minBytes = static_cast<size_t>(stride) * static_cast<size_t>(size.height());
+    if (byteLen < minBytes) return;
+    QRhiTextureSubresourceUploadDescription desc(ptr, static_cast<int>(minBytes));
+    desc.setSourceSize(size);
+    desc.setDestinationTopLeft(QPoint(0, 0));
+    desc.setDataStride(stride);
+    updates->uploadTexture(tex, QRhiTextureUploadEntry(0, 0, desc));
+}
 
 QShader loadQsbShader(const QString& resourcePath) {
     QFile f(resourcePath);
@@ -114,7 +129,12 @@ void HdrViewportWindow::setPixelBuffer(std::shared_ptr<const HdrPixelBuffer> rgb
         requestUpdateIfActive();
         return;
     }
-    m_isGainMapDual = false;
+    m_inputSource = InputSource::Rgba16f;
+    m_videoFrame.reset();
+    if (m_videoRotationDeg != 0) {
+        m_videoRotationDeg = 0;
+        m_vbufDirty = true;
+    }
     m_baseRgba8.reset();
     m_gainMapRgba8.reset();
     m_gainMapSize = {};
@@ -136,13 +156,53 @@ void HdrViewportWindow::setGainMapBuffers(std::shared_ptr<const Rgba8Buffer> bas
         requestUpdateIfActive();
         return;
     }
-    m_isGainMapDual = true;
+    m_inputSource = InputSource::GainMapDual;
+    m_videoFrame.reset();
+    if (m_videoRotationDeg != 0) {
+        m_videoRotationDeg = 0;
+        m_vbufDirty = true;
+    }
     m_pixelBytes.reset();
     m_baseRgba8 = std::move(baseRgba8);
     m_gainMapRgba8 = std::move(gainMapRgba8);
     m_imageSize = baseSize;
     m_gainMapSize = gainMapSize;
     m_gainMapParams = params;
+    m_pixelGen = generation;
+    requestUpdateIfActive();
+}
+
+void HdrViewportWindow::setVideoFrame(std::shared_ptr<const VideoFrameBuffer> frame,
+                                      uint64_t generation) {
+    if (!frame ||
+        (frame->format != MIAOPIC_VIDEO_FMT_P010 && frame->format != MIAOPIC_VIDEO_FMT_NV12) ||
+        frame->width < 2 || frame->height < 2 || frame->plane0.empty() || frame->plane1.empty() ||
+        frame->stride0 == 0 || frame->stride1 == 0) {
+        clearCpuPixelBuffers();
+        requestUpdateIfActive();
+        return;
+    }
+    const size_t minY = static_cast<size_t>(frame->stride0) * static_cast<size_t>(frame->height);
+    const size_t minUv =
+        static_cast<size_t>(frame->stride1) * static_cast<size_t>(frame->height / 2u);
+    if (frame->plane0.size() < minY || frame->plane1.size() < minUv) {
+        clearCpuPixelBuffers();
+        requestUpdateIfActive();
+        return;
+    }
+    m_inputSource = InputSource::VideoYuvDual;
+    m_pixelBytes.reset();
+    m_baseRgba8.reset();
+    m_gainMapRgba8.reset();
+    const int rot = ((frame->displayRotationDeg % 360) + 360) % 360;
+    if (m_videoRotationDeg != rot) {
+        m_videoRotationDeg = rot;
+        m_vbufDirty = true;
+    }
+    m_imageSize = QSize(static_cast<int>(frame->width), static_cast<int>(frame->height));
+    m_gainMapSize =
+        QSize(static_cast<int>(frame->width / 2u), static_cast<int>(frame->height / 2u));
+    m_videoFrame = std::move(frame);
     m_pixelGen = generation;
     requestUpdateIfActive();
 }
@@ -163,7 +223,8 @@ void HdrViewportWindow::clearCpuPixelBuffers() {
     m_pixelBytes.reset();
     m_baseRgba8.reset();
     m_gainMapRgba8.reset();
-    m_isGainMapDual = false;
+    m_videoFrame.reset();
+    m_inputSource = InputSource::Rgba16f;
     m_imageSize = {};
     m_gainMapSize = {};
     m_pixelGen = 0;
@@ -173,7 +234,8 @@ void HdrViewportWindow::clearCpuPixelBuffers() {
 
 void HdrViewportWindow::clearPixelBuffer() {
     clearCpuPixelBuffers();
-    m_uploadedIsRgba8 = false;
+    m_uploadedTexFmt = 0;
+    m_uploadedAuxFmt = 0;
     m_uploadedSize = {};
     m_uploadedGainMapSize = {};
     m_texture.reset();
@@ -182,11 +244,17 @@ void HdrViewportWindow::clearPixelBuffer() {
     m_bgSrb.reset();
 }
 
-void HdrViewportWindow::setImageRect(const QRectF& logicalRect, bool mirrorX, bool mirrorY) {
-    if (m_imageRect == logicalRect && m_mirrorX == mirrorX && m_mirrorY == mirrorY) return;
+void HdrViewportWindow::setImageRect(const QRectF& logicalRect, bool mirrorX, bool mirrorY,
+                                     int rotationDeg) {
+    const int rot = ((rotationDeg % 360) + 360) % 360;
+    if (m_imageRect == logicalRect && m_mirrorX == mirrorX && m_mirrorY == mirrorY &&
+        m_userRotationDeg == rot) {
+        return;
+    }
     m_imageRect = logicalRect;
     m_mirrorX = mirrorX;
     m_mirrorY = mirrorY;
+    m_userRotationDeg = rot;
     m_vbufDirty = true;
     requestUpdateIfActive();
 }
@@ -528,7 +596,8 @@ void HdrViewportWindow::releaseGpuResources() {
     m_hasSwapChain = m_scrgbActive = false;
     m_uploadedGen = 0;
     m_exposedPresentedGen = 0;
-    m_uploadedIsRgba8 = false;
+    m_uploadedTexFmt = 0;
+    m_uploadedAuxFmt = 0;
     m_uploadedSize = {};
     m_uploadedGainMapSize = {};
     m_uploadedLutGen = 0;
@@ -602,15 +671,24 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
         return false;
     }
     if (m_imageSize.isEmpty()) return false;
-    if (m_isGainMapDual) {
-        if (!m_baseRgba8 || !m_gainMapRgba8 || m_gainMapSize.isEmpty()) return false;
-        if (m_baseRgba8->byteLength() < static_cast<qsizetype>(m_imageSize.width()) * m_imageSize.height() * 4 ||
-            m_gainMapRgba8->byteLength() < static_cast<qsizetype>(m_gainMapSize.width()) * m_gainMapSize.height() * 4) {
+    const bool isVideoYuv = (m_inputSource == InputSource::VideoYuvDual);
+    const bool isGainMapDual = (m_inputSource == InputSource::GainMapDual);
+    bool videoIsP010 = false;
+    if (isVideoYuv) {
+        if (!m_videoFrame || m_gainMapSize.isEmpty() || m_videoFrame->plane0.empty() ||
+            m_videoFrame->plane1.empty()) {
+            return false;
+        }
+        videoIsP010 = (m_videoFrame->format == MIAOPIC_VIDEO_FMT_P010);
+    } else if (isGainMapDual) {
+        if (!m_baseRgba8 || !m_gainMapRgba8 || m_gainMapSize.isEmpty() ||
+            !hasValidTexture2DBytes(m_baseRgba8->byteLength(), m_imageSize, 4u) ||
+            !hasValidTexture2DBytes(m_gainMapRgba8->byteLength(), m_gainMapSize, 4u)) {
             return false;
         }
     } else {
         if (!m_pixelBytes ||
-            m_pixelBytes->byteLength() < static_cast<qsizetype>(m_imageSize.width()) * m_imageSize.height() * 8) {
+            !hasValidTexture2DBytes(m_pixelBytes->byteLength(), m_imageSize, 8u)) {
             return false;
         }
     }
@@ -620,19 +698,18 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
         return false;
     }
 
-    const bool hasValidPixels =
-        m_isGainMapDual
-            ? (m_baseRgba8 && m_gainMapRgba8 &&
-               hasValidTexture2DBytes(m_baseRgba8->byteLength(), m_imageSize, 4u) &&
-               hasValidTexture2DBytes(m_gainMapRgba8->byteLength(), m_gainMapSize, 4u))
-            : (m_pixelBytes &&
-               hasValidTexture2DBytes(m_pixelBytes->byteLength(), m_imageSize, 8u));
-    if (!hasValidPixels) {
+    const QRhiTexture::Format desiredTexFmt =
+        isVideoYuv ? (videoIsP010 ? QRhiTexture::R16 : QRhiTexture::R8)
+                   : (isGainMapDual ? QRhiTexture::RGBA8 : QRhiTexture::RGBA16F);
+    const QRhiTexture::Format desiredGmFmt =
+        isVideoYuv ? (videoIsP010 ? QRhiTexture::RG16 : QRhiTexture::RG8) : QRhiTexture::RGBA8;
+
+    if (isVideoYuv && (!m_rhi->isTextureFormatSupported(desiredTexFmt) ||
+                       !m_rhi->isTextureFormatSupported(desiredGmFmt))) {
+        latchPermanentFailure();
         return false;
     }
 
-    const QRhiTexture::Format desiredTexFmt =
-        m_isGainMapDual ? QRhiTexture::RGBA8 : QRhiTexture::RGBA16F;
     const bool allocTex =
         !m_texture || m_texture->pixelSize() != m_imageSize || m_texture->format() != desiredTexFmt;
     if (allocTex) {
@@ -648,23 +725,25 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     }
     const bool needTexUpload = allocTex || m_uploadedGen != m_pixelGen ||
                                m_uploadedSize != m_imageSize ||
-                               m_uploadedIsRgba8 != m_isGainMapDual;
+                               m_uploadedTexFmt != static_cast<int>(desiredTexFmt);
 
-    const QSize desiredGmSize = m_isGainMapDual ? m_gainMapSize : QSize(1, 1);
-    const bool allocGm = !m_gainMapTexture || m_gainMapTexture->pixelSize() != desiredGmSize;
+    const QSize desiredGmSize = (isGainMapDual || isVideoYuv) ? m_gainMapSize : QSize(1, 1);
+    const bool allocGm = !m_gainMapTexture || m_gainMapTexture->pixelSize() != desiredGmSize ||
+                         m_gainMapTexture->format() != desiredGmFmt;
     if (allocGm) {
         m_bgSrb.reset();
         m_srb.reset();
         m_uploadedGainMapSize = {};
         m_gainMapTexture.reset(
-            m_rhi->newTexture(QRhiTexture::RGBA8, desiredGmSize, 1, QRhiTexture::Flags{}));
+            m_rhi->newTexture(desiredGmFmt, desiredGmSize, 1, QRhiTexture::Flags{}));
         if (!m_gainMapTexture || !m_gainMapTexture->create()) {
             m_gainMapTexture.reset();
             return false;
         }
     }
-    const bool needGmUpload =
-        allocGm || m_uploadedGainMapSize != desiredGmSize || (m_isGainMapDual && needTexUpload);
+    const bool needGmUpload = allocGm || m_uploadedGainMapSize != desiredGmSize ||
+                              m_uploadedAuxFmt != static_cast<int>(desiredGmFmt) ||
+                              ((isGainMapDual || isVideoYuv) && needTexUpload);
 
     const bool wantLut3D =
         m_lutEnabled && m_lutBuffer && m_lutBuffer->data && m_lutBuffer->gridSize >= 2 &&
@@ -726,18 +805,31 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     QRhiResourceUpdateBatch* u = m_rhi->nextResourceUpdateBatch();
 
     if (needTexUpload) {
-        const QByteArray raw = m_isGainMapDual ? m_baseRgba8->rawView() : m_pixelBytes->rawView();
-        const quint32 bpp = m_isGainMapDual ? 4u : 8u;
-        uploadTexture2D(u, m_texture.get(), raw, m_imageSize, bpp);
+        if (isVideoYuv) {
+            uploadTexture2DStrided(u, m_texture.get(), m_videoFrame->plane0.data(),
+                                   m_videoFrame->plane0.size(), m_imageSize, m_videoFrame->stride0);
+        } else {
+            const QByteArray raw =
+                isGainMapDual ? m_baseRgba8->rawView() : m_pixelBytes->rawView();
+            const quint32 bpp = isGainMapDual ? 4u : 8u;
+            uploadTexture2D(u, m_texture.get(), raw, m_imageSize, bpp);
+        }
         m_uploadedGen = m_pixelGen;
         m_uploadedSize = m_imageSize;
-        m_uploadedIsRgba8 = m_isGainMapDual;
+        m_uploadedTexFmt = static_cast<int>(desiredTexFmt);
     }
     if (needGmUpload) {
-        static const QByteArray kDummyGm(4, '\0');
-        const QByteArray gmRaw = m_isGainMapDual ? m_gainMapRgba8->rawView() : kDummyGm;
-        uploadTexture2D(u, m_gainMapTexture.get(), gmRaw, desiredGmSize, 4u);
+        if (isVideoYuv) {
+            uploadTexture2DStrided(u, m_gainMapTexture.get(), m_videoFrame->plane1.data(),
+                                   m_videoFrame->plane1.size(), desiredGmSize,
+                                   m_videoFrame->stride1);
+        } else {
+            static const QByteArray kDummyGm(4, '\0');
+            const QByteArray gmRaw = isGainMapDual ? m_gainMapRgba8->rawView() : kDummyGm;
+            uploadTexture2D(u, m_gainMapTexture.get(), gmRaw, desiredGmSize, 4u);
+        }
         m_uploadedGainMapSize = desiredGmSize;
+        m_uploadedAuxFmt = static_cast<int>(desiredGmFmt);
     }
     if (needLutUpload) {
         if (wantLut3D) {
@@ -757,17 +849,45 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     const float h = static_cast<float>(std::max(1, height()));
     if (m_vbufDirty) {
         const QRectF r = m_imageRect.isEmpty() ? QRectF(0.0, 0.0, w, h) : m_imageRect;
-        const float u0 = m_mirrorX ? 1.0f : 0.0f, u1 = 1.0f - u0;
-        const float v0 = m_mirrorY ? 1.0f : 0.0f, v1 = 1.0f - v0;
+        const int totalRot = (((m_videoRotationDeg + m_userRotationDeg) % 360) + 360) % 360;
+        // 顶点顺序：TL, BL, TR, BR（TriangleStrip）
+        std::array<float, 2> uvTL = {0.0f, 0.0f};
+        std::array<float, 2> uvBL = {0.0f, 1.0f};
+        std::array<float, 2> uvTR = {1.0f, 0.0f};
+        std::array<float, 2> uvBR = {1.0f, 1.0f};
+        if (totalRot == 90) {
+            uvTL = {0.0f, 1.0f};
+            uvBL = {1.0f, 1.0f};
+            uvTR = {0.0f, 0.0f};
+            uvBR = {1.0f, 0.0f};
+        } else if (totalRot == 180) {
+            uvTL = {1.0f, 1.0f};
+            uvBL = {1.0f, 0.0f};
+            uvTR = {0.0f, 1.0f};
+            uvBR = {0.0f, 0.0f};
+        } else if (totalRot == 270) {
+            uvTL = {1.0f, 0.0f};
+            uvBL = {0.0f, 0.0f};
+            uvTR = {1.0f, 1.0f};
+            uvBR = {0.0f, 1.0f};
+        }
+        if (m_mirrorX) {
+            std::swap(uvTL, uvTR);
+            std::swap(uvBL, uvBR);
+        }
+        if (m_mirrorY) {
+            std::swap(uvTL, uvBL);
+            std::swap(uvTR, uvBR);
+        }
         const QuadVertex verts[8] = {
             {0.0f, 0.0f, 0.0f, 0.0f},
             {0.0f, h, 0.0f, 1.0f},
             {w, 0.0f, 1.0f, 0.0f},
             {w, h, 1.0f, 1.0f},
-            {static_cast<float>(r.left()), static_cast<float>(r.top()), u0, v0},
-            {static_cast<float>(r.left()), static_cast<float>(r.bottom()), u0, v1},
-            {static_cast<float>(r.right()), static_cast<float>(r.top()), u1, v0},
-            {static_cast<float>(r.right()), static_cast<float>(r.bottom()), u1, v1},
+            {static_cast<float>(r.left()), static_cast<float>(r.top()), uvTL[0], uvTL[1]},
+            {static_cast<float>(r.left()), static_cast<float>(r.bottom()), uvBL[0], uvBL[1]},
+            {static_cast<float>(r.right()), static_cast<float>(r.top()), uvTR[0], uvTR[1]},
+            {static_cast<float>(r.right()), static_cast<float>(r.bottom()), uvBR[0], uvBR[1]},
         };
         u->updateDynamicBuffer(m_vbuf.get(), 0, sizeof(verts), verts);
         m_vbufDirty = false;
@@ -788,7 +908,17 @@ bool HdrViewportWindow::renderFrame(bool allowUnexposed) {
     ubo.hdrOutputMode = (m_scrgbActive && m_hdrOutputMode) ? 1 : 0;
     ubo.inputColorSpace = m_inputColorSpace;
     ubo.lutEnabled = wantLut3D ? 1 : 0;
-    fillGainMapUniforms(ubo, m_isGainMapDual, m_gainMapParams);
+    if (isVideoYuv) {
+        VideoYuvShaderParams vp{};
+        vp.colorMatrix = m_videoFrame->colorMatrix;
+        vp.fullRange = m_videoFrame->colorFullRange;
+        vp.isP010 = videoIsP010;
+        vp.hdrTransfer = m_videoFrame->hdrTransfer;
+        vp.colorPrimaries = m_videoFrame->colorPrimaries;
+        fillVideoYuvUniforms(ubo, vp);
+    } else {
+        fillGainMapUniforms(ubo, isGainMapDual, m_gainMapParams);
+    }
     setHdrGrayscaleUniform(ubo, m_grayscale ? 1.0f : 0.0f);
     fillBt2390Uniforms(ubo);
     u->updateDynamicBuffer(m_ubuf.get(), 0, sizeof(ubo), &ubo);

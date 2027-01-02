@@ -378,6 +378,9 @@ pub fn enrich_single_asset_on_demand(
         let Ok((decoded, probe)) = super::video::extract_video_frame_rgba(abs_path, -1, 384) else {
             return Ok(false);
         };
+        let video_color_mode = if probe.is_hdr() { "HDR".to_string() } else { "RGB".to_string() };
+        let video_bit_depth = probe.inferred_bit_depth();
+        let video_hdr_type = probe.hdr_type_str().to_string();
         let mut payload = build_enrichment_from_decoded(
             asset_id,
             abs_path,
@@ -387,10 +390,10 @@ pub fn enrich_single_asset_on_demand(
             probe.width,
             probe.height,
             &source_hash,
-            "RGB".to_string(),
-            8,
+            video_color_mode,
+            video_bit_depth,
             None,
-            "none".to_string(),
+            video_hdr_type,
         );
         payload.video_meta = Some(AssetVideoMetadata::from_probe(
             strip_asset_key_prefix(asset_id),

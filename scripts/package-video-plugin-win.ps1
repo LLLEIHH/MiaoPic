@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
+    [string]$Version = "1.1.0",
     [string]$ReleaseTag = "",
     [string]$MinAppVersion = ">=1.0.3",
     [string]$OutDir = "",
@@ -103,7 +103,7 @@ $manifestObj = [ordered]@{
     id               = $PluginId
     name             = "全格式视频播放引擎 (FFmpeg)"
     version          = $Version
-    description      = "基于纯 LGPL FFmpeg 8.1 + Sonic 变速不变调 + WASAPI 音频输出的高精度视频解码引擎，支持 MP4/MOV/MKV/WebM/AVI/ProRes 等全格式播放、0.25x–3.0x 倍速、进度条拖拽、±1 逐帧步进、全分辨率截帧与视频缩略图抽帧。"
+    description      = "基于纯 LGPL FFmpeg 8.1 + Sonic 变速不变调 + WASAPI 音频输出的高精度视频解码引擎，支持 MP4/MOV/MKV/WebM/AVI/ProRes 等全格式与 10-bit HDR10 PQ/HLG（P010 零降级）视频播放、真彩 HDR 显示、UltraHDR JPG / OpenEXR HDR 截帧、0.25x–3.0x 倍速与 ±1 逐帧步进。"
     author           = "MiaoPic 官方"
     license          = "LGPL-2.1-or-later AND Apache-2.0"
     homepage         = "https://github.com/LLLEIHH/MiaoPic-Plugins"
@@ -212,13 +212,13 @@ $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 $registryEntry = [ordered]@{
     id            = $PluginId
     name          = "全格式视频播放引擎 (FFmpeg)"
-    summary       = "为 MiaoPic 解锁全格式视频播放、0.25x–3.0x 倍速、±1 逐帧步进、全分辨截帧入库与视频缩略图抽帧（安装即生效，无需重启）"
-    description   = "官方纯 LGPL FFmpeg 8.1 全格式视频解码与音频播放引擎（含 D3D11VA 硬解自动降级、HDR PQ/HLG 色调映射、Sonic 变速不变调与 WASAPI 原生音频输出）。按需独立下载，主安装包保持轻量化。"
+    summary       = "为 MiaoPic 解锁全格式与 10-bit HDR10/HLG 视频播放、真彩 HDR 显示、UltraHDR JPG / EXR 截帧入库、0.25x–3.0x 倍速与 ±1 逐帧步进（安装即生效）"
+    description   = "官方纯 LGPL FFmpeg 8.1 全格式视频解码与音频播放引擎（支持 10-bit P010 零降级 HDR10 PQ/HLG 管线、MaxCLL/Mastering Display 解析、线性 scRGB RGBA16F 帧导出、D3D11VA 硬解自动降级、Sonic 变速不变调与 WASAPI 原生音频输出）。按需独立下载，主安装包保持轻量化。"
     author        = "MiaoPic 官方"
     official      = $true
     kind          = "native-library"
     category      = "media"
-    tags          = @("video", "ffmpeg", "playback", "mp4", "mov", "mkv", "webm", "prores")
+    tags          = @("video", "ffmpeg", "hdr", "hdr10", "hlg", "ultrahdr", "10bit", "playback", "mp4", "mov", "mkv", "webm", "prores")
     icon          = "video"
     runtime       = "native-library"
     license       = "LGPL-2.1-or-later AND Apache-2.0"
@@ -230,7 +230,7 @@ $registryEntry = [ordered]@{
     latest        = [ordered]@{
         version     = $Version
         publishedAt = $publishedAt
-        changelog   = "首发版本：内置 FFmpeg 8.1 LGPL 共享运行时与 miaopic_video.dll ABI v2，支持安装即热加载与无重启卸载更新。"
+        changelog   = "v1.1.0：升级至 ABI v3（向后兼容 v2），新增 10-bit P010 零降级 HDR10 PQ/HLG 视频解码、MaxCLL/Mastering Display 元数据提取与线性 scRGB RGBA16F 帧导出，全面支持真彩 HDR 视频显示与默认 UltraHDR JPG / OpenEXR 16-bit HDR 截帧。"
         packages    = [ordered]@{
             "win-x64" = [ordered]@{
                 url    = $downloadUrl

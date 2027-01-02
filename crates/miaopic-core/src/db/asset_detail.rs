@@ -44,6 +44,7 @@ pub struct AssetDetail {
     pub bit_depth: i64,
     pub icc_profile: Option<String>,
     pub hdr_type: String,
+    pub is_hdr: bool,
     pub media_kind: String,
     pub duration_ms: i64,
     pub rating: i64,
@@ -136,6 +137,8 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
             [asset_id],
             |r| {
                 let (rp, rel): (String, String) = (r.get(15)?, r.get(16)?);
+                let hdr_type = r.get::<_, String>(20).unwrap_or_else(|_| "none".to_string());
+                let is_hdr = !hdr_type.is_empty() && hdr_type != "none";
                 Ok(AssetDetail {
                     id: r.get(0)?,
                     file_name: r.get(1)?,
@@ -148,7 +151,8 @@ pub fn asset_detail(conn: &Connection, asset_id: &str) -> MiaoResult<Option<Asse
                     color_mode: r.get(8)?,
                     bit_depth: r.get(9)?,
                     icc_profile: r.get(19)?,
-                    hdr_type: r.get::<_, String>(20).unwrap_or_else(|_| "none".to_string()),
+                    hdr_type,
+                    is_hdr,
                     media_kind: r.get::<_, String>(21).unwrap_or_else(|_| "image".to_string()),
                     duration_ms: r.get::<_, i64>(22).unwrap_or(0),
                     rating: r.get(10)?,

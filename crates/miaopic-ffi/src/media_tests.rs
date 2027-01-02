@@ -479,3 +479,236 @@ fn thumb_stats_is_read_only_and_does_not_initialize_engine() {
         "miaopic_thumb_stats 必须保持严格只读，未初始化引擎时不得懒创建 thumb_cache.db 或线程池"
     );
 }
+
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+    let mant = (bits >> 13) & 0x3FF;
+    if exp <= 0 {
+        sign
+    } else if exp >= 31 {
+        sign | 0x7C00
+    } else {
+        sign | ((exp as u16) << 10) | (mant as u16)
+    }
+}
+
+#[test]
+fn encode_hdr_frame_ffi_supports_ultrahdr_exr_png_and_rejects_invalid_inputs() {
+    use crate::{miaopic_ffi_bytes_result_free, miaopic_media_encode_hdr_frame};
+
+    let (w, h) = (32u32, 24u32);
+    let mid = f32_to_f16_bits(0.5);
+    let peak = f32_to_f16_bits(4.0);
+    let one = f32_to_f16_bits(1.0);
+    let mut rgba16f = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { mid } else { peak };
+            rgba16f.extend_from_slice(&[v, v, v, one]);
+        }
+    }
+
+    unsafe {
+        // 1) UltraHDR JPEG
+        let fmt_uhdr = CString::new("ultrahdr").unwrap();
+        let r_uhdr = miaopic_media_encode_hdr_frame(
+            rgba16f.as_ptr(),
+            rgba16f.len(),
+            w,
+            h,
+            1000.0,
+            fmt_uhdr.as_ptr(),
+            95,
+            0.0,
+            0,
+        );
+        assert_eq!(r_uhdr.status.code, MiaoFfiErrorCode::Ok);
+        assert!(!r_uhdr.data_ptr.is_null() && r_uhdr.data_len > 0);
+        let uhdr_slice = std::slice::from_raw_parts(r_uhdr.data_ptr, r_uhdr.data_len);
+        assert!(uhdr_slice.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(miaopic_core::media::hdr::ultrahdr::probe_ultrahdr(uhdr_slice).is_some());
+        miaopic_ffi_bytes_result_free(r_uhdr);
+
+        // 2) OpenEXR
+        let fmt_exr = CString::new("exr").unwrap();
+        let r_exr = miaopic_media_encode_hdr_frame(
+            rgba16f.as_ptr(),
+            rgba16f.len(),
+            w,
+            h,
+            1000.0,
+            fmt_exr.as_ptr(),
+            95,
+            0.0,
+            0,
+        );
+        assert_eq!(r_exr.status.code, MiaoFfiErrorCode::Ok);
+        assert!(!r_exr.data_ptr.is_null() && r_exr.data_len > 0);
+        let exr_slice = std::slice::from_raw_parts(r_exr.data_ptr, r_exr.data_len);
+        assert!(exr_slice.starts_with(&[0x76, 0x2F, 0x31, 0x01]));
+        assert!(miaopic_core::media::hdr::exr::probe_exr_metadata(exr_slice).is_some());
+        miaopic_ffi_bytes_result_free(r_exr);
+
+        // 3) SDR PNG
+        let fmt_png = CString::new("png").unwrap();
+        let r_png = miaopic_media_encode_hdr_frame(
+            rgba16f.as_ptr(),
+            rgba16f.len(),
+            w,
+            h,
+            1000.0,
+            fmt_png.as_ptr(),
+            95,
+            0.0,
+            1,
+        );
+        assert_eq!(r_png.status.code, MiaoFfiErrorCode::Ok);
+        assert!(!r_png.data_ptr.is_null() && r_png.data_len > 0);
+        let png_slice = std::slice::from_raw_parts(r_png.data_ptr, r_png.data_len);
+        assert!(png_slice.starts_with(b"\x89PNG\r\n\x1a\n"));
+        miaopic_ffi_bytes_result_free(r_png);
+
+        // 4) 错误处理：空指针 / 零尺寸 / 缓冲过短
+        let r_null = miaopic_media_encode_hdr_frame(
+            std::ptr::null(),
+            rgba16f.len(),
+            w,
+            h,
+            1000.0,
+            fmt_uhdr.as_ptr(),
+            95,
+            0.0,
+            0,
+        );
+        assert_eq!(r_null.status.code, MiaoFfiErrorCode::InvalidArgs);
+        assert!(r_null.data_ptr.is_null());
+        miaopic_ffi_bytes_result_free(r_null);
+
+        let r_zero = miaopic_media_encode_hdr_frame(
+            rgba16f.as_ptr(),
+            rgba16f.len(),
+            0,
+            h,
+            1000.0,
+            fmt_uhdr.as_ptr(),
+            95,
+            0.0,
+            0,
+        );
+        assert_eq!(r_zero.status.code, MiaoFfiErrorCode::InvalidArgs);
+        assert!(r_zero.data_ptr.is_null());
+        miaopic_ffi_bytes_result_free(r_zero);
+
+        let r_short = miaopic_media_encode_hdr_frame(
+            rgba16f.as_ptr(),
+            16,
+            w,
+            h,
+            1000.0,
+            fmt_uhdr.as_ptr(),
+            95,
+            0.0,
+            0,
+        );
+        assert_eq!(r_short.status.code, MiaoFfiErrorCode::InvalidArgs);
+        assert!(r_short.data_ptr.is_null());
+        miaopic_ffi_bytes_result_free(r_short);
+    }
+}
+
+#[test]
+fn video_frame_import_ffi_preserves_ultrahdr_gainmap_and_lineage() {
+    use crate::clipboard_import::import_video_frame_bytes_sync;
+    use crate::{miaopic_ffi_bytes_result_free, miaopic_ffi_result_free, miaopic_media_encode_hdr_frame};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("lib.db");
+    let mut db = miaopic_core::db::Db::open(&db_path, miaopic_core::db::OpenMode::ReadWrite).unwrap();
+    miaopic_core::db::migrate::migrate(db.conn_mut()).unwrap();
+    let root = miaopic_core::db::roots::create(
+        db.conn(),
+        miaopic_core::db::roots::NewLibraryRoot {
+            name: "视频测试库",
+            root_path: &tmp.path().to_string_lossy().replace('\\', "/"),
+            volume_id: None,
+            mode: miaopic_core::db::roots::RootMode::Managed,
+        },
+    )
+    .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                 natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                                 hdr_type, media_kind, duration_ms, rating, note, source_url,
+                                 is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
+             VALUES ('src_hdr_vid', ?1, 'videos/hdr.mp4', 'hdr.mp4', 'mp4', 8192, 'hdrvidhash',
+                     3840, 2160, 1.777, 'HDR', 10, 'pq', 'video', 6000, 0, '', '', 0, 0, 1, 1, 1, '')",
+            [&root.id],
+        )
+        .unwrap();
+    drop(db);
+
+    let (w, h) = (32u32, 24u32);
+    let mid = f32_to_f16_bits(0.5);
+    let peak = f32_to_f16_bits(4.0);
+    let one = f32_to_f16_bits(1.0);
+    let mut rgba16f = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let v = if x < w / 2 { mid } else { peak };
+            rgba16f.extend_from_slice(&[v, v, v, one]);
+        }
+    }
+
+    let uhdr_bytes = unsafe {
+        let fmt = CString::new("ultrahdr").unwrap();
+        let enc = miaopic_media_encode_hdr_frame(
+            rgba16f.as_ptr(),
+            rgba16f.len(),
+            w,
+            h,
+            1000.0,
+            fmt.as_ptr(),
+            95,
+            0.0,
+            0,
+        );
+        assert_eq!(enc.status.code, MiaoFfiErrorCode::Ok);
+        let bytes = std::slice::from_raw_parts(enc.data_ptr, enc.data_len).to_vec();
+        miaopic_ffi_bytes_result_free(enc);
+        bytes
+    };
+
+    let res = import_video_frame_bytes_sync(
+        &db_path,
+        &uhdr_bytes,
+        Some("hdr_frame_001.jpg".into()),
+        None,
+        Some("src_hdr_vid".into()),
+        2500,
+        75,
+    );
+    assert_eq!(res.code, MiaoFfiErrorCode::Ok);
+    let payload: serde_json::Value = unsafe {
+        let s = std::ffi::CStr::from_ptr(res.payload_json).to_str().unwrap().to_string();
+        miaopic_ffi_result_free(res);
+        serde_json::from_str(&s).unwrap()
+    };
+    let child_id = payload["assetId"].as_str().unwrap().to_string();
+
+    let ro = miaopic_core::db::Db::open(&db_path, miaopic_core::db::OpenMode::ReadOnly).unwrap();
+    let detail = miaopic_core::db::asset_detail::asset_detail(ro.conn(), &child_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.ext, "jpg");
+    assert_eq!(detail.hdr_type, "gain_map");
+    assert!(detail.is_hdr);
+    assert_eq!(detail.bit_depth, 10);
+
+    let parents = miaopic_core::db::lineage::list_parents(ro.conn(), &child_id).unwrap();
+    assert_eq!(parents.len(), 1);
+    assert_eq!(parents[0].parent_asset_id, "src_hdr_vid");
+    assert_eq!(parents[0].relation_type, "video_frame");
+}

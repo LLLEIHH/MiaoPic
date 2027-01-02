@@ -79,7 +79,7 @@ pub(crate) unsafe fn import_clipboard_async_impl(
     )
 }
 
-/// 将视频截取帧（PNG 字节流）异步入库至指定文件夹，并在 `source_asset_id` 非空时原子记录 `asset_lineage(relation_type = "video_frame")` 血缘。
+/// 将视频截取帧（支持 UltraHDR JPEG / OpenEXR / PNG 字节流）异步入库至指定文件夹，并在 `source_asset_id` 非空时原子记录 `asset_lineage(relation_type = "video_frame")` 血缘。
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn import_video_frame_async_impl(
     handle: *const MiaoEngineHandle,
@@ -148,6 +148,27 @@ pub(crate) fn import_clipboard_bytes_sync(
     target_folder_id: Option<String>,
 ) -> MiaoFfiResult {
     import_bytes_with_optional_lineage_sync(db_path, bytes, file_name, target_folder_id, None, -1, -1)
+}
+
+#[cfg(test)]
+pub(crate) fn import_video_frame_bytes_sync(
+    db_path: &Path,
+    bytes: &[u8],
+    file_name: Option<String>,
+    target_folder_id: Option<String>,
+    source_asset_id: Option<String>,
+    pts_ms: i64,
+    frame_index: i64,
+) -> MiaoFfiResult {
+    import_bytes_with_optional_lineage_sync(
+        db_path,
+        bytes,
+        file_name,
+        target_folder_id,
+        source_asset_id,
+        pts_ms,
+        frame_index,
+    )
 }
 
 fn import_bytes_with_optional_lineage_sync(

@@ -94,7 +94,21 @@ Item {
             }
             const vc = vm.videoCodec ? String(vm.videoCodec).toUpperCase() : ""
             const pf = vm.pixFmt ? String(vm.pixFmt) : ""
-            if (vc.length > 0) rows.push({ k: "视频轨", v: pf.length > 0 ? (vc + " · " + pf) : vc })
+            const bd = Number(d.bitDepth || 0)
+            if (vc.length > 0) {
+                const trackParts = [vc]
+                if (pf.length > 0) trackParts.push(pf)
+                if (bd >= 10) trackParts.push(bd + "位")
+                rows.push({ k: "视频轨", v: trackParts.join(" · ") })
+            }
+            const cPri = vm.colorPrimaries ? String(vm.colorPrimaries) : ""
+            const cTrc = vm.colorTrc ? String(vm.colorTrc) : ""
+            if (cPri.length > 0 && cPri !== "unknown" && cPri !== "reserved") {
+                const colorText = (cTrc.length > 0 && cTrc !== "unknown" && cTrc !== "reserved")
+                    ? (cPri.toUpperCase() + " · " + cTrc.toUpperCase())
+                    : cPri.toUpperCase()
+                rows.push({ k: "视频色彩", v: colorText })
+            }
             if (vm.hasAudio === true) {
                 const ac = vm.audioCodec ? String(vm.audioCodec).toUpperCase() : "AUDIO"
                 const ch = Number(vm.audioChannels || 0)

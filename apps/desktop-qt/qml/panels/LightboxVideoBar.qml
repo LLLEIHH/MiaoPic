@@ -25,9 +25,24 @@ Item {
     property real fps: 30.0
     property string status: "idle"
     property bool readOnly: false
+    property bool isHdrVideo: false
+    property string hdrKind: "none"
+    property real maxNits: 1000.0
+    property int bitDepth: 8
+    property string colorPrimariesLabel: "BT.709"
+    property bool hdrEngineSupported: true
+    property bool hdrDisplayActive: false
+    property bool simulateSdr: false
+    property bool nativeHdrWindowActive: false
+    property real exposureEv: 0.0
+    property int toneMapMode: 0
+    property string displayStatusLabel: "SDR 显示器"
 
-    readonly property bool popupOpen: speedPopup.opened || capturePopup.opened
+    readonly property bool popupOpen: speedPopup.opened || capturePopup.opened || hdrPopup.opened
     readonly property bool hovered: barHover.hovered || scrubMouse.containsMouse || scrubMouse.pressed || videoBar.popupOpen
+    readonly property bool trueHdrActive: videoBar.isHdrVideo && videoBar.hdrDisplayActive && !videoBar.simulateSdr
+    readonly property bool hdrCaptureReady: videoBar.isHdrVideo && videoBar.hdrEngineSupported
+    readonly property var toneMapLabels: ["自动", "AgX", "BT.2390", "ACES", "线性直出"]
     readonly property var speedPresets: [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0]
     readonly property real progressRatio: videoBar.durationMs > 0
         ? Math.max(0.0, Math.min(1.0, (scrubMouse.pressed ? videoBar.dragTargetMs : videoBar.positionMs) / videoBar.durationMs))
@@ -46,9 +61,23 @@ Item {
     signal toggleLoopClicked()
     signal toggleMuteClicked()
     signal volumeEdited(real vol)
-    signal captureToLibraryClicked()
+    signal exposureEvEdited(real ev)
+    signal resetExposureClicked()
+    signal cycleToneMapClicked()
+    signal toggleSimulateSdrClicked()
+    signal openPluginStoreClicked()
+    signal captureToLibraryClicked(string format)
     signal copyFrameClicked()
-    signal saveFrameAsClicked()
+    signal saveFrameAsClicked(string format)
+
+    function hdrShortLabel(): string {
+        if (videoBar.hdrKind === "hlg") return "HLG"
+        if (videoBar.hdrKind === "pq") return "HDR10"
+        return "HDR"
+    }
+
+    function toneMapLabel(mode: int): string { return toneMapLabels[mode] || "自动" }
+    function formatEv(ev: real): string { return (ev > 0.005 ? "+" : "") + ev.toFixed(1) + " EV" }
 
     function formatTime(ms: real, withTenths: bool): string {
         const clamped = Math.max(0, Math.round(ms))
@@ -84,7 +113,7 @@ Item {
 
     Item {
         id: capsule
-        implicitWidth: Math.min(Math.max(420, videoBar.maxAvailableWidth), 780)
+        implicitWidth: Math.min(Math.max(420, videoBar.maxAvailableWidth), 840)
         implicitHeight: 66
         width: implicitWidth
         height: implicitHeight
@@ -302,6 +331,195 @@ Item {
 
                 Item { Layout.fillWidth: true }
 
+                // HDR 视频紧凑状态徽标 + 向上玻璃调参弹层（不额外堆叠第三条悬浮栏）
+                Rectangle {
+                    id: hdrPillBtn
+                    visible: videoBar.isHdrVideo
+                    implicitWidth: hdrPillRow.implicitWidth + 12
+                    implicitHeight: 22
+                    radius: Theme.radiusXs
+                    color: videoBar.trueHdrActive ? Theme.accentSoft : Theme.bgChip
+                    border.width: 1
+                    border.color: (hdrPillMouse.containsMouse || hdrPopup.opened)
+                        ? Theme.borderStrong
+                        : (videoBar.trueHdrActive ? Theme.accentRing : Theme.borderSubtle)
+                    Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                    Behavior on border.color { ColorAnimation { duration: Theme.animMicro } }
+
+                    RowLayout {
+                        id: hdrPillRow
+                        anchors.centerIn: parent
+                        spacing: 5
+                        Rectangle {
+                            implicitWidth: 6; implicitHeight: 6; radius: 3
+                            color: videoBar.trueHdrActive ? Theme.starActive : Theme.textMuted
+                        }
+                        MText {
+                            text: videoBar.hdrShortLabel() + (videoBar.simulateSdr ? " · SDR" : "")
+                            color: videoBar.trueHdrActive ? Theme.starActive : Theme.textSecondary
+                            fontSize: Theme.fontSize2xs
+                            fontFamily: Theme.fontMono
+                            fontWeight: Theme.weightEmphasis
+                        }
+                    }
+
+                    MouseArea {
+                        id: hdrPillMouse
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: hdrPopup.opened ? hdrPopup.close() : hdrPopup.open()
+                    }
+                    MTooltip {
+                        visible: hdrPillMouse.containsMouse && !hdrPopup.opened
+                        text: videoBar.trueHdrActive
+                            ? (videoBar.hdrShortLabel() + " · " + videoBar.displayStatusLabel + "（点击调节 HDR 显示）")
+                            : (videoBar.hdrShortLabel() + " · " + (videoBar.simulateSdr ? "模拟 SDR 对比中" : "SDR 色调映射") + "（点击调节曝光与映射）")
+                    }
+
+                    Popup {
+                        id: hdrPopup
+                        x: Math.round((hdrPillBtn.width - width) * 0.5)
+                        y: -implicitHeight - 10
+                        width: 264; padding: 10; modal: false; focus: true; popupType: Popup.Item
+                        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+                        background: GlassSurface {
+                            enableBackdropBlur: false
+                            tintColor: Theme.bgPopover; borderColor: Theme.borderHud
+                            cornerRadius: Theme.radiusMd; enableShadow: true; enableHighlight: true
+                        }
+
+                        contentItem: ColumnLayout {
+                            spacing: 8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Rectangle {
+                                    implicitWidth: 6; implicitHeight: 6; radius: 3
+                                    color: videoBar.trueHdrActive ? Theme.starActive : Theme.textMuted
+                                }
+                                MText {
+                                    Layout.fillWidth: true
+                                    text: videoBar.hdrShortLabel() + " · " + videoBar.bitDepth + "-bit · " + videoBar.colorPrimariesLabel
+                                    color: Theme.textPrimary
+                                    fontSize: Theme.fontSizeXs
+                                    fontWeight: Theme.weightEmphasis
+                                    elideRight: true
+                                }
+                                MText {
+                                    text: Math.round(videoBar.maxNits) + " nits"
+                                    color: Theme.textMuted
+                                    fontSize: Theme.fontSize2xs
+                                    fontFamily: Theme.fontMono
+                                    tabularNums: true
+                                }
+                            }
+
+                            MText {
+                                Layout.fillWidth: true
+                                text: videoBar.hdrDisplayActive
+                                    ? (videoBar.simulateSdr ? "当前为模拟 SDR 预览（点击下方按钮切回真彩）" : ("正在输出真彩 HDR · " + videoBar.displayStatusLabel))
+                                    : "当前显示器未启用系统 HDR，已实时执行 BT.2390 色调映射"
+                                color: Theme.textSecondary
+                                fontSize: Theme.fontSize2xs
+                                wrapMode: Text.WordWrap
+                            }
+
+                            MButton {
+                                visible: videoBar.hdrDisplayActive
+                                Layout.fillWidth: true
+                                text: videoBar.simulateSdr ? "切回真彩 HDR 输出" : "切换模拟 SDR 对比"
+                                compact: true; variant: "ghost"
+                                active: videoBar.simulateSdr
+                                onClicked: videoBar.toggleSimulateSdrClicked()
+                            }
+
+                            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.borderSubtle }
+
+                            // 曝光补偿滑块
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                MText { text: "曝光"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                                Slider {
+                                    id: videoEvSlider
+                                    Layout.fillWidth: true; implicitHeight: 20
+                                    from: -3.0; to: 3.0; stepSize: 0.1
+                                    value: videoBar.exposureEv
+                                    onMoved: videoBar.exposureEvEdited(value)
+                                    background: Rectangle {
+                                        x: videoEvSlider.leftPadding
+                                        y: videoEvSlider.topPadding + videoEvSlider.availableHeight / 2 - height / 2
+                                        implicitWidth: 110; implicitHeight: 3
+                                        width: videoEvSlider.availableWidth; height: implicitHeight
+                                        radius: 1.5; color: Theme.sliderTrack
+                                        Rectangle { width: videoEvSlider.visualPosition * parent.width; height: parent.height; radius: 1.5; color: Theme.accent }
+                                    }
+                                    handle: Rectangle {
+                                        x: videoEvSlider.leftPadding + videoEvSlider.visualPosition * (videoEvSlider.availableWidth - width)
+                                        y: videoEvSlider.topPadding + videoEvSlider.availableHeight / 2 - height / 2
+                                        implicitWidth: 11; implicitHeight: 11; radius: 5.5
+                                        color: videoEvSlider.pressed ? Theme.accent : Theme.sliderThumb
+                                        border.width: 2; border.color: Theme.accent
+                                    }
+                                }
+                                MButton {
+                                    text: videoBar.formatEv(videoBar.exposureEv)
+                                    compact: true; variant: "ghost"
+                                    active: Math.abs(videoBar.exposureEv) > 0.05
+                                    onClicked: videoBar.resetExposureClicked()
+                                }
+                            }
+
+                            // 色调映射算子
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                MText { Layout.fillWidth: true; text: "色调映射"; color: Theme.textMuted; fontSize: Theme.fontSizeXs }
+                                MButton {
+                                    text: videoBar.toneMapLabel(videoBar.toneMapMode)
+                                    compact: true; variant: "ghost"
+                                    active: videoBar.toneMapMode !== 0
+                                    onClicked: videoBar.cycleToneMapClicked()
+                                }
+                            }
+
+                            // 旧版 v1.0.0 ABI v2 插件升级提示
+                            Rectangle {
+                                visible: !videoBar.hdrEngineSupported
+                                Layout.fillWidth: true
+                                implicitHeight: upgradeCol.implicitHeight + 12
+                                radius: Theme.radiusSm
+                                color: Theme.bgChip
+                                border.width: 1
+                                border.color: Theme.borderSubtle
+
+                                ColumnLayout {
+                                    id: upgradeCol
+                                    anchors { fill: parent; margins: 6 }
+                                    spacing: 6
+                                    MText {
+                                        Layout.fillWidth: true
+                                        text: "当前视频引擎插件版本较低，升级至 v1.1.0 可解锁 10-bit P010 直出与 UltraHDR JPG 截帧。"
+                                        color: Theme.textSecondary
+                                        fontSize: Theme.fontSize2xs
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    MButton {
+                                        Layout.fillWidth: true
+                                        text: "前往插件商店更新引擎"
+                                        compact: true; variant: "primary"
+                                        onClicked: {
+                                            hdrPopup.close()
+                                            videoBar.openPluginStoreClicked()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 倍速选择胶囊（向上弹出 Atelier 玻璃菜单）
                 MButton {
                     id: speedBtn
@@ -456,7 +674,7 @@ Item {
                                 }
                                 MText {
                                     Layout.alignment: Qt.AlignVCenter
-                                    text: "截帧入库"
+                                    text: videoBar.hdrCaptureReady ? "截 HDR 帧" : "截帧入库"
                                     color: capturePrimaryMouse.containsMouse ? Theme.textPrimary : Theme.textBody
                                     fontSize: Theme.fontSizeXs
                                     fontWeight: Theme.weightMedium
@@ -468,13 +686,15 @@ Item {
                                 anchors.fill: parent; hoverEnabled: true
                                 enabled: !videoBar.readOnly
                                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                onClicked: videoBar.captureToLibraryClicked()
+                                onClicked: videoBar.captureToLibraryClicked("auto")
                             }
                             MTooltip {
                                 visible: capturePrimaryMouse.containsMouse && !capturePopup.opened
                                 text: videoBar.readOnly
                                     ? "只读模式不可入库（可展开菜单复制或另存当前帧）"
-                                    : "截取当前帧并直接入库到当前文件夹（记录血缘 · Ctrl+Shift+S）"
+                                    : (videoBar.hdrCaptureReady
+                                        ? "截取当前帧为 UltraHDR JPG 并直接入库（记录血缘 · Ctrl+Shift+S）"
+                                        : "截取当前帧并直接入库到当前文件夹（记录血缘 · Ctrl+Shift+S）")
                             }
                         }
 
@@ -501,9 +721,10 @@ Item {
 
                             Popup {
                                 id: capturePopup
-                                x: width > 0 ? (captureMenuBtn.width - width) : -160
+                                x: width > 0 ? (captureMenuBtn.width - width) : -180
                                 y: -implicitHeight - 10
-                                width: 204; padding: 5; modal: false; focus: true; popupType: Popup.Item
+                                width: videoBar.hdrCaptureReady ? 236 : 204
+                                padding: 5; modal: false; focus: true; popupType: Popup.Item
                                 closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
 
                                 background: GlassSurface {
@@ -516,37 +737,66 @@ Item {
                                     spacing: 2
 
                                     Repeater {
-                                        model: [
-                                            { id: "library", icon: "camera", label: "截取并入库（记录血缘）", shortcut: "Ctrl+Shift+S", disabled: videoBar.readOnly },
-                                            { id: "copy", icon: "copy", label: "复制当前帧到剪贴板", shortcut: "Ctrl+C", disabled: false },
-                                            { id: "save", icon: "download", label: "另存当前帧为 PNG…", shortcut: "", disabled: false }
+                                        model: videoBar.hdrCaptureReady ? [
+                                            { id: "lib_ultrahdr", icon: "camera", label: "入库 · UltraHDR JPG（默认）", disabled: videoBar.readOnly, divider: false },
+                                            { id: "lib_exr", icon: "layers", label: "入库 · OpenEXR 16-bit HDR", disabled: videoBar.readOnly, divider: false },
+                                            { id: "lib_png", icon: "camera", label: "入库 · SDR PNG（色调映射）", disabled: videoBar.readOnly, divider: false },
+                                            { id: "div1", icon: "", label: "", disabled: true, divider: true },
+                                            { id: "save_ultrahdr", icon: "download", label: "另存为 UltraHDR JPG…", disabled: false, divider: false },
+                                            { id: "save_exr", icon: "download", label: "另存为 OpenEXR 16-bit…", disabled: false, divider: false },
+                                            { id: "save_png", icon: "download", label: "另存为 SDR PNG…", disabled: false, divider: false },
+                                            { id: "div2", icon: "", label: "", disabled: true, divider: true },
+                                            { id: "copy", icon: "copy", label: "复制当前帧位图 (SDR)", disabled: false, divider: false }
+                                        ] : [
+                                            { id: "library", icon: "camera", label: "截取并入库（记录血缘）", disabled: videoBar.readOnly, divider: false },
+                                            { id: "copy", icon: "copy", label: "复制当前帧到剪贴板", disabled: false, divider: false },
+                                            { id: "save", icon: "download", label: "另存当前帧为 PNG…", disabled: false, divider: false }
                                         ]
-                                        delegate: Rectangle {
+                                        delegate: Item {
                                             id: capOpt
                                             required property var modelData
-                                            Layout.fillWidth: true; implicitHeight: 28; radius: Theme.radiusSm
-                                            opacity: capOpt.modelData.disabled ? Theme.disabledOpacity : 1.0
-                                            color: capOptMouse.pressed ? Theme.bgPressed
-                                                : (capOptMouse.containsMouse ? Theme.bgHover : "transparent")
-                                            Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+                                            Layout.fillWidth: true
+                                            implicitHeight: capOpt.modelData.divider ? 7 : 28
 
-                                            RowLayout {
-                                                anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
-                                                spacing: 7
-                                                MIcon { name: String(capOpt.modelData.icon); size: 13; color: Theme.textSecondary }
-                                                MText { Layout.fillWidth: true; text: String(capOpt.modelData.label); color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true }
+                                            Rectangle {
+                                                visible: capOpt.modelData.divider
+                                                anchors { left: parent.left; right: parent.right; leftMargin: 6; rightMargin: 6; verticalCenter: parent.verticalCenter }
+                                                height: 1; color: Theme.borderSubtle
                                             }
-                                            MouseArea {
-                                                id: capOptMouse
-                                                anchors.fill: parent; hoverEnabled: true
-                                                enabled: !capOpt.modelData.disabled
-                                                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                                onClicked: {
-                                                    capturePopup.close()
-                                                    const id = String(capOpt.modelData.id)
-                                                    if (id === "library") videoBar.captureToLibraryClicked()
-                                                    else if (id === "copy") videoBar.copyFrameClicked()
-                                                    else if (id === "save") videoBar.saveFrameAsClicked()
+
+                                            Rectangle {
+                                                visible: !capOpt.modelData.divider
+                                                anchors.fill: parent
+                                                radius: Theme.radiusSm
+                                                opacity: capOpt.modelData.disabled ? Theme.disabledOpacity : 1.0
+                                                color: capOptMouse.pressed ? Theme.bgPressed
+                                                    : (capOptMouse.containsMouse ? Theme.bgHover : "transparent")
+                                                Behavior on color { ColorAnimation { duration: Theme.animMicro } }
+
+                                                RowLayout {
+                                                    anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
+                                                    spacing: 7
+                                                    MIcon { name: String(capOpt.modelData.icon); size: 13; color: Theme.textSecondary }
+                                                    MText { Layout.fillWidth: true; text: String(capOpt.modelData.label); color: Theme.textBody; fontSize: Theme.fontSizeXs; elideRight: true }
+                                                }
+                                                MouseArea {
+                                                    id: capOptMouse
+                                                    anchors.fill: parent; hoverEnabled: true
+                                                    enabled: !capOpt.modelData.disabled
+                                                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                    onClicked: {
+                                                        capturePopup.close()
+                                                        const id = String(capOpt.modelData.id)
+                                                        if (id === "library") videoBar.captureToLibraryClicked("auto")
+                                                        else if (id === "lib_ultrahdr") videoBar.captureToLibraryClicked("ultrahdr")
+                                                        else if (id === "lib_exr") videoBar.captureToLibraryClicked("exr")
+                                                        else if (id === "lib_png") videoBar.captureToLibraryClicked("png")
+                                                        else if (id === "copy") videoBar.copyFrameClicked()
+                                                        else if (id === "save") videoBar.saveFrameAsClicked("auto")
+                                                        else if (id === "save_ultrahdr") videoBar.saveFrameAsClicked("ultrahdr")
+                                                        else if (id === "save_exr") videoBar.saveFrameAsClicked("exr")
+                                                        else if (id === "save_png") videoBar.saveFrameAsClicked("png")
+                                                    }
                                                 }
                                             }
                                         }

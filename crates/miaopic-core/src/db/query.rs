@@ -42,6 +42,7 @@ pub struct AssetCard {
     pub abs_path: String,
     pub is_offline: bool,
     pub hdr_type: String,
+    pub is_hdr: bool,
     pub media_kind: String,
     pub duration_ms: i64,
     pub color_mode: String,
@@ -371,6 +372,8 @@ pub fn prefix_upper_bound(path: &str) -> String {
 /// 从行映射出卡片（列序须与 `query_spec.rs::CARD_COLS` 一致）。
 pub fn map_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetCard> {
     let (root_path, rel_path): (String, String) = (r.get(10)?, r.get(11)?);
+    let hdr_type = r.get::<_, String>(13).unwrap_or_else(|_| "none".to_string());
+    let is_hdr = !hdr_type.is_empty() && hdr_type != "none";
     Ok(AssetCard {
         id: r.get(0)?,
         file_name: r.get(1)?,
@@ -384,7 +387,8 @@ pub fn map_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetCard> {
         source_url: r.get(9)?,
         abs_path: join_root_rel(&root_path, &rel_path),
         is_offline: r.get::<_, i64>(12)? == 1,
-        hdr_type: r.get::<_, String>(13).unwrap_or_else(|_| "none".to_string()),
+        hdr_type,
+        is_hdr,
         color_mode: r.get::<_, String>(14).unwrap_or_else(|_| "RGB".to_string()),
         bit_depth: r.get::<_, i64>(15).unwrap_or(8),
         icc_profile: r.get::<_, Option<String>>(16).unwrap_or(None),

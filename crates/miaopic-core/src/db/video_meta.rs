@@ -115,10 +115,19 @@ pub fn upsert_video_metadata(conn: &Connection, m: &AssetVideoMetadata) -> MiaoR
         ts,
     ])?;
 
+    let hdr_type = crate::media::video::infer_video_hdr_type(&m.color_trc);
+    let is_hdr = hdr_type != "none";
+    let bit_depth = i64::from(crate::media::video::infer_video_bit_depth(&m.pix_fmt, is_hdr));
     conn.prepare_cached(
-        "UPDATE assets SET media_kind = 'video', duration_ms = ?2 WHERE id = ?1",
+        "UPDATE assets
+         SET media_kind = 'video',
+             duration_ms = ?2,
+             hdr_type = CASE WHEN hdr_type = 'none' AND ?3 != 'none' THEN ?3 ELSE hdr_type END,
+             color_mode = CASE WHEN color_mode = 'RGB' AND ?3 != 'none' THEN 'HDR' ELSE color_mode END,
+             bit_depth = CASE WHEN bit_depth < ?4 THEN ?4 ELSE bit_depth END
+         WHERE id = ?1",
     )?
-    .execute(params![m.asset_id, m.duration_ms])?;
+    .execute(params![m.asset_id, m.duration_ms, hdr_type, bit_depth])?;
     Ok(())
 }
 
@@ -168,4 +177,109 @@ pub fn get_video_metadata(
         })
         .optional()?;
     Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::asset_detail::asset_detail;
+    use crate::db::query::{query_assets, AssetQuery};
+    use crate::db::roots::{self, NewLibraryRoot, RootMode};
+    use crate::db::{Db, OpenMode};
+
+    fn insert_video_row(conn: &Connection, id: &str, root_id: &str, name: &str) {
+        conn.execute(
+            "INSERT INTO assets (id, root_id, rel_path, file_name, ext, file_size, file_hash,
+                                 natural_width, natural_height, aspect_ratio, color_mode, bit_depth,
+                                 hdr_type, media_kind, duration_ms, rating, note, source_url,
+                                 is_offline, is_trashed, mtime_ms, imported_at, updated_at, hlc_ts)
+             VALUES (?1,?2,?3,?4,'mp4',1024,?1,1920,1080,1.777,'RGB',8,'none','video',0,0,'','',0,0,1,1,1,'')",
+            params![id, root_id, format!("videos/{name}"), name],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn upsert_video_metadata_syncs_hdr_type_bit_depth_and_surfaces_in_detail_and_hdr_filter() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut db = Db::open(tmp.path().join("hdr_vid.db"), OpenMode::ReadWrite).unwrap();
+        crate::db::migrate::migrate(db.conn_mut()).unwrap();
+        let root = roots::create(
+            db.conn(),
+            NewLibraryRoot {
+                name: "视频库",
+                root_path: &tmp.path().to_string_lossy().replace('\\', "/"),
+                volume_id: None,
+                mode: RootMode::Managed,
+            },
+        )
+        .unwrap();
+
+        insert_video_row(db.conn(), "v_pq", &root.id, "pq.mp4");
+        insert_video_row(db.conn(), "v_hlg", &root.id, "hlg.mp4");
+        insert_video_row(db.conn(), "v_sdr10", &root.id, "sdr10.mp4");
+
+        let pq_probe = VideoProbeInfo {
+            width: 3840,
+            height: 2160,
+            duration_ms: 5000,
+            video_codec: "hevc".into(),
+            pix_fmt: "yuv420p10le".into(),
+            color_primaries: "bt2020".into(),
+            color_trc: "smpte2084".into(),
+            ..Default::default()
+        };
+        let hlg_probe = VideoProbeInfo {
+            width: 3840,
+            height: 2160,
+            duration_ms: 3000,
+            video_codec: "hevc".into(),
+            pix_fmt: "p010le".into(),
+            color_primaries: "bt2020".into(),
+            color_trc: "arib-std-b67".into(),
+            ..Default::default()
+        };
+        let sdr10_probe = VideoProbeInfo {
+            width: 1920,
+            height: 1080,
+            duration_ms: 2000,
+            video_codec: "hevc".into(),
+            pix_fmt: "yuv420p10le".into(),
+            color_primaries: "bt709".into(),
+            color_trc: "bt709".into(),
+            ..Default::default()
+        };
+
+        upsert_video_metadata(db.conn(), &AssetVideoMetadata::from_probe("v_pq", "h1", &pq_probe)).unwrap();
+        upsert_video_metadata(db.conn(), &AssetVideoMetadata::from_probe("v_hlg", "h2", &hlg_probe)).unwrap();
+        upsert_video_metadata(db.conn(), &AssetVideoMetadata::from_probe("v_sdr10", "h3", &sdr10_probe)).unwrap();
+
+        let d_pq = asset_detail(db.conn(), "v_pq").unwrap().unwrap();
+        assert_eq!(d_pq.hdr_type, "pq");
+        assert!(d_pq.is_hdr);
+        assert_eq!(d_pq.bit_depth, 10);
+        assert_eq!(d_pq.color_mode, "HDR");
+
+        let d_hlg = asset_detail(db.conn(), "v_hlg").unwrap().unwrap();
+        assert_eq!(d_hlg.hdr_type, "hlg");
+        assert!(d_hlg.is_hdr);
+        assert_eq!(d_hlg.bit_depth, 10);
+
+        let d_sdr10 = asset_detail(db.conn(), "v_sdr10").unwrap().unwrap();
+        assert_eq!(d_sdr10.hdr_type, "none");
+        assert!(!d_sdr10.is_hdr);
+        assert_eq!(d_sdr10.bit_depth, 10);
+        assert_eq!(d_sdr10.color_mode, "RGB");
+
+        let hdr_cards = query_assets(
+            db.conn(),
+            &AssetQuery { only_hdr: true, ..Default::default() },
+        )
+        .unwrap();
+        let hdr_ids: Vec<&str> = hdr_cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(hdr_ids.len(), 2);
+        assert!(hdr_ids.contains(&"v_pq"));
+        assert!(hdr_ids.contains(&"v_hlg"));
+        assert!(hdr_cards.iter().all(|c| c.is_hdr));
+    }
 }

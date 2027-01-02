@@ -3,6 +3,7 @@
 pub mod avif;
 pub mod dds;
 pub mod exr;
+pub mod frame_encode;
 pub mod heif;
 pub mod isobmff;
 pub mod jxl;

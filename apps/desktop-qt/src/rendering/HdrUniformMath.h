@@ -53,6 +53,41 @@ struct alignas(16) HdrUniformBlock {
 
 static_assert(sizeof(HdrUniformBlock) == 224, "HdrUniformBlock 必须严格对齐 224 字节 std140");
 
+/// 视频双平面 YUV（P010 / NV12）着色器参数，复用 `HdrUniformBlock`（`inputMode == 2`）零 UBO 扩容直通线性 scRGB HDR 管线。
+struct VideoYuvShaderParams {
+    uint8_t colorMatrix = 0;     // 0=BT.709, 1=BT.601, 2=BT.2020
+    bool fullRange = false;
+    bool isP010 = false;
+    uint8_t hdrTransfer = 0;     // 0=SDR, 1=PQ (ST.2084), 2=HLG
+    uint8_t colorPrimaries = 0;  // MiaopicVideoAbi: 0=BT.709, 1=BT.2020, 2=Display-P3
+
+    bool operator==(const VideoYuvShaderParams&) const = default;
+};
+
+inline void fillVideoYuvUniforms(HdrUniformBlock& ubo, const VideoYuvShaderParams& p) noexcept {
+    ubo.inputMode = 2;
+    // 映射 MiaopicVideoAbi (0=BT.709, 1=BT.2020, 2=Display-P3) -> hdr_image.frag basePrimaries (0=Rec.709, 1=Display P3, 2=BT.2020)
+    if (p.colorPrimaries == 2) {
+        ubo.basePrimaries = 1;
+    } else if (p.colorPrimaries == 1) {
+        ubo.basePrimaries = 2;
+    } else {
+        ubo.basePrimaries = 0;
+    }
+    ubo.gainMapMin[0] = static_cast<float>(p.colorMatrix);
+    ubo.gainMapMin[1] = p.fullRange ? 1.0f : 0.0f;
+    ubo.gainMapMin[2] = p.isP010 ? 1.0f : 0.0f;
+    ubo.gainMapMin[3] = static_cast<float>(p.hdrTransfer);
+    for (int i = 0; i < 4; ++i) {
+        ubo.gainMapMax[i] = 0.0f;
+        ubo.gainMapGamma[i] = 0.0f;
+        ubo.gainMapOffsetSdr[i] = 0.0f;
+    }
+    for (int i = 0; i < 3; ++i) {
+        ubo.gainMapOffsetHdr[i] = 0.0f;
+    }
+}
+
 inline void setHdrGrayscaleUniform(HdrUniformBlock& ubo, float grayscale) noexcept {
     ubo.gainMapOffsetHdr[3] = std::clamp(grayscale, 0.0f, 1.0f);
 }

@@ -85,9 +85,10 @@ pub use layout::{
     MiaoLayoutHandle,
 };
 pub use media::{
-    miaopic_ffi_image_result_free, miaopic_ffi_rgba_arc_free, miaopic_ffi_rgba_vec_free,
-    miaopic_media_clear_sample_cache, miaopic_media_resolve_preview_fast,
-    miaopic_media_sample_source_pixel, miaopic_preview_cancel, MiaoFfiImageResult,
+    miaopic_ffi_bytes_result_free, miaopic_ffi_image_result_free, miaopic_ffi_rgba_arc_free,
+    miaopic_ffi_rgba_vec_free, miaopic_media_clear_sample_cache, miaopic_media_encode_hdr_frame,
+    miaopic_media_resolve_preview_fast, miaopic_media_sample_source_pixel, miaopic_preview_cancel,
+    MiaoFfiBytesResult, MiaoFfiImageResult,
 };
 pub use tile_api::{
     miaopic_media_clear_tile_cache, miaopic_media_decode_overview, miaopic_media_decode_tile,

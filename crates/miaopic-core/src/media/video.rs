@@ -128,6 +128,64 @@ pub struct VideoProbeInfo {
     pub color_trc: String,
 }
 
+/// 从容器/流 `color_trc` 推断与 `assets.hdr_type` 对齐的 HDR 编码类型（`"pq"` / `"hlg"` / `"none"`）。
+pub fn infer_video_hdr_type(color_trc: &str) -> &'static str {
+    let trc = color_trc.trim().to_ascii_lowercase();
+    if trc.is_empty() {
+        return "none";
+    }
+    if trc == "smpte2084" || trc == "pq" || trc.contains("smpte2084") || trc.contains("st2084") {
+        "pq"
+    } else if trc == "arib-std-b67"
+        || trc == "hlg"
+        || trc == "std-b67"
+        || trc.contains("std-b67")
+        || trc.contains("hlg")
+    {
+        "hlg"
+    } else {
+        "none"
+    }
+}
+
+/// 从像素格式 `pix_fmt`（及 HDR 标记）推断视频位深（8 / 10 / 12 / 16）。
+pub fn infer_video_bit_depth(pix_fmt: &str, is_hdr: bool) -> u8 {
+    let fmt = pix_fmt.trim().to_ascii_lowercase();
+    if fmt.contains("16le") || fmt.contains("16be") || fmt.contains("p016") {
+        16
+    } else if fmt.contains("12le") || fmt.contains("12be") || fmt.contains("p012") {
+        12
+    } else if is_hdr
+        || fmt.contains("p010")
+        || fmt.contains("10le")
+        || fmt.contains("10be")
+        || fmt.contains("yuv420p10")
+        || fmt.contains("yuv422p10")
+        || fmt.contains("yuv444p10")
+    {
+        10
+    } else {
+        8
+    }
+}
+
+impl VideoProbeInfo {
+    /// 返回与 `assets.hdr_type` 对齐的视频 HDR 类型字符串（`"pq"` / `"hlg"` / `"none"`）。
+    pub fn hdr_type_str(&self) -> &'static str {
+        infer_video_hdr_type(&self.color_trc)
+    }
+
+    /// 视频流是否为 HDR（PQ 或 HLG）。
+    pub fn is_hdr(&self) -> bool {
+        self.hdr_type_str() != "none"
+    }
+
+    /// 从像素格式（及 HDR 标记）推断视频位深（8 / 10 / 12 / 16）。
+    pub fn inferred_bit_depth(&self) -> u8 {
+        infer_video_bit_depth(&self.pix_fmt, self.is_hdr())
+    }
+}
+
 fn cbuf_to_string(buf: &[i8; 32]) -> String {
     let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
     String::from_utf8_lossy(&bytes).trim().to_string()
@@ -295,7 +353,7 @@ fn try_load_bridge_from(configured_dir: Option<&Path>) -> Option<(Arc<VideoBridg
                 continue;
             };
             let abi = abi_fn();
-            if abi != 1 && abi != 2 {
+            if !(1..=3).contains(&abi) {
                 continue;
             }
             let Ok(probe) = lib.get::<ProbeFn>(b"miaopic_video_probe\0") else {
@@ -503,4 +561,64 @@ pub fn extract_video_frame_rgba(
         DecodedImage { width: out_w, height: out_h, rgba, has_alpha },
         probe,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_probe_hdr_type_str_and_is_hdr_detect_pq_hlg_and_sdr() {
+        let mut info = VideoProbeInfo::default();
+        assert_eq!(info.hdr_type_str(), "none");
+        assert!(!info.is_hdr());
+
+        for trc in ["smpte2084", "SMPTE2084", "pq", "PQ", "st2084"] {
+            info.color_trc = trc.to_string();
+            assert_eq!(info.hdr_type_str(), "pq", "trc={trc}");
+            assert!(info.is_hdr(), "trc={trc}");
+        }
+
+        for trc in ["arib-std-b67", "ARIB-STD-B67", "hlg", "HLG", "std-b67"] {
+            info.color_trc = trc.to_string();
+            assert_eq!(info.hdr_type_str(), "hlg", "trc={trc}");
+            assert!(info.is_hdr(), "trc={trc}");
+        }
+
+        for trc in ["bt709", "iec61966-2-1", "unknown", ""] {
+            info.color_trc = trc.to_string();
+            assert_eq!(info.hdr_type_str(), "none", "trc={trc}");
+            assert!(!info.is_hdr(), "trc={trc}");
+        }
+    }
+
+    #[test]
+    fn video_probe_inferred_bit_depth_covers_8_10_12_16_and_hdr_fallback() {
+        let cases = [
+            ("yuv420p", "bt709", 8u8),
+            ("nv12", "", 8),
+            ("yuv420p10le", "bt709", 10),
+            ("YUV422P10BE", "", 10),
+            ("yuv444p10le", "smpte2084", 10),
+            ("p010le", "arib-std-b67", 10),
+            ("yuv420p12le", "bt709", 12),
+            ("p012be", "smpte2084", 12),
+            ("yuv420p16le", "smpte2084", 16),
+            ("p016le", "bt709", 16),
+            ("yuv420p", "smpte2084", 10),
+            ("", "arib-std-b67", 10),
+        ];
+        for (pix_fmt, color_trc, expected) in cases {
+            let info = VideoProbeInfo {
+                pix_fmt: pix_fmt.to_string(),
+                color_trc: color_trc.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(
+                info.inferred_bit_depth(),
+                expected,
+                "pix_fmt={pix_fmt}, color_trc={color_trc}"
+            );
+        }
+    }
 }

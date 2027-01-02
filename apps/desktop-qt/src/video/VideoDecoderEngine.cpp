@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -39,7 +41,7 @@ namespace {
 using SteadyClock = std::chrono::steady_clock;
 
 constexpr size_t kMaxHistoryFrames = 48;
-constexpr size_t kMaxHistoryBytes = 128u * 1024u * 1024u;
+constexpr size_t kMaxHistoryBytes = 256u * 1024u * 1024u;
 constexpr int64_t kMaxAudioBufferAheadMs = 260;
 
 double rationalToFps(int32_t num, int32_t den) noexcept {
@@ -106,6 +108,84 @@ void mirrorRgba8(std::vector<uint8_t>& rgba, uint32_t w, uint32_t h, bool mx, bo
         for (uint32_t y = 0; y < h / 2; ++y) {
             uint8_t* a = rgba.data() + static_cast<size_t>(y) * rowBytes;
             uint8_t* b = rgba.data() + static_cast<size_t>(h - 1 - y) * rowBytes;
+            std::memcpy(tmp.data(), a, rowBytes);
+            std::memcpy(a, b, rowBytes);
+            std::memcpy(b, tmp.data(), rowBytes);
+        }
+    }
+}
+
+inline uint16_t readU16Le(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8));
+}
+
+void rotateRgba16f(const uint16_t* src, uint32_t srcW, uint32_t srcH, int rotDeg,
+                   std::vector<uint16_t>& dst, uint32_t& dstW, uint32_t& dstH) {
+    const int rot = ((rotDeg % 360) + 360) % 360;
+    if (rot == 0) {
+        dstW = srcW;
+        dstH = srcH;
+        dst.assign(src, src + static_cast<size_t>(srcW) * srcH * 4u);
+        return;
+    }
+    if (rot == 180) {
+        dstW = srcW;
+        dstH = srcH;
+        dst.resize(static_cast<size_t>(dstW) * dstH * 4u);
+        for (uint32_t y = 0; y < srcH; ++y) {
+            const uint32_t dy = srcH - 1u - y;
+            for (uint32_t x = 0; x < srcW; ++x) {
+                const uint32_t dx = srcW - 1u - x;
+                std::memcpy(&dst[(static_cast<size_t>(dy) * dstW + dx) * 4u],
+                            &src[(static_cast<size_t>(y) * srcW + x) * 4u], 8u);
+            }
+        }
+        return;
+    }
+    dstW = srcH;
+    dstH = srcW;
+    dst.resize(static_cast<size_t>(dstW) * dstH * 4u);
+    if (rot == 90) {
+        for (uint32_t y = 0; y < srcH; ++y) {
+            const uint32_t dx = srcH - 1u - y;
+            for (uint32_t x = 0; x < srcW; ++x) {
+                const uint32_t dy = x;
+                std::memcpy(&dst[(static_cast<size_t>(dy) * dstW + dx) * 4u],
+                            &src[(static_cast<size_t>(y) * srcW + x) * 4u], 8u);
+            }
+        }
+    } else {
+        for (uint32_t y = 0; y < srcH; ++y) {
+            const uint32_t dx = y;
+            for (uint32_t x = 0; x < srcW; ++x) {
+                const uint32_t dy = srcW - 1u - x;
+                std::memcpy(&dst[(static_cast<size_t>(dy) * dstW + dx) * 4u],
+                            &src[(static_cast<size_t>(y) * srcW + x) * 4u], 8u);
+            }
+        }
+    }
+}
+
+void mirrorRgba16f(std::vector<uint16_t>& rgba16f, uint32_t w, uint32_t h, bool mx, bool my) {
+    if (!mx && !my) return;
+    if (mx) {
+        for (uint32_t y = 0; y < h; ++y) {
+            uint16_t* row = rgba16f.data() + static_cast<size_t>(y) * w * 4u;
+            for (uint32_t x = 0; x < w / 2u; ++x) {
+                uint16_t* a = row + static_cast<size_t>(x) * 4u;
+                uint16_t* b = row + static_cast<size_t>(w - 1u - x) * 4u;
+                for (int c = 0; c < 4; ++c) std::swap(a[c], b[c]);
+            }
+        }
+    }
+    if (my) {
+        const size_t rowHalfs = static_cast<size_t>(w) * 4u;
+        const size_t rowBytes = rowHalfs * sizeof(uint16_t);
+        std::vector<uint16_t> tmp(rowHalfs);
+        for (uint32_t y = 0; y < h / 2u; ++y) {
+            uint16_t* a = rgba16f.data() + static_cast<size_t>(y) * rowHalfs;
+            uint16_t* b = rgba16f.data() + static_cast<size_t>(h - 1u - y) * rowHalfs;
             std::memcpy(tmp.data(), a, rowBytes);
             std::memcpy(a, b, rowBytes);
             std::memcpy(b, tmp.data(), rowBytes);
@@ -183,6 +263,11 @@ struct VideoDecoderEngine::Impl {
         return publishedFrame;
     }
 
+    MiaoVideoHdrMetadata getHdrMetadata() const {
+        std::lock_guard<std::mutex> lk(frameMu);
+        return hdrMeta;
+    }
+
     // ---- FFmpeg 资源（仅 worker 线程访问） ----
     void closeMediaOnWorker() {
         audioOut.close();
@@ -226,9 +311,12 @@ struct VideoDecoderEngine::Impl {
         lookahead.clear();
         pendingAudioPkts.clear();
         probeInfo = {};
+        workerHdrMeta = {};
+        hasFrameHdrMeta = false;
         {
             std::lock_guard<std::mutex> lk(frameMu);
             publishedFrame.reset();
+            hdrMeta = {};
         }
     }
 
@@ -332,6 +420,15 @@ struct VideoDecoderEngine::Impl {
             return false;
         }
 
+        workerHdrMeta = {};
+        video_internal::extractStreamHdrMetadata(fmtCtx->streams[videoStreamIdx], nullptr,
+                                                 &workerHdrMeta);
+        hasFrameHdrMeta = false;
+        {
+            std::lock_guard<std::mutex> lk(frameMu);
+            hdrMeta = workerHdrMeta;
+        }
+
         if (!openVideoDecoderOnWorker(/*allowHw=*/true)) {
             if (!openVideoDecoderOnWorker(/*allowHw=*/false)) {
                 closeMediaOnWorker();
@@ -424,13 +521,15 @@ struct VideoDecoderEngine::Impl {
                 av_frame_free(&swTransfer);
                 return nullptr;
             }
-            swTransfer->pts = srcFrame->pts;
-            swTransfer->best_effort_timestamp = srcFrame->best_effort_timestamp;
-            swTransfer->duration = srcFrame->duration;
-            swTransfer->colorspace = srcFrame->colorspace;
-            swTransfer->color_range = srcFrame->color_range;
-            swTransfer->color_trc = srcFrame->color_trc;
-            swTransfer->color_primaries = srcFrame->color_primaries;
+            if (av_frame_copy_props(swTransfer, srcFrame) < 0) {
+                swTransfer->pts = srcFrame->pts;
+                swTransfer->best_effort_timestamp = srcFrame->best_effort_timestamp;
+                swTransfer->duration = srcFrame->duration;
+                swTransfer->colorspace = srcFrame->colorspace;
+                swTransfer->color_range = srcFrame->color_range;
+                swTransfer->color_trc = srcFrame->color_trc;
+                swTransfer->color_primaries = srcFrame->color_primaries;
+            }
             workFrame = swTransfer;
         }
 
@@ -443,6 +542,39 @@ struct VideoDecoderEngine::Impl {
 
         const AVStream* vst = fmtCtx->streams[videoStreamIdx];
         const AVCodecParameters* vpar = vst->codecpar;
+
+        // 从首帧与携带 SEI 侧数据的帧补充更新 HDR 静态元数据（保留关键帧 MaxCLL / Mastering Display）
+        if (!hasFrameHdrMeta || workFrame->nb_side_data > 0) {
+            MiaoVideoHdrMetadata frameHdr{};
+            video_internal::extractStreamHdrMetadata(vst, workFrame, &frameHdr);
+
+            MiaoVideoHdrMetadata merged = workerHdrMeta;
+            merged.hdr_transfer = frameHdr.hdr_transfer;
+            merged.color_primaries = frameHdr.color_primaries;
+            merged.is_hdr = frameHdr.is_hdr;
+            merged.bit_depth = frameHdr.bit_depth;
+            if (frameHdr.max_cll_nits > 0.0f) {
+                merged.max_cll_nits = frameHdr.max_cll_nits;
+            }
+            if (frameHdr.max_fall_nits > 0.0f) {
+                merged.max_fall_nits = frameHdr.max_fall_nits;
+            }
+            if (frameHdr.mastering_max_nits > 0.0f) {
+                merged.mastering_max_nits = frameHdr.mastering_max_nits;
+                merged.mastering_min_nits = frameHdr.mastering_min_nits;
+            }
+            merged.effective_max_nits = video_internal::computeEffectiveMaxNits(
+                merged.is_hdr, merged.max_cll_nits, merged.mastering_max_nits);
+
+            const bool changed =
+                !hasFrameHdrMeta || std::memcmp(&merged, &workerHdrMeta, sizeof(merged)) != 0;
+            hasFrameHdrMeta = true;
+            if (changed) {
+                workerHdrMeta = merged;
+                std::lock_guard<std::mutex> lk(frameMu);
+                hdrMeta = merged;
+            }
+        }
 
         auto out = std::make_shared<DecodedVideoFrame>();
         out->width = static_cast<uint32_t>(w);
@@ -469,58 +601,132 @@ struct VideoDecoderEngine::Impl {
         out->frameIndex = std::max<int64_t>(
             0, static_cast<int64_t>(std::llround((static_cast<double>(out->ptsMs) / 1000.0) * fps)));
 
-        // 偶数维度 YUV 采用 NV12 双平面 GPU 直渲（零 CPU YUV->RGB 转换），RGB/透明通道/奇数尺寸走 RGBA8 预乘
-        const bool useNv12 =
+        // 偶数维度 YUV：>8-bit 或 HDR 走 P010 零降级双平面直出，8-bit SDR 走 NV12 双平面直渲；
+        // RGB / 透明通道 / 奇数尺寸走 RGBA8 预乘。
+        const bool useDualPlaneYuv =
             !hasAlpha && !isRgbFmt && (w >= 2) && (h >= 2) && ((w & 1) == 0) && ((h & 1) == 0);
-        if (useNv12) {
-            out->format = VideoFrameFormat::Nv12;
-            const uint32_t yStride = static_cast<uint32_t>(w);
-            const uint32_t uvStride = static_cast<uint32_t>(w);
-            const uint32_t uvH = static_cast<uint32_t>(h / 2);
-            out->stride0 = yStride;
-            out->stride1 = uvStride;
-            out->plane0.resize(static_cast<size_t>(yStride) * static_cast<size_t>(h));
-            out->plane1.resize(static_cast<size_t>(uvStride) * static_cast<size_t>(uvH));
+        if (useDualPlaneYuv) {
+            const bool wantP010 = (video_internal::pixFmtBitDepth(normSrcFmt) > 8u) ||
+                                  (out->hdrTransfer != video_internal::kVideoTransferSdr);
+            if (wantP010) {
+                out->format = VideoFrameFormat::P010;
+                const uint32_t yStride = static_cast<uint32_t>(w) * 2u;
+                const uint32_t uvStride = static_cast<uint32_t>(w) * 2u;
+                const uint32_t uvH = static_cast<uint32_t>(h / 2);
+                out->stride0 = yStride;
+                out->stride1 = uvStride;
+                out->plane0.resize(static_cast<size_t>(yStride) * static_cast<size_t>(h));
+                out->plane1.resize(static_cast<size_t>(uvStride) * static_cast<size_t>(uvH));
 
-            if (srcFmt == AV_PIX_FMT_NV12) {
-                for (int row = 0; row < h; ++row) {
-                    std::memcpy(out->plane0.data() + static_cast<size_t>(row) * yStride,
-                                workFrame->data[0] +
-                                    static_cast<size_t>(row) * workFrame->linesize[0],
-                                yStride);
-                }
-                for (uint32_t row = 0; row < uvH; ++row) {
-                    std::memcpy(out->plane1.data() + static_cast<size_t>(row) * uvStride,
-                                workFrame->data[1] +
-                                    static_cast<size_t>(row) * workFrame->linesize[1],
-                                uvStride);
+                if (srcFmt == AV_PIX_FMT_P010LE) {
+                    for (int row = 0; row < h; ++row) {
+                        std::memcpy(
+                            out->plane0.data() + static_cast<size_t>(row) * yStride,
+                            workFrame->data[0] +
+                                static_cast<ptrdiff_t>(row) * workFrame->linesize[0],
+                            yStride);
+                    }
+                    for (uint32_t row = 0; row < uvH; ++row) {
+                        std::memcpy(
+                            out->plane1.data() + static_cast<size_t>(row) * uvStride,
+                            workFrame->data[1] +
+                                static_cast<ptrdiff_t>(row) * workFrame->linesize[1],
+                            uvStride);
+                    }
+                } else {
+                    ensureSws(w, h, normSrcFmt, AV_PIX_FMT_P010LE, out->colorMatrix,
+                              out->colorFullRange);
+                    if (swsCtx == nullptr) {
+                        av_frame_free(&swTransfer);
+                        return nullptr;
+                    }
+                    uint8_t* dstData[4] = {out->plane0.data(), out->plane1.data(), nullptr,
+                                           nullptr};
+                    int dstLinesize[4] = {static_cast<int>(yStride), static_cast<int>(uvStride), 0,
+                                          0};
+                    sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData,
+                              dstLinesize);
                 }
             } else {
-                ensureSws(w, h, normSrcFmt, AV_PIX_FMT_NV12, out->colorMatrix,
-                          out->colorFullRange);
-                if (swsCtx == nullptr) {
-                    av_frame_free(&swTransfer);
-                    return nullptr;
+                out->format = VideoFrameFormat::Nv12;
+                const uint32_t yStride = static_cast<uint32_t>(w);
+                const uint32_t uvStride = static_cast<uint32_t>(w);
+                const uint32_t uvH = static_cast<uint32_t>(h / 2);
+                out->stride0 = yStride;
+                out->stride1 = uvStride;
+                out->plane0.resize(static_cast<size_t>(yStride) * static_cast<size_t>(h));
+                out->plane1.resize(static_cast<size_t>(uvStride) * static_cast<size_t>(uvH));
+
+                if (srcFmt == AV_PIX_FMT_NV12) {
+                    for (int row = 0; row < h; ++row) {
+                        std::memcpy(
+                            out->plane0.data() + static_cast<size_t>(row) * yStride,
+                            workFrame->data[0] +
+                                static_cast<ptrdiff_t>(row) * workFrame->linesize[0],
+                            yStride);
+                    }
+                    for (uint32_t row = 0; row < uvH; ++row) {
+                        std::memcpy(
+                            out->plane1.data() + static_cast<size_t>(row) * uvStride,
+                            workFrame->data[1] +
+                                static_cast<ptrdiff_t>(row) * workFrame->linesize[1],
+                            uvStride);
+                    }
+                } else {
+                    ensureSws(w, h, normSrcFmt, AV_PIX_FMT_NV12, out->colorMatrix,
+                              out->colorFullRange);
+                    if (swsCtx == nullptr) {
+                        av_frame_free(&swTransfer);
+                        return nullptr;
+                    }
+                    uint8_t* dstData[4] = {out->plane0.data(), out->plane1.data(), nullptr,
+                                           nullptr};
+                    int dstLinesize[4] = {static_cast<int>(yStride), static_cast<int>(uvStride), 0,
+                                          0};
+                    sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData,
+                              dstLinesize);
                 }
-                uint8_t* dstData[4] = {out->plane0.data(), out->plane1.data(), nullptr, nullptr};
-                int dstLinesize[4] = {static_cast<int>(yStride), static_cast<int>(uvStride), 0, 0};
-                sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData, dstLinesize);
             }
         } else {
             out->format = VideoFrameFormat::Rgba8Premul;
             const uint32_t rgbaStride = static_cast<uint32_t>(w) * 4u;
             out->stride0 = rgbaStride;
             out->plane0.resize(static_cast<size_t>(rgbaStride) * static_cast<size_t>(h));
-            ensureSws(w, h, normSrcFmt, AV_PIX_FMT_RGBA, out->colorMatrix, out->colorFullRange);
-            if (swsCtx == nullptr) {
-                av_frame_free(&swTransfer);
-                return nullptr;
+
+            const float effectiveMaxNits =
+                (workerHdrMeta.effective_max_nits >= 250.0f) ? workerHdrMeta.effective_max_nits
+                                                             : 1000.0f;
+            bool toneMappedHighBit = false;
+            if (out->hdrTransfer != video_internal::kVideoTransferSdr &&
+                video_internal::pixFmtBitDepth(normSrcFmt) > 8u) {
+                ensureSws(w, h, normSrcFmt, AV_PIX_FMT_RGBA64LE, out->colorMatrix,
+                          out->colorFullRange);
+                if (swsCtx != nullptr) {
+                    std::vector<uint16_t> rgba64(static_cast<size_t>(w) * static_cast<size_t>(h) *
+                                                 4u);
+                    uint8_t* dstData[4] = {reinterpret_cast<uint8_t*>(rgba64.data()), nullptr,
+                                           nullptr, nullptr};
+                    int dstLinesize[4] = {static_cast<int>(w * 8), 0, 0, 0};
+                    sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData,
+                              dstLinesize);
+                    video_internal::toneMapRgba64ToRgba8(rgba64.data(), out->width, out->height,
+                                                         out->hdrTransfer, out->colorPrimaries,
+                                                         effectiveMaxNits, out->plane0);
+                    toneMappedHighBit = true;
+                }
             }
-            uint8_t* dstData[4] = {out->plane0.data(), nullptr, nullptr, nullptr};
-            int dstLinesize[4] = {static_cast<int>(rgbaStride), 0, 0, 0};
-            sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData, dstLinesize);
-            video_internal::applyHdrToneMapRgba8InPlace(out->plane0, out->hdrTransfer,
-                                                        out->colorPrimaries);
+            if (!toneMappedHighBit) {
+                ensureSws(w, h, normSrcFmt, AV_PIX_FMT_RGBA, out->colorMatrix, out->colorFullRange);
+                if (swsCtx == nullptr) {
+                    av_frame_free(&swTransfer);
+                    return nullptr;
+                }
+                uint8_t* dstData[4] = {out->plane0.data(), nullptr, nullptr, nullptr};
+                int dstLinesize[4] = {static_cast<int>(rgbaStride), 0, 0, 0};
+                sws_scale(swsCtx, workFrame->data, workFrame->linesize, 0, h, dstData, dstLinesize);
+                video_internal::applyHdrToneMapRgba8InPlace(out->plane0, out->hdrTransfer,
+                                                            out->colorPrimaries, effectiveMaxNits);
+            }
             out->hdrTransfer = video_internal::kVideoTransferSdr;
             out->colorPrimaries = video_internal::kVideoPrimariesBt709;
             if (hasAlpha) {
@@ -547,12 +753,12 @@ struct VideoDecoderEngine::Impl {
         if (swsCtx != nullptr) {
             const int swsCs = video_internal::swsCsFromColorMatrix(colorMatrix);
             const int srcRange = fullRange ? 1 : 0;
-            if (dstFmt == AV_PIX_FMT_RGBA) {
+            if (dstFmt == AV_PIX_FMT_RGBA || dstFmt == AV_PIX_FMT_RGBA64LE) {
                 sws_setColorspaceDetails(swsCtx, sws_getCoefficients(swsCs), srcRange,
                                          sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16,
                                          1 << 16);
-            } else if (dstFmt == AV_PIX_FMT_NV12) {
-                // 保持源 YUV 的色彩矩阵与量化范围一致，避免 YUVJ* 被静默压缩到 limited range
+            } else if (dstFmt == AV_PIX_FMT_NV12 || dstFmt == AV_PIX_FMT_P010LE) {
+                // 保持源 YUV 的色彩矩阵与量化范围一致，避免 YUVJ* 或 10-bit HDR 被静默压缩到 limited range
                 sws_setColorspaceDetails(swsCtx, sws_getCoefficients(swsCs), srcRange,
                                          sws_getCoefficients(swsCs), srcRange, 0, 1 << 16, 1 << 16);
             }
@@ -1170,8 +1376,11 @@ struct VideoDecoderEngine::Impl {
 
     mutable std::mutex frameMu;
     std::shared_ptr<const DecodedVideoFrame> publishedFrame;
+    MiaoVideoHdrMetadata hdrMeta{};
 
     // worker 独享状态
+    MiaoVideoHdrMetadata workerHdrMeta{};
+    bool hasFrameHdrMeta = false;
     AVFormatContext* fmtCtx = nullptr;
     AVCodecContext* videoDecCtx = nullptr;
     AVCodecContext* audioDecCtx = nullptr;
@@ -1291,17 +1500,337 @@ std::shared_ptr<const DecodedVideoFrame> VideoDecoderEngine::currentFrame() cons
     return m_impl->getCurrentFrame();
 }
 
+MiaoVideoHdrMetadata VideoDecoderEngine::hdrMetadata() const {
+    return m_impl->getHdrMetadata();
+}
+
+bool VideoDecoderEngine::convertFrameToRgba16f(const DecodedVideoFrame& frame, bool mirrorX,
+                                               bool mirrorY, int userRotationDeg,
+                                               std::vector<uint16_t>& outRgba16f, uint32_t& outW,
+                                               uint32_t& outH, float* outPeakNits) {
+    outRgba16f.clear();
+    outW = 0;
+    outH = 0;
+    if (outPeakNits != nullptr) {
+        *outPeakNits = video_internal::kSdrRefWhiteNits;
+    }
+    if (frame.width == 0 || frame.height == 0 || frame.plane0.empty()) return false;
+
+    const uint32_t w = frame.width;
+    const uint32_t h = frame.height;
+    const uint16_t kHalfOne = video_internal::floatToHalf(1.0f);
+    std::vector<uint16_t> rawRgba16f(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    float maxLinear = 0.0f;
+
+    auto toLinearScrgb = [&](float& r, float& g, float& b) noexcept {
+        if (frame.hdrTransfer == video_internal::kVideoTransferPq) {
+            r = video_internal::pqToLinearSdrRef(r);
+            g = video_internal::pqToLinearSdrRef(g);
+            b = video_internal::pqToLinearSdrRef(b);
+        } else if (frame.hdrTransfer == video_internal::kVideoTransferHlg) {
+            video_internal::hlgToLinearSdrRef(r, g, b, frame.colorPrimaries);
+        } else {
+            r = video_internal::srgbToLinear(r);
+            g = video_internal::srgbToLinear(g);
+            b = video_internal::srgbToLinear(b);
+        }
+        video_internal::convertPrimariesToRec709(r, g, b, frame.colorPrimaries);
+        r = std::isfinite(r) ? std::clamp(r, -16.0f, 65000.0f) : 0.0f;
+        g = std::isfinite(g) ? std::clamp(g, -16.0f, 65000.0f) : 0.0f;
+        b = std::isfinite(b) ? std::clamp(b, -16.0f, 65000.0f) : 0.0f;
+        const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        const float pixMax = std::max({lum, r, g, b});
+        if (pixMax > maxLinear) {
+            maxLinear = pixMax;
+        }
+    };
+
+    if (frame.format == VideoFrameFormat::P010 || frame.format == VideoFrameFormat::Nv12) {
+        if (frame.plane1.empty()) return false;
+        const bool isP010 = (frame.format == VideoFrameFormat::P010);
+        const uint32_t uvW = (w + 1u) / 2u;
+        const uint32_t uvH = (h + 1u) / 2u;
+        const uint32_t minStride0 = isP010 ? (w * 2u) : w;
+        const uint32_t minStride1 = isP010 ? (uvW * 4u) : (uvW * 2u);
+        const uint32_t stride0 = (frame.stride0 > 0u) ? frame.stride0 : minStride0;
+        const uint32_t stride1 = (frame.stride1 > 0u) ? frame.stride1 : minStride1;
+        if (stride0 < minStride0 || stride1 < minStride1) return false;
+        if (frame.plane0.size() < static_cast<size_t>(stride0) * (h - 1u) + minStride0 ||
+            frame.plane1.size() < static_cast<size_t>(stride1) * (uvH - 1u) + minStride1) {
+            return false;
+        }
+
+        struct UvTapX {
+            uint32_t x0;
+            uint32_t x1;
+            float wx0;
+            float wx1;
+        };
+        std::vector<UvTapX> uvTapsX(w);
+        const float maxUvX = static_cast<float>(uvW - 1u);
+        for (uint32_t x = 0; x < w; ++x) {
+            const float ux =
+                std::clamp((static_cast<float>(x) + 0.5f) * 0.5f - 0.5f, 0.0f, maxUvX);
+            const uint32_t x0 = static_cast<uint32_t>(ux);
+            const uint32_t x1 = std::min(x0 + 1u, uvW - 1u);
+            const float fx = ux - static_cast<float>(x0);
+            uvTapsX[x] = UvTapX{x0, x1, 1.0f - fx, fx};
+        }
+
+        const uint8_t* yBase = frame.plane0.data();
+        const uint8_t* uvBase = frame.plane1.data();
+        const float maxUvY = static_cast<float>(uvH - 1u);
+        uint16_t* dst = rawRgba16f.data();
+
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t* yRow = yBase + static_cast<size_t>(y) * stride0;
+            const float uy =
+                std::clamp((static_cast<float>(y) + 0.5f) * 0.5f - 0.5f, 0.0f, maxUvY);
+            const uint32_t y0 = static_cast<uint32_t>(uy);
+            const uint32_t y1 = std::min(y0 + 1u, uvH - 1u);
+            const float fy = uy - static_cast<float>(y0);
+            const float wy0 = 1.0f - fy;
+            const float wy1 = fy;
+            const uint8_t* uvRow0 = uvBase + static_cast<size_t>(y0) * stride1;
+            const uint8_t* uvRow1 = uvBase + static_cast<size_t>(y1) * stride1;
+            uint16_t* outRow = dst + static_cast<size_t>(y) * w * 4u;
+
+            if (isP010) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const float y10 =
+                        static_cast<float>(readU16Le(yRow + static_cast<size_t>(x) * 2u) >> 6);
+                    const UvTapX& tx = uvTapsX[x];
+                    const uint8_t* p00 = uvRow0 + static_cast<size_t>(tx.x0) * 4u;
+                    const uint8_t* p10 = uvRow0 + static_cast<size_t>(tx.x1) * 4u;
+                    const uint8_t* p01 = uvRow1 + static_cast<size_t>(tx.x0) * 4u;
+                    const uint8_t* p11 = uvRow1 + static_cast<size_t>(tx.x1) * 4u;
+
+                    const float uTop =
+                        tx.wx0 * static_cast<float>(readU16Le(p00) >> 6) +
+                        tx.wx1 * static_cast<float>(readU16Le(p10) >> 6);
+                    const float uBot =
+                        tx.wx0 * static_cast<float>(readU16Le(p01) >> 6) +
+                        tx.wx1 * static_cast<float>(readU16Le(p11) >> 6);
+                    const float vTop =
+                        tx.wx0 * static_cast<float>(readU16Le(p00 + 2u) >> 6) +
+                        tx.wx1 * static_cast<float>(readU16Le(p10 + 2u) >> 6);
+                    const float vBot =
+                        tx.wx0 * static_cast<float>(readU16Le(p01 + 2u) >> 6) +
+                        tx.wx1 * static_cast<float>(readU16Le(p11 + 2u) >> 6);
+                    const float u10 = wy0 * uTop + wy1 * uBot;
+                    const float v10 = wy0 * vTop + wy1 * vBot;
+
+                    float yf = 0.0f;
+                    float cb = 0.0f;
+                    float cr = 0.0f;
+                    if (frame.colorFullRange) {
+                        yf = y10 * (1.0f / 1023.0f);
+                        cb = (u10 - 512.0f) * (1.0f / 1023.0f);
+                        cr = (v10 - 512.0f) * (1.0f / 1023.0f);
+                    } else {
+                        yf = (y10 - 64.0f) * (1.0f / 876.0f);
+                        cb = (u10 - 512.0f) * (1.0f / 896.0f);
+                        cr = (v10 - 512.0f) * (1.0f / 896.0f);
+                    }
+
+                    float r = 0.0f;
+                    float g = 0.0f;
+                    float b = 0.0f;
+                    video_internal::ycbcrToRgbNormalized(yf, cb, cr, frame.colorMatrix, r, g, b);
+                    toLinearScrgb(r, g, b);
+
+                    uint16_t* px = outRow + static_cast<size_t>(x) * 4u;
+                    px[0] = video_internal::floatToHalf(r);
+                    px[1] = video_internal::floatToHalf(g);
+                    px[2] = video_internal::floatToHalf(b);
+                    px[3] = kHalfOne;
+                }
+            } else {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const float y8 = static_cast<float>(yRow[x]);
+                    const UvTapX& tx = uvTapsX[x];
+                    const uint8_t* p00 = uvRow0 + static_cast<size_t>(tx.x0) * 2u;
+                    const uint8_t* p10 = uvRow0 + static_cast<size_t>(tx.x1) * 2u;
+                    const uint8_t* p01 = uvRow1 + static_cast<size_t>(tx.x0) * 2u;
+                    const uint8_t* p11 = uvRow1 + static_cast<size_t>(tx.x1) * 2u;
+
+                    const float uTop = tx.wx0 * static_cast<float>(p00[0]) +
+                                       tx.wx1 * static_cast<float>(p10[0]);
+                    const float uBot = tx.wx0 * static_cast<float>(p01[0]) +
+                                       tx.wx1 * static_cast<float>(p11[0]);
+                    const float vTop = tx.wx0 * static_cast<float>(p00[1]) +
+                                       tx.wx1 * static_cast<float>(p10[1]);
+                    const float vBot = tx.wx0 * static_cast<float>(p01[1]) +
+                                       tx.wx1 * static_cast<float>(p11[1]);
+                    const float u8 = wy0 * uTop + wy1 * uBot;
+                    const float v8 = wy0 * vTop + wy1 * vBot;
+
+                    float yf = 0.0f;
+                    float cb = 0.0f;
+                    float cr = 0.0f;
+                    if (frame.colorFullRange) {
+                        yf = y8 * (1.0f / 255.0f);
+                        cb = (u8 - 128.0f) * (1.0f / 255.0f);
+                        cr = (v8 - 128.0f) * (1.0f / 255.0f);
+                    } else {
+                        yf = (y8 - 16.0f) * (1.0f / 219.0f);
+                        cb = (u8 - 128.0f) * (1.0f / 224.0f);
+                        cr = (v8 - 128.0f) * (1.0f / 224.0f);
+                    }
+
+                    float r = 0.0f;
+                    float g = 0.0f;
+                    float b = 0.0f;
+                    video_internal::ycbcrToRgbNormalized(yf, cb, cr, frame.colorMatrix, r, g, b);
+                    toLinearScrgb(r, g, b);
+
+                    uint16_t* px = outRow + static_cast<size_t>(x) * 4u;
+                    px[0] = video_internal::floatToHalf(r);
+                    px[1] = video_internal::floatToHalf(g);
+                    px[2] = video_internal::floatToHalf(b);
+                    px[3] = kHalfOne;
+                }
+            }
+        }
+    } else {
+        const uint32_t minStride0 = w * 4u;
+        const uint32_t stride0 = (frame.stride0 > 0u) ? frame.stride0 : minStride0;
+        if (stride0 < minStride0 ||
+            frame.plane0.size() < static_cast<size_t>(stride0) * (h - 1u) + minStride0) {
+            return false;
+        }
+        const uint8_t* srcBase = frame.plane0.data();
+        uint16_t* dst = rawRgba16f.data();
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t* srcRow = srcBase + static_cast<size_t>(y) * stride0;
+            uint16_t* outRow = dst + static_cast<size_t>(y) * w * 4u;
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t* s = srcRow + static_cast<size_t>(x) * 4u;
+                const uint8_t pa = s[3];
+                const float a = static_cast<float>(pa) * (1.0f / 255.0f);
+                float r = 0.0f;
+                float g = 0.0f;
+                float b = 0.0f;
+                if (pa == 255u) {
+                    r = static_cast<float>(s[0]) * (1.0f / 255.0f);
+                    g = static_cast<float>(s[1]) * (1.0f / 255.0f);
+                    b = static_cast<float>(s[2]) * (1.0f / 255.0f);
+                } else if (pa > 0u) {
+                    const float invA = 1.0f / static_cast<float>(pa);
+                    r = std::clamp(static_cast<float>(s[0]) * invA, 0.0f, 1.0f);
+                    g = std::clamp(static_cast<float>(s[1]) * invA, 0.0f, 1.0f);
+                    b = std::clamp(static_cast<float>(s[2]) * invA, 0.0f, 1.0f);
+                }
+                toLinearScrgb(r, g, b);
+
+                uint16_t* px = outRow + static_cast<size_t>(x) * 4u;
+                px[0] = video_internal::floatToHalf(r);
+                px[1] = video_internal::floatToHalf(g);
+                px[2] = video_internal::floatToHalf(b);
+                px[3] = video_internal::floatToHalf(a);
+            }
+        }
+    }
+
+    if (outPeakNits != nullptr) {
+        *outPeakNits = std::clamp(maxLinear * video_internal::kSdrRefWhiteNits,
+                                  video_internal::kSdrRefWhiteNits, video_internal::kPqMaxNits);
+    }
+
+    // 与 convertFrameToRgba8 严格一致的几何变换顺序：先容器旋正，再镜像，最后用户旋转
+    const int dispRot = ((frame.displayRotationDeg % 360) + 360) % 360;
+    const int userRot = ((userRotationDeg % 360) + 360) % 360;
+    if (dispRot == 0 && !mirrorX && !mirrorY && userRot == 0) {
+        outW = w;
+        outH = h;
+        outRgba16f = std::move(rawRgba16f);
+        return !outRgba16f.empty();
+    }
+
+    std::vector<uint16_t> upright;
+    uint32_t uw = 0;
+    uint32_t uh = 0;
+    if (dispRot == 0) {
+        upright = std::move(rawRgba16f);
+        uw = w;
+        uh = h;
+    } else {
+        rotateRgba16f(rawRgba16f.data(), w, h, dispRot, upright, uw, uh);
+    }
+    mirrorRgba16f(upright, uw, uh, mirrorX, mirrorY);
+    if (userRot == 0) {
+        outW = uw;
+        outH = uh;
+        outRgba16f = std::move(upright);
+    } else {
+        rotateRgba16f(upright.data(), uw, uh, userRot, outRgba16f, outW, outH);
+    }
+    return !outRgba16f.empty();
+}
+
 bool VideoDecoderEngine::convertFrameToRgba8(const DecodedVideoFrame& frame, bool mirrorX,
                                              bool mirrorY, int userRotationDeg,
                                              std::vector<uint8_t>& outRgba, uint32_t& outW,
                                              uint32_t& outH) {
+    outRgba.clear();
+    outW = 0;
+    outH = 0;
     if (frame.width == 0 || frame.height == 0 || frame.plane0.empty()) return false;
 
+    // HDR 帧走高精度线性 scRGB -> BT.2390 色调映射 -> sRGB 8-bit 管线，保留 10-bit PQ/HLG 高光与色阶精度
+    if (frame.hdrTransfer != video_internal::kVideoTransferSdr) {
+        std::vector<uint16_t> rgba16f;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        float peakNits = 1000.0f;
+        if (!convertFrameToRgba16f(frame, mirrorX, mirrorY, userRotationDeg, rgba16f, w, h,
+                                   &peakNits) ||
+            rgba16f.empty() || w == 0 || h == 0) {
+            return false;
+        }
+        const float btMaxNits =
+            std::clamp(std::max(peakNits, 1000.0f), 250.0f, video_internal::kPqMaxNits);
+        const video_internal::Bt2390Params btParams = video_internal::makeBt2390Params(btMaxNits);
+        const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+        outRgba.resize(pixelCount * 4u);
+        uint8_t* dst = outRgba.data();
+        const uint16_t* src = rgba16f.data();
+        for (size_t i = 0; i < pixelCount; ++i) {
+            const uint16_t* s = src + i * 4u;
+            float r = video_internal::halfToFloat(s[0]);
+            float g = video_internal::halfToFloat(s[1]);
+            float b = video_internal::halfToFloat(s[2]);
+            const float a = std::clamp(video_internal::halfToFloat(s[3]), 0.0f, 1.0f);
+            video_internal::toneMapBt2390ToSdr709(r, g, b, btParams);
+            dst[i * 4u + 0u] = static_cast<uint8_t>(std::lround(video_internal::linearToSrgb(r) * 255.0f));
+            dst[i * 4u + 1u] = static_cast<uint8_t>(std::lround(video_internal::linearToSrgb(g) * 255.0f));
+            dst[i * 4u + 2u] = static_cast<uint8_t>(std::lround(video_internal::linearToSrgb(b) * 255.0f));
+            dst[i * 4u + 3u] = static_cast<uint8_t>(std::lround(a * 255.0f));
+        }
+        outW = w;
+        outH = h;
+        return !outRgba.empty();
+    }
+
     std::vector<uint8_t> rawRgba;
-    if (frame.format == VideoFrameFormat::Nv12) {
+    if (frame.format == VideoFrameFormat::Nv12 || frame.format == VideoFrameFormat::P010) {
         if (frame.plane1.empty()) return false;
+        const bool isP010 = (frame.format == VideoFrameFormat::P010);
+        const uint32_t uvW = (frame.width + 1u) / 2u;
+        const uint32_t uvH = (frame.height + 1u) / 2u;
+        const uint32_t minStride0 = isP010 ? (frame.width * 2u) : frame.width;
+        const uint32_t minStride1 = isP010 ? (uvW * 4u) : (uvW * 2u);
+        const uint32_t stride0 = (frame.stride0 > 0u) ? frame.stride0 : minStride0;
+        const uint32_t stride1 = (frame.stride1 > 0u) ? frame.stride1 : minStride1;
+        if (stride0 < minStride0 || stride1 < minStride1) return false;
+        if (frame.plane0.size() < static_cast<size_t>(stride0) * (frame.height - 1u) + minStride0 ||
+            frame.plane1.size() < static_cast<size_t>(stride1) * (uvH - 1u) + minStride1) {
+            return false;
+        }
+
+        const AVPixelFormat srcPixFmt = isP010 ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
         SwsContext* sws = sws_getContext(
-            static_cast<int>(frame.width), static_cast<int>(frame.height), AV_PIX_FMT_NV12,
+            static_cast<int>(frame.width), static_cast<int>(frame.height), srcPixFmt,
             static_cast<int>(frame.width), static_cast<int>(frame.height), AV_PIX_FMT_RGBA,
             SWS_LANCZOS, nullptr, nullptr, nullptr);
         if (sws == nullptr) return false;
@@ -1309,20 +1838,35 @@ bool VideoDecoderEngine::convertFrameToRgba8(const DecodedVideoFrame& frame, boo
         sws_setColorspaceDetails(sws, sws_getCoefficients(cs), frame.colorFullRange ? 1 : 0,
                                  sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16, 1 << 16);
 
-        rawRgba.resize(static_cast<size_t>(frame.width) * frame.height * 4);
+        rawRgba.resize(static_cast<size_t>(frame.width) * frame.height * 4u);
         const uint8_t* srcData[4] = {frame.plane0.data(), frame.plane1.data(), nullptr, nullptr};
-        int srcLinesize[4] = {static_cast<int>(frame.stride0), static_cast<int>(frame.stride1), 0,
-                              0};
+        int srcLinesize[4] = {static_cast<int>(stride0), static_cast<int>(stride1), 0, 0};
         uint8_t* dstData[4] = {rawRgba.data(), nullptr, nullptr, nullptr};
-        int dstLinesize[4] = {static_cast<int>(frame.width * 4), 0, 0, 0};
+        int dstLinesize[4] = {static_cast<int>(frame.width * 4u), 0, 0, 0};
         sws_scale(sws, srcData, srcLinesize, 0, static_cast<int>(frame.height), dstData,
                   dstLinesize);
         sws_freeContext(sws);
         video_internal::applyHdrToneMapRgba8InPlace(rawRgba, frame.hdrTransfer,
                                                     frame.colorPrimaries);
     } else {
-        rawRgba = frame.plane0;
+        const uint32_t rowBytes = frame.width * 4u;
+        const uint32_t stride0 = (frame.stride0 > 0u) ? frame.stride0 : rowBytes;
+        if (stride0 < rowBytes ||
+            frame.plane0.size() < static_cast<size_t>(stride0) * (frame.height - 1u) + rowBytes) {
+            return false;
+        }
+        rawRgba.resize(static_cast<size_t>(rowBytes) * frame.height);
+        if (stride0 == rowBytes) {
+            std::memcpy(rawRgba.data(), frame.plane0.data(), rawRgba.size());
+        } else {
+            for (uint32_t y = 0; y < frame.height; ++y) {
+                std::memcpy(rawRgba.data() + static_cast<size_t>(y) * rowBytes,
+                            frame.plane0.data() + static_cast<size_t>(y) * stride0, rowBytes);
+            }
+        }
         unpremultiplyRgba8InPlace(rawRgba);
+        video_internal::applyHdrToneMapRgba8InPlace(rawRgba, frame.hdrTransfer,
+                                                    frame.colorPrimaries);
     }
 
     // 1. 先应用容器 Display Matrix 旋正
@@ -1340,11 +1884,41 @@ bool VideoDecoderEngine::convertFrameToRgba8(const DecodedVideoFrame& frame, boo
 
 }  // namespace miaopic
 
-// ---- ABI v2 纯 C 不透明播控句柄导出实现 ----
+// ---- ABI v2 / v3 纯 C 不透明播控句柄导出实现 ----
 
 struct MiaoVideoPlayer {
     std::unique_ptr<miaopic::VideoDecoderEngine> engine;
 };
+
+namespace {
+
+void decodedFrameFromView(const MiaoVideoFrameView& frame, miaopic::DecodedVideoFrame& copy) {
+    if (frame.format == MIAOPIC_VIDEO_FMT_P010) {
+        copy.format = miaopic::VideoFrameFormat::P010;
+    } else if (frame.format == MIAOPIC_VIDEO_FMT_RGBA8_PREMUL) {
+        copy.format = miaopic::VideoFrameFormat::Rgba8Premul;
+    } else {
+        copy.format = miaopic::VideoFrameFormat::Nv12;
+    }
+    copy.width = frame.width;
+    copy.height = frame.height;
+    copy.displayRotationDeg = frame.display_rotation_deg;
+    copy.colorMatrix = frame.color_matrix;
+    copy.colorFullRange = frame.color_full_range != 0;
+    copy.hdrTransfer = frame.hdr_transfer;
+    copy.colorPrimaries = frame.color_primaries;
+    copy.ptsMs = frame.pts_ms;
+    copy.durationMs = frame.duration_ms;
+    copy.frameIndex = frame.frame_index;
+    copy.stride0 = frame.stride0;
+    copy.stride1 = frame.stride1;
+    copy.plane0.assign(frame.plane0, frame.plane0 + frame.plane0_size);
+    if (frame.plane1 != nullptr && frame.plane1_size > 0) {
+        copy.plane1.assign(frame.plane1, frame.plane1 + frame.plane1_size);
+    }
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -1356,9 +1930,18 @@ MIAOPIC_VIDEO_API MiaoVideoPlayer* miaopic_video_player_create(
         cbs.onFrameReady = [on_frame, user_data](std::shared_ptr<const miaopic::DecodedVideoFrame> f) {
             if (on_frame == nullptr || !f) return;
             MiaoVideoFrameView view{};
-            view.format = (f->format == miaopic::VideoFrameFormat::Rgba8Premul)
-                              ? static_cast<uint8_t>(MIAOPIC_VIDEO_FMT_RGBA8_PREMUL)
-                              : static_cast<uint8_t>(MIAOPIC_VIDEO_FMT_NV12);
+            switch (f->format) {
+                case miaopic::VideoFrameFormat::P010:
+                    view.format = static_cast<uint8_t>(MIAOPIC_VIDEO_FMT_P010);
+                    break;
+                case miaopic::VideoFrameFormat::Rgba8Premul:
+                    view.format = static_cast<uint8_t>(MIAOPIC_VIDEO_FMT_RGBA8_PREMUL);
+                    break;
+                case miaopic::VideoFrameFormat::Nv12:
+                default:
+                    view.format = static_cast<uint8_t>(MIAOPIC_VIDEO_FMT_NV12);
+                    break;
+            }
             view.color_matrix = f->colorMatrix;
             view.color_full_range = f->colorFullRange ? 1u : 0u;
             view.hdr_transfer = f->hdrTransfer;
@@ -1565,25 +2148,7 @@ MIAOPIC_VIDEO_API int32_t miaopic_video_convert_frame_to_rgba8(
     }
     try {
         miaopic::DecodedVideoFrame copy;
-        copy.format = (frame->format == MIAOPIC_VIDEO_FMT_RGBA8_PREMUL)
-                          ? miaopic::VideoFrameFormat::Rgba8Premul
-                          : miaopic::VideoFrameFormat::Nv12;
-        copy.width = frame->width;
-        copy.height = frame->height;
-        copy.displayRotationDeg = frame->display_rotation_deg;
-        copy.colorMatrix = frame->color_matrix;
-        copy.colorFullRange = frame->color_full_range != 0;
-        copy.hdrTransfer = frame->hdr_transfer;
-        copy.colorPrimaries = frame->color_primaries;
-        copy.ptsMs = frame->pts_ms;
-        copy.durationMs = frame->duration_ms;
-        copy.frameIndex = frame->frame_index;
-        copy.stride0 = frame->stride0;
-        copy.stride1 = frame->stride1;
-        copy.plane0.assign(frame->plane0, frame->plane0 + frame->plane0_size);
-        if (frame->plane1 != nullptr && frame->plane1_size > 0) {
-            copy.plane1.assign(frame->plane1, frame->plane1 + frame->plane1_size);
-        }
+        decodedFrameFromView(*frame, copy);
 
         std::vector<uint8_t> rgba;
         uint32_t w = 0;
@@ -1600,6 +2165,68 @@ MIAOPIC_VIDEO_API int32_t miaopic_video_convert_frame_to_rgba8(
         *out_width = w;
         *out_height = h;
         *out_len = rgba.size();
+        return 0;
+    } catch (...) {
+        return -5;
+    }
+}
+
+MIAOPIC_VIDEO_API int32_t miaopic_video_player_get_hdr_metadata(
+    MiaoVideoPlayer* player, MiaoVideoHdrMetadata* out_hdr) {
+    if (player == nullptr || !player->engine || out_hdr == nullptr) {
+        return -1;
+    }
+    try {
+        *out_hdr = player->engine->hdrMetadata();
+        return 0;
+    } catch (...) {
+        return -2;
+    }
+}
+
+MIAOPIC_VIDEO_API int32_t miaopic_video_convert_frame_to_rgba16f(
+    const MiaoVideoFrameView* frame, uint8_t mirror_x, uint8_t mirror_y,
+    int32_t user_rotation_deg, uint16_t** out_rgba16f, uint32_t* out_width, uint32_t* out_height,
+    size_t* out_byte_len, float* out_peak_nits) {
+    if (frame == nullptr || out_rgba16f == nullptr || out_width == nullptr ||
+        out_height == nullptr || out_byte_len == nullptr) {
+        return -1;
+    }
+    *out_rgba16f = nullptr;
+    *out_width = 0;
+    *out_height = 0;
+    *out_byte_len = 0;
+    if (out_peak_nits != nullptr) {
+        *out_peak_nits = miaopic::video_internal::kSdrRefWhiteNits;
+    }
+    if (frame->width == 0 || frame->height == 0 || frame->plane0 == nullptr ||
+        frame->plane0_size == 0) {
+        return -2;
+    }
+    try {
+        miaopic::DecodedVideoFrame copy;
+        decodedFrameFromView(*frame, copy);
+
+        std::vector<uint16_t> rgba16f;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        float peakNits = miaopic::video_internal::kSdrRefWhiteNits;
+        if (!miaopic::VideoDecoderEngine::convertFrameToRgba16f(
+                copy, mirror_x != 0, mirror_y != 0, user_rotation_deg, rgba16f, w, h, &peakNits) ||
+            rgba16f.empty() || w == 0 || h == 0) {
+            return -3;
+        }
+        const size_t byteLen = rgba16f.size() * sizeof(uint16_t);
+        auto* buf = static_cast<uint16_t*>(std::malloc(byteLen));
+        if (buf == nullptr) return -4;
+        std::memcpy(buf, rgba16f.data(), byteLen);
+        *out_rgba16f = buf;
+        *out_width = w;
+        *out_height = h;
+        *out_byte_len = byteLen;
+        if (out_peak_nits != nullptr) {
+            *out_peak_nits = peakNits;
+        }
         return 0;
     } catch (...) {
         return -5;

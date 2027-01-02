@@ -137,9 +137,13 @@ Item {
         }
         return _shellDpr > 0.25 ? _shellDpr : 1.0
     }
+    property string pendingSaveFrameFormat: "auto"
+    readonly property bool anyNativeHdrWindowActive: hdrStageItem.nativeHdrWindowActive || videoStageItem.nativeHdrWindowActive
     readonly property real inspectorReserve: AppShellController.inspectorOpen ? Theme.inspectorWidth : 0
     // 原生 HDR 子视口底部固定预留底栏安全区（与 barVisible 解耦），杜绝 1.8s 闲置淡隐/鼠标移动反复重建 DXGI SwapChain 且绝不遮挡底栏
-    readonly property real hdrBottomReserve: lightbox.useHdrGpuPipeline ? 116 : 0
+    readonly property real hdrBottomReserve: lightbox.useHdrGpuPipeline
+        ? 116
+        : ((lightbox.useVideoPipeline && videoStageItem.isHdrVideo && HdrDisplayMonitor.effectiveHdrOutput) ? 146 : 0)
     readonly property real stageCenterY: (stageArea.height - lightbox.hdrBottomReserve) * 0.5
     readonly property real availW: Math.max(120, stageArea.width - inspectorReserve - 32)
     readonly property real availH: Math.max(120, stageArea.height - (lightbox.useVideoPipeline
@@ -363,12 +367,13 @@ Item {
     function videoSpeedDown(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.stepSpeed(-1); lightbox.wakeChrome() } }
     function videoSpeedUp(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.stepSpeed(1); lightbox.wakeChrome() } }
     function videoToggleMute(): void { if (lightbox.useVideoPipeline && videoStageItem.engineAvailable) { videoStageItem.toggleMute(); lightbox.wakeChrome() } }
-    function captureVideoFrameToLibrary(): void {
+    function captureVideoFrameToLibrary(format): void {
         if (!lightbox.useVideoPipeline || !videoStageItem.hasFrame) return
+        const effFmt = (format !== undefined && format !== null && String(format).length > 0) ? String(format) : "auto"
         const fn = lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
         videoStageItem.captureToLibrary(
             lightbox.currentAssetId, fn, lightbox.resolveCaptureTargetFolder(),
-            lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg)
+            lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg, effFmt)
         lightbox.wakeChrome()
     }
     function copyCurrentLightboxBitmap(): void {
@@ -379,14 +384,23 @@ Item {
             TransferController.copyBitmapToClipboard(lightbox.currentAssetId)
         }
     }
-    function openSaveVideoFrameDialog(): void {
+    function openSaveVideoFrameDialog(format): void {
         if (!lightbox.useVideoPipeline || !videoStageItem.hasFrame) return
         if (videoStageItem.playing) videoStageItem.pause()
+        const effFmt = (format !== undefined && format !== null && String(format).length > 0) ? String(format) : "auto"
         const fn = lightbox.currentMeta && lightbox.currentMeta.fileName ? String(lightbox.currentMeta.fileName) : ""
-        if (videoStageItem.promptAndSaveCurrentFrame(fn, lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg)) {
+        if (videoStageItem.promptAndSaveCurrentFrame(fn, lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg, effFmt)) {
             return
         }
-        const suggested = videoStageItem.suggestedFrameSaveUrl(fn, saveFrameDialog.currentFolder)
+        lightbox.pendingSaveFrameFormat = effFmt
+        if (videoStageItem.isHdrVideo && videoStageItem.hdrEngineSupported) {
+            saveFrameDialog.nameFilters = ["UltraHDR JPEG (*.jpg)", "OpenEXR 16-bit HDR (*.exr)", "PNG 图像 (SDR) (*.png)"]
+            saveFrameDialog.defaultSuffix = effFmt === "exr" ? "exr" : (effFmt === "png" ? "png" : "jpg")
+        } else {
+            saveFrameDialog.nameFilters = ["PNG 图像 (*.png)"]
+            saveFrameDialog.defaultSuffix = "png"
+        }
+        const suggested = videoStageItem.suggestedFrameSaveUrl(fn, saveFrameDialog.currentFolder, effFmt)
         if (suggested.toString().length > 0) {
             const s = suggested.toString()
             const slash = s.lastIndexOf("/")
@@ -462,7 +476,7 @@ Item {
         if (targetRect !== undefined) lightbox.heroRect = targetRect
         lightbox.closing = true
         lightbox.open = false
-        if (lightbox.revealProgress <= 0.02 || hdrStageItem.nativeHdrWindowActive) {
+        if (lightbox.revealProgress <= 0.02 || lightbox.anyNativeHdrWindowActive) {
             Qt.callLater(() => lightbox.finishCloseTeardown())
         } else {
             closeAnim.from = lightbox.revealProgress
@@ -678,7 +692,7 @@ Item {
         onAccepted: {
             videoStageItem.saveCurrentFrameToFile(
                 saveFrameDialog.selectedFile,
-                lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg)
+                lightbox.mirrorX, lightbox.mirrorY, lightbox.rotationDeg, lightbox.pendingSaveFrameFormat)
         }
     }
     Timer {
@@ -760,7 +774,7 @@ Item {
                 anchors.fill: parent; asynchronous: true; cache: false; smooth: true
                 mipmap: AppShellController.thumbMode === "quality"; fillMode: Image.PreserveAspectFit
                 visible: lightbox.activeDisplay && !lightbox.isOffline && thumbImg.readyForCurrent
-                    && !hdrStageItem.nativeHdrWindowActive && !(lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready")
+                    && !lightbox.anyNativeHdrWindowActive && !(lightbox.useHdrGpuPipeline && hdrStageItem.status === "ready")
                     && !(lightbox.useTiledPipeline && tiledStageItem.status === "ready")
                     && !lightbox.animActiveShowing
                     && !lightbox.videoActiveShowing
@@ -846,7 +860,29 @@ Item {
                 active: lightbox.useVideoPipeline
                 sourcePath: lightbox.useVideoPipeline ? lightbox.currentAbsPath : ""
                 grayscale: lightbox.grayscaleMode
-                visible: lightbox.videoActiveShowing
+                exposureEv: lightbox.hdrExposureEv
+                toneMapMode: lightbox.hdrToneMapMode
+                hdrHeadroom: HdrDisplayMonitor.hdrHeadroom
+                sdrScale: HdrDisplayMonitor.sdrScale
+                bgMode: lightbox.bgMode
+                mirrorX: lightbox.mirrorX
+                mirrorY: lightbox.mirrorY
+                nativeHdrEnabled: lightbox.open && !lightbox.closing && lightbox.revealProgress >= 0.99
+                    && lightbox.useVideoPipeline && videoStageItem.isHdrVideo && HdrDisplayMonitor.effectiveHdrOutput
+                    && !lightbox.occludedByOverlay && !bottomBar.popupOpen && !videoControlBar.popupOpen && !lightbox.filmstripOpen
+                    && !lightbox.eyedropperMode && !lightbox.annotateMode && !lightbox.cropSearchMode && lightbox.gridMode === 0
+                    && lightbox.rotationDeg === 0 && lightbox.bgMode !== 3
+                viewportStageRect: Qt.rect(lightbox.x, lightbox.y, Math.max(0, stageArea.width - lightbox.inspectorReserve), Math.max(0, stageArea.height - lightbox.hdrBottomReserve))
+                imageTargetRect: Qt.rect(lightbox.x + lightbox.targetFrameX, lightbox.y + lightbox.targetFrameY, lightbox.targetFrameW, lightbox.targetFrameH)
+                visible: lightbox.videoActiveShowing && !nativeHdrWindowActive
+                onViewportHovered: lightbox.wakeChrome()
+                onViewportDoubleClicked: lightbox.toggleFitAndActual()
+                onViewportWheelZoom: (sx, sy, deltaY) => {
+                    lightbox.wakeChrome()
+                    const factor = Math.pow(1.12, Math.max(-4.0, Math.min(4.0, deltaY / 120.0)))
+                    lightbox.zoomAt(sx - lightbox.x, sy - lightbox.y, factor)
+                }
+                onViewportPanDelta: (dx, dy) => { if (lightbox.zoomScale > 1.01) { lightbox.panX += dx; lightbox.panY += dy } }
             }
 
             TiledImageItem {
@@ -899,7 +935,7 @@ Item {
                     if (lightbox.videoActiveShowing) return null
                     if (hiResPreviewImg.showingOverBase) return hiResPreviewImg
                     if (lightbox.usePreviewImgPipeline && previewImg.readyForCurrent) return previewImg
-                    if (lightbox.activeDisplay && thumbImg.readyForCurrent && !hdrStageItem.nativeHdrWindowActive) return thumbImg
+                    if (lightbox.activeDisplay && thumbImg.readyForCurrent && !lightbox.anyNativeHdrWindowActive) return thumbImg
                     return null
                 }
                 anchors.fill: parent
@@ -1208,7 +1244,7 @@ Item {
             id: prevNavMedallion
             anchors { left: parent.left; leftMargin: 20; verticalCenter: parent.verticalCenter }
             width: 42; height: 42; radius: 21
-            visible: lightbox.open && lightbox.barVisible && !hdrStageItem.nativeHdrWindowActive && lightbox.currentIndex > 0
+            visible: lightbox.open && lightbox.barVisible && !lightbox.anyNativeHdrWindowActive && lightbox.currentIndex > 0
             opacity: lightbox.chromeRevealOpacity * (prevNavMouse.containsMouse ? 1.0 : 0.78)
             color: prevNavMouse.pressed ? Theme.bgPressed : Theme.glassHud
             border.width: 1; border.color: prevNavMouse.containsMouse ? Theme.borderStrong : Theme.borderHud
@@ -1230,7 +1266,7 @@ Item {
             id: nextNavMedallion
             anchors { right: parent.right; rightMargin: AppShellController.inspectorOpen ? (Theme.inspectorWidth + 20) : 20; verticalCenter: parent.verticalCenter }
             width: 42; height: 42; radius: 21
-            visible: lightbox.open && lightbox.barVisible && !hdrStageItem.nativeHdrWindowActive && lightbox.currentIndex + 1 < lightbox.totalCount
+            visible: lightbox.open && lightbox.barVisible && !lightbox.anyNativeHdrWindowActive && lightbox.currentIndex + 1 < lightbox.totalCount
             opacity: lightbox.chromeRevealOpacity * (nextNavMouse.containsMouse ? 1.0 : 0.78)
             color: nextNavMouse.pressed ? Theme.bgPressed : Theme.glassHud
             border.width: 1; border.color: nextNavMouse.containsMouse ? Theme.borderStrong : Theme.borderHud
@@ -1311,6 +1347,18 @@ Item {
             fps: videoStageItem.fps
             status: videoStageItem.status
             readOnly: LibraryController.readOnly
+            isHdrVideo: videoStageItem.isHdrVideo
+            hdrKind: videoStageItem.hdrKind
+            maxNits: videoStageItem.maxNits
+            bitDepth: videoStageItem.bitDepth
+            colorPrimariesLabel: videoStageItem.colorPrimariesLabel
+            hdrEngineSupported: videoStageItem.hdrEngineSupported
+            hdrDisplayActive: HdrDisplayMonitor.hdrDisplayActive
+            simulateSdr: HdrDisplayMonitor.simulateSdr
+            nativeHdrWindowActive: videoStageItem.nativeHdrWindowActive
+            exposureEv: lightbox.hdrExposureEv
+            toneMapMode: lightbox.hdrToneMapMode
+            displayStatusLabel: HdrDisplayMonitor.displayStatusLabel
             onTogglePlayClicked: { videoStageItem.togglePlay(); lightbox.wakeChrome() }
             onStepBackwardClicked: { videoStageItem.stepBackward(); lightbox.wakeChrome() }
             onStepForwardClicked: { videoStageItem.stepForward(); lightbox.wakeChrome() }
@@ -1321,9 +1369,14 @@ Item {
             onToggleLoopClicked: { videoStageItem.loop = !videoStageItem.loop; lightbox.wakeChrome() }
             onToggleMuteClicked: { videoStageItem.toggleMute(); lightbox.wakeChrome() }
             onVolumeEdited: (vol) => { videoStageItem.volume = vol; lightbox.wakeChrome() }
-            onCaptureToLibraryClicked: lightbox.captureVideoFrameToLibrary()
+            onExposureEvEdited: (ev) => { lightbox.hdrExposureEv = ev; lightbox.wakeChrome() }
+            onResetExposureClicked: { lightbox.hdrExposureEv = 0.0; lightbox.wakeChrome() }
+            onCycleToneMapClicked: { lightbox.hdrToneMapMode = (lightbox.hdrToneMapMode + 1) % 5; lightbox.wakeChrome() }
+            onToggleSimulateSdrClicked: { HdrDisplayMonitor.toggleSimulateSdr(); lightbox.wakeChrome() }
+            onOpenPluginStoreClicked: lightbox.openPluginStoreRequested("miaopic-video-ffmpeg")
+            onCaptureToLibraryClicked: (fmt) => lightbox.captureVideoFrameToLibrary(fmt)
             onCopyFrameClicked: lightbox.copyCurrentLightboxBitmap()
-            onSaveFrameAsClicked: lightbox.openSaveVideoFrameDialog()
+            onSaveFrameAsClicked: (fmt) => lightbox.openSaveVideoFrameDialog(fmt)
         }
 
         LightboxBottomBar {

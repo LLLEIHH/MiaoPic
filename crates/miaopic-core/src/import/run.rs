@@ -638,6 +638,14 @@ fn prepare_one_file(
                     meta.width = p.width;
                     meta.height = p.height;
                 }
+                if p.is_hdr() {
+                    meta.hdr_type = p.hdr_type_str().to_string();
+                    meta.color_mode = "HDR".to_string();
+                }
+                let bd = p.inferred_bit_depth();
+                if bd > meta.bit_depth {
+                    meta.bit_depth = bd;
+                }
                 crate::db::video_meta::AssetVideoMetadata::from_probe(&asset_id, &hash, &p)
             })
         } else {
@@ -899,7 +907,7 @@ fn prepare_one_file_fast(
         opts.duplicate_policy == DuplicatePolicy::Skip && collision_sizes.contains(&fs_len);
 
     let (
-        meta,
+        mut meta,
         hash,
         ext,
         final_file_name_override,
@@ -1112,16 +1120,28 @@ fn prepare_one_file_fast(
         orig_file_name
     };
 
-    let aspect_ratio = meta.aspect_ratio();
     let fts_file_name_tok = crate::search::fts::tokenize_for_index(&final_file_name).unwrap_or_default();
 
     let video_meta = if meta.format.is_video() {
         crate::media::video::probe_video(&file.path).ok().map(|p| {
+            if p.width > 0 && p.height > 0 {
+                meta.width = p.width;
+                meta.height = p.height;
+            }
+            if p.is_hdr() {
+                meta.hdr_type = p.hdr_type_str().to_string();
+                meta.color_mode = "HDR".to_string();
+            }
+            let bd = p.inferred_bit_depth();
+            if bd > meta.bit_depth {
+                meta.bit_depth = bd;
+            }
             crate::db::video_meta::AssetVideoMetadata::from_probe(&asset_id, &hash, &p)
         })
     } else {
         None
     };
+    let aspect_ratio = meta.aspect_ratio();
 
     Ok(PreparedAsset {
         source_path: file.path.clone(),
