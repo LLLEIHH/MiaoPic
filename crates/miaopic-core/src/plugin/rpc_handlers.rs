@@ -109,6 +109,7 @@ pub(super) fn handle_query_assets(ctx: &HostRpcContext<'_>, req: &RpcRequest) ->
                     current_folder_id: folder_id,
                     limit: Some(limit),
                     offset: Some(offset),
+                    ..Default::default()
                 },
             )?;
             (sr.total, sr.cards)

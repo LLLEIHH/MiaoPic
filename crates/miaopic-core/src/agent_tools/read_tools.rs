@@ -114,6 +114,7 @@ pub fn search_assets(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutpu
                             current_folder_id: folder_id.clone(),
                             limit: Some(500),
                             offset: Some(0),
+                            ..Default::default()
                         },
                     )?;
                     Some(sr.cards.into_iter().map(|c| c.id).collect())
@@ -148,6 +149,7 @@ pub fn search_assets(ctx: &ToolContext<'_>, args: Value) -> MiaoResult<ToolOutpu
                     current_folder_id: folder_id.clone(),
                     limit: Some(limit),
                     offset: Some(offset),
+                    ..Default::default()
                 },
             )?;
             (sr.total, sr.cards)

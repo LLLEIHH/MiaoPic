@@ -83,6 +83,18 @@ ColumnLayout {
     }
 
     MSettingsRow {
+        title: "叠放素材显示"
+        MOptionChipsRow {
+            model: [
+                { id: true, label: "收拢为封面" },
+                { id: false, label: "全部平铺" }
+            ]
+            currentValue: AppShellController.collapseStacks
+            onSelected: (v) => { AppShellController.collapseStacks = Boolean(v) }
+        }
+    }
+
+    MSettingsRow {
         showDivider: false
         title: "子文件夹卡片"
         controlSpacing: 6

@@ -4,6 +4,7 @@
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
+#include "controllers/AiMcpController.h"
 #include "controllers/AppShellController.h"
 #include "controllers/EngineController.h"
 #include "controllers/ImportController.h"
@@ -48,6 +49,7 @@ class SearchSmartFolderTest final : public QObject {
 private slots:
     void parseDirectivesColorHintsAndQuotes();
     void omniSearchJiebaColorSizeScopeAndSmartFolderPersistence();
+    void stackCollapseAcrossAllViewsSearchAndLocate();
 };
 
 void SearchSmartFolderTest::parseDirectivesColorHintsAndQuotes() {
@@ -204,6 +206,109 @@ void SearchSmartFolderTest::omniSearchJiebaColorSizeScopeAndSmartFolderPersisten
     QTRY_COMPARE_WITH_TIMEOUT(lib2.smartFolders().size(), 0, 5000);
 
     lib2.shutdown();
+    engine.shutdown();
+}
+
+void SearchSmartFolderTest::stackCollapseAcrossAllViewsSearchAndLocate() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString dbPath = tmp.filePath(QStringLiteral("stack-lib/library.db"));
+    const QString imgDir = tmp.filePath(QStringLiteral("stack-imgs"));
+    const QString cfgDir = tmp.filePath(QStringLiteral("stack-cfg"));
+    QDir().mkpath(imgDir);
+
+    QVERIFY(writeSolidPng(imgDir + QStringLiteral("/s1.png"), 128, 128, QColor(240, 120, 40)));
+    QVERIFY(writeSolidPng(imgDir + QStringLiteral("/s2.png"), 128, 128, QColor(235, 125, 45)));
+    QVERIFY(writeSolidPng(imgDir + QStringLiteral("/s3.png"), 128, 128, QColor(40, 140, 230)));
+
+    miaopic::AppShellController shell(nullptr);
+    shell.initialize(cfgDir);
+    QVERIFY(shell.collapseStacks());
+
+    miaopic::EngineController engine(nullptr);
+    QVERIFY(engine.initialize());
+    miaopic::MediaRegistry registry;
+    registry.setCacheRoot(tmp.filePath(QStringLiteral("stack-cache")));
+
+    miaopic::LibraryController lib(nullptr);
+    lib.initialize(&engine, &registry, &shell, cfgDir, false);
+    lib.openLibrary(dbPath, false, false);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.libraryOpen(), 5000);
+    QVERIFY(lib.collapseStacks());
+
+    miaopic::ImportController imp(nullptr);
+    imp.initialize(&engine, &lib, &shell);
+    miaopic::OrganizeController org(nullptr);
+    org.initialize(&engine, &lib, &shell);
+    miaopic::SearchController sc(nullptr);
+    sc.initialize(&engine, &lib, &shell);
+    miaopic::AiMcpController ai(nullptr);
+    ai.initialize(&engine, &lib, &org, nullptr, &shell, cfgDir);
+
+    QSignalSpy impSpy(&imp, &miaopic::ImportController::importCompleted);
+    imp.importPaths({imgDir}, QStringLiteral("indexed"));
+    QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() == 1, 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 3, 5000);
+
+    const QString id1 = findAssetIdByName(lib, QStringLiteral("s1.png"));
+    const QString id2 = findAssetIdByName(lib, QStringLiteral("s2.png"));
+    const QString id3 = findAssetIdByName(lib, QStringLiteral("s3.png"));
+    QVERIFY(!id1.isEmpty() && !id2.isEmpty() && !id3.isEmpty());
+
+    // 先手动切到平铺模式，再执行「叠放」应自动重新开启收拢，立刻把 3 张收拢为 2 张（s1 封面 + s3）
+    shell.setCollapseStacks(false);
+    QVERIFY(!lib.collapseStacks());
+    ai.createStack({id1, id2}, QStringLiteral("测试堆叠"));
+    QTRY_VERIFY_WITH_TIMEOUT(lib.collapseStacks() && lib.currentAssetCount() == 2, 5000);
+    QCOMPARE(lib.countAll(), 3);
+
+    const QVariantMap coverCard = lib.assetById(id1);
+    const QString stackId = coverCard.value(QStringLiteral("stackId")).toString();
+    QVERIFY(!stackId.isEmpty());
+    QCOMPARE(coverCard.value(QStringLiteral("stackCount")).toInt(), 2);
+    QCOMPARE(lib.indexForAssetId(id2), -1);
+
+    // 重置筛选不得意外关闭素材叠收拢状态
+    lib.resetAllFilters();
+    QVERIFY(lib.collapseStacks());
+    QCOMPARE(lib.currentAssetCount(), 2);
+
+    // 搜索结果同样遵守收拢模式；精确搜索非封面 s2 时仍能命中 s2
+    lib.setSearchQuery(QStringLiteral("A/F=PNG"));
+    QTRY_VERIFY_WITH_TIMEOUT(lib.searchActive() && lib.searchTotal() == 2 && lib.currentAssetCount() == 2, 5000);
+    lib.setSearchQuery(QStringLiteral("A/\"s2.png\""));
+    QTRY_VERIFY_WITH_TIMEOUT(lib.searchTotal() == 1 && lib.currentAssetCount() == 1, 5000);
+    QCOMPARE(lib.cardAssetIdForIndex(0), id2);
+    lib.clearSearchQuery();
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 2, 5000);
+
+    // 智能文件夹同样遵守收拢模式
+    QSignalSpy sfSpy(&sc, &miaopic::SearchController::smartFolderCreated);
+    sc.createSmartFolder(QStringLiteral("全部PNG"), QStringLiteral("A/F=PNG"));
+    QTRY_COMPARE_WITH_TIMEOUT(sfSpy.count(), 1, 5000);
+    const QString sfId = sfSpy.at(0).at(0).toString();
+    lib.selectSmartFolder(sfId);
+    QTRY_VERIFY_WITH_TIMEOUT(lib.activeSection() == QStringLiteral("smart") && lib.currentAssetCount() == 2, 5000);
+    lib.resetAllFilters();
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 2, 5000);
+
+    // 在收拢模式下定位被折叠的非封面成员 s2，应优雅回退定位到封面 s1（不丢失也不破坏收拢状态）
+    QSignalSpy locateSpy(&lib, &miaopic::LibraryController::assetLocateReady);
+    lib.locateAssetInLibrary(id2);
+    QTRY_COMPARE_WITH_TIMEOUT(locateSpy.count(), 1, 5000);
+    QCOMPARE(locateSpy.at(0).at(1).toString(), id1);
+    QVERIFY(lib.collapseStacks());
+
+    // 切到平铺展开 -> 恢复 3 张；切回收拢 -> 2 张；解散叠放 -> 恢复 3 张
+    shell.toggleCollapseStacks();
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 3, 5000);
+    shell.toggleCollapseStacks();
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 2, 5000);
+    ai.dissolveStack(stackId);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 3, 5000);
+
+    ai.shutdown();
+    lib.shutdown();
     engine.shutdown();
 }
 

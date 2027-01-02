@@ -106,7 +106,7 @@ Item {
 
                 MOptionChipsRow {
                     chipStyle: true; multiSelect: true; chipHeight: 26; chipPaddingX: 7; spacing: 2
-                    model: [{ id: "hdr", label: "高动态 HDR" }, { id: "cmyk", label: "CMYK" }, { id: "stack", label: "叠放" }]
+                    model: [{ id: "hdr", label: "高动态 HDR" }, { id: "cmyk", label: "CMYK" }, { id: "stack", label: "收拢叠放" }]
                     selectedValues: {
                         const out = []
                         if (LibraryController.filterOnlyHdr) out.push("hdr")

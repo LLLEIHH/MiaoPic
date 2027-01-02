@@ -210,6 +210,7 @@ fn compute_omni_candidate_set(
                 current_folder_id: current_folder_id.map(str::to_string),
                 limit: Some(CANDIDATE_PREFILTER_LIMIT),
                 offset: Some(0),
+                ..Default::default()
             },
         )
     })?;
@@ -1464,6 +1465,7 @@ pub fn hybrid_semantic_search_detailed(
                             current_folder_id: current_folder_id.map(str::to_string),
                             limit: Some(INITIAL_EMBEDDED_CARDS_CAP as i64),
                             offset: Some(0),
+                            ..Default::default()
                         },
                     )
                     .map(|sr| sr.cards.into_iter().map(|c| c.id).collect())
@@ -1541,6 +1543,7 @@ pub fn hybrid_semantic_search_detailed(
                 current_folder_id: current_folder_id.map(str::to_string),
                 limit: Some(fallback_cap),
                 offset: Some(0),
+                ..Default::default()
             },
         )?;
         Ok(sr.cards)

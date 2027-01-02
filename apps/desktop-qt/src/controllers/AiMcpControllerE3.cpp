@@ -418,6 +418,10 @@ void AiMcpController::applyCullingStackCover(const QStringList& assetIds,
             const QJsonObject obj = JsonUtil::parseObject(res.payloadJsonUtf8);
             showToast(obj.value(QStringLiteral("summary")).toString(QStringLiteral("已设为 Stack 封面并收拢")),
                       QStringLiteral("ok"));
+            if (m_library) {
+                if (!m_library->collapseStacks()) m_library->setCollapseStacks(true);
+                m_library->notifyDataMutated();
+            }
             refreshBatches();
         },
         dbUtf8.constData(), ro, body.constData());

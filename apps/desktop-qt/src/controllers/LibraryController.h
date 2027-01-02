@@ -67,7 +67,6 @@ struct NavHistoryEntry {
     int filterMinWidth = 0;
     bool filterOnlyHdr = false;
     QString filterColorMode;
-    bool collapseStacks = false;
     QString sortField = QStringLiteral("importedAt");
     QString sortOrder = QStringLiteral("desc");
 
@@ -355,7 +354,7 @@ public:
     [[nodiscard]] int filterMinWidth() const noexcept { return m_nav.filterMinWidth; }
     [[nodiscard]] bool filterOnlyHdr() const noexcept { return m_nav.filterOnlyHdr; }
     [[nodiscard]] QString filterColorMode() const { return m_nav.filterColorMode; }
-    [[nodiscard]] bool collapseStacks() const noexcept { return m_nav.collapseStacks; }
+    [[nodiscard]] bool collapseStacks() const noexcept;
     [[nodiscard]] int activeFacetCount() const noexcept;
     [[nodiscard]] bool canGoBack() const noexcept { return m_historyIndex > 0; }
     [[nodiscard]] bool canGoForward() const noexcept {
@@ -410,6 +409,7 @@ private:
     void handleAssetMetaEnriched(const QString& assetKey, int naturalWidth, int naturalHeight,
                                  const QString& fileHash, bool dimsUpdated);
     void handleShowSubfolderContentsChanged();
+    void handleCollapseStacksChanged();
     void resolveLockConflict(bool readOnly, bool forceTakeover);
     void closeLocalSessionAfterLostLock();
     void requestSnapshot(bool includeMeta);
@@ -506,6 +506,7 @@ private:
     QString m_libraryMode = QStringLiteral("managed");
     QString m_libraryKind = QStringLiteral("managed");
     NavHistoryEntry m_nav;
+    bool m_collapseStacks = true;
     QStringList m_similarAssetIds;
     QString m_similarLabel;
     QString m_similarMode;
@@ -548,6 +549,7 @@ private:
     QString m_lastError;
     QString m_lastCheckpointSummary;
     QString m_pendingLocateAssetId;
+    QString m_pendingLocateFallbackAssetId;
     uint64_t m_locateSeq = 0;
 };
 

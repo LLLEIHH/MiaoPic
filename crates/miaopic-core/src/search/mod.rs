@@ -23,11 +23,12 @@ pub use ext_meta::{
 };
 pub use token::{Field, Op, ParseIssue, ParsedQuery, Scope, Term};
 
-/// 检索请求：查询串 + 当前上下文（文件夹）+ 分页。
+/// 检索请求：查询串 + 当前上下文（文件夹）+ 叠放折叠 + 分页。
 #[derive(Debug, Clone, Default)]
 pub struct SearchRequest {
     pub query_text: String,
     pub current_folder_id: Option<String>,
+    pub collapse_stacks: bool,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -56,8 +57,14 @@ pub fn search_ast(
     ast: &SearchAst,
     req: &SearchRequest,
 ) -> MiaoResult<SearchResult> {
-    let (scope, query, spec) =
-        build_search_spec(conn, ast, req.current_folder_id.as_deref(), req.limit, req.offset)?;
+    let (scope, query, spec) = build_search_spec(
+        conn,
+        ast,
+        req.current_folder_id.as_deref(),
+        req.collapse_stacks,
+        req.limit,
+        req.offset,
+    )?;
     let (cards, total) = crate::db::query_spec::run_query_with_total(conn, &spec, &query)?;
     Ok(SearchResult {
         cards,
@@ -73,25 +80,34 @@ pub fn count_ast(
     ast: &SearchAst,
     current_folder_id: Option<&str>,
 ) -> MiaoResult<i64> {
-    let (_, _, spec) = build_search_spec(conn, ast, current_folder_id, None, None)?;
+    let (_, _, spec) = build_search_spec(conn, ast, current_folder_id, false, None, None)?;
     crate::db::query_spec::run_count(conn, &spec)
 }
 
 /// 解析并仅统计命中总数。
 pub fn count(conn: &Connection, req: &SearchRequest) -> MiaoResult<i64> {
     let ast = SearchAst::parse_query(&req.query_text)?;
-    count_ast(conn, &ast, req.current_folder_id.as_deref())
+    let (_, _, spec) = build_search_spec(
+        conn,
+        &ast,
+        req.current_folder_id.as_deref(),
+        req.collapse_stacks,
+        None,
+        None,
+    )?;
+    crate::db::query_spec::run_count(conn, &spec)
 }
 
 /// 校验一个 AST 在当前库下是否可执行（供智能文件夹保存 / 更新查询时调用）。
 pub fn validate_ast(conn: &Connection, ast: &SearchAst) -> MiaoResult<()> {
-    build_search_spec(conn, ast, None, None, None).map(|_| ())
+    build_search_spec(conn, ast, None, false, None, None).map(|_| ())
 }
 
 fn build_search_spec(
     conn: &Connection,
     ast: &SearchAst,
     current_folder_id: Option<&str>,
+    collapse_stacks: bool,
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> MiaoResult<(Scope, AssetQuery, QuerySpec)> {
@@ -104,6 +120,7 @@ fn build_search_spec(
     let query = AssetQuery {
         folder_id,
         folder_exact_id,
+        collapse_stacks,
         limit,
         offset,
         ..Default::default()

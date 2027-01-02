@@ -33,6 +33,10 @@ Item {
     readonly property string primaryId: (primaryMeta && primaryMeta.id)
         ? String(primaryMeta.id)
         : (selCount > 0 ? String(targetAssetIds[0]) : "")
+    readonly property string primaryStackId: (primaryMeta && primaryMeta.stackId)
+        ? String(primaryMeta.stackId) : ""
+    readonly property int primaryStackCount: (primaryMeta && primaryMeta.stackCount !== undefined)
+        ? Number(primaryMeta.stackCount) : 0
     readonly property bool isOffline: Boolean(primaryMeta && primaryMeta.isOffline === true)
     readonly property bool isIndexedMode: LibraryController.libraryMode === "indexed"
     readonly property bool isLocalIndexedOnly: LibraryController.libraryKind === "indexed"
@@ -225,6 +229,18 @@ Item {
             visible: !ctxRoot.inTrashView; enabled: ctxRoot.canWrite
             leadingIconName: "tag"; text: "编辑标签"
             onTriggered: ctxRoot.requestEditTags(ctxRoot.targetAssetIds)
+        }
+        MContextMenuItem {
+            visible: ctxRoot.isMulti && !ctxRoot.inTrashView; enabled: ctxRoot.canWrite
+            leadingIconName: "layers"
+            text: "合并为素材叠 (" + ctxRoot.selCount + " 项)"
+            onTriggered: { AiMcpController.createStack(ctxRoot.targetAssetIds); ctxRoot.requestClearSelection() }
+        }
+        MContextMenuItem {
+            visible: ctxRoot.isSingle && !ctxRoot.inTrashView && ctxRoot.primaryStackId.length > 0 && ctxRoot.primaryStackCount > 1
+            leadingIconName: "layers"
+            text: "展开素材叠 (" + ctxRoot.primaryStackCount + " 项)"
+            onTriggered: AiMcpController.openStackDrawer(ctxRoot.primaryStackId)
         }
         Item {
             visible: !ctxRoot.inTrashView

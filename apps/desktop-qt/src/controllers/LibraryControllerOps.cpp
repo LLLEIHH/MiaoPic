@@ -502,6 +502,8 @@ QVariantMap LibraryController::assetAt(int index) const {
         {QStringLiteral("iccProfile"), r.iccProfile},
         {QStringLiteral("colorBadge"), r.colorBadge},
         {QStringLiteral("topColors"), r.topColors},
+        {QStringLiteral("stackId"), r.stackId},
+        {QStringLiteral("stackCount"), r.stackCount},
         {QStringLiteral("thumbUrl"),
          r.isOffline ? QString()
                      : QStringLiteral("image://miaopic-thumb/asset/%1?rev=%2")
@@ -543,6 +545,14 @@ void LibraryController::locateAssetInLibrary(const QString& assetId) {
                 folderId = folders.first().toObject().value(QStringLiteral("id")).toString();
             }
             const bool isTrashed = obj.value(QStringLiteral("isTrashed")).toBool();
+            const QString stackCoverId = obj.value(QStringLiteral("stack"))
+                                             .toObject()
+                                             .value(QStringLiteral("coverAssetId"))
+                                             .toString();
+            const QString fallbackId = (!isTrashed && collapseStacks() && !stackCoverId.isEmpty() &&
+                                        stackCoverId != assetId)
+                                           ? stackCoverId
+                                           : QString();
             if (m_shellCtrl != nullptr) m_shellCtrl->setActivePage(QStringLiteral("gallery"));
 
             const QString targetSection = isTrashed
@@ -560,8 +570,15 @@ void LibraryController::locateAssetInLibrary(const QString& assetId) {
                     emit assetLocateReady(idx, assetId);
                     return;
                 }
+                if (!fallbackId.isEmpty()) {
+                    if (const int coverIdx = indexForAssetId(fallbackId); coverIdx >= 0) {
+                        emit assetLocateReady(coverIdx, fallbackId);
+                        return;
+                    }
+                }
             }
             m_pendingLocateAssetId = assetId;
+            m_pendingLocateFallbackAssetId = fallbackId;
             beginFilterBatch();
             resetFilterState();
             m_nav.section = targetSection;

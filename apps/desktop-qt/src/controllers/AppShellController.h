@@ -42,6 +42,7 @@ class AppShellController : public QObject {
     Q_PROPERTY(bool inspectorPinned READ inspectorPinned WRITE setInspectorPinned NOTIFY inspectorPinnedChanged)
     Q_PROPERTY(bool showCardMeta READ showCardMeta WRITE setShowCardMeta NOTIFY showCardMetaChanged)
     Q_PROPERTY(bool showSubfolderContents READ showSubfolderContents WRITE setShowSubfolderContents NOTIFY showSubfolderContentsChanged)
+    Q_PROPERTY(bool collapseStacks READ collapseStacks WRITE setCollapseStacks NOTIFY collapseStacksChanged)
     Q_PROPERTY(int folderIconSize READ folderIconSize WRITE setFolderIconSize NOTIFY folderIconSizeChanged)
     Q_PROPERTY(bool hueExplorerOpen READ hueExplorerOpen WRITE setHueExplorerOpen NOTIFY hueExplorerOpenChanged)
     Q_PROPERTY(bool filterBarOpen READ filterBarOpen WRITE setFilterBarOpen NOTIFY filterBarOpenChanged)
@@ -135,6 +136,7 @@ public:
     void setInspectorPinned(bool v) { setPersisted(m_inspectorPinned, v, &AppShellController::inspectorPinnedChanged); }
     void setShowCardMeta(bool v) { setPersisted(m_showCardMeta, v, &AppShellController::showCardMetaChanged); }
     void setShowSubfolderContents(bool v) { setPersisted(m_showSubfolderContents, v, &AppShellController::showSubfolderContentsChanged); }
+    void setCollapseStacks(bool v) { setPersisted(m_collapseStacks, v, &AppShellController::collapseStacksChanged); }
     void setFolderIconSize(int px) {
         setPersisted(m_folderIconSize, std::clamp(px, kMinFolderIconSize, kMaxFolderIconSize),
                      &AppShellController::folderIconSizeChanged);
@@ -187,6 +189,7 @@ public:
     Q_INVOKABLE void toggleInspectorPinned() { setInspectorPinned(!m_inspectorPinned); }
     Q_INVOKABLE void toggleShowCardMeta() { setShowCardMeta(!m_showCardMeta); }
     Q_INVOKABLE void toggleShowSubfolderContents() { setShowSubfolderContents(!m_showSubfolderContents); }
+    Q_INVOKABLE void toggleCollapseStacks() { setCollapseStacks(!m_collapseStacks); }
     Q_INVOKABLE void toggleHueExplorer() { setHueExplorerOpen(!m_hueExplorerOpen); }
     Q_INVOKABLE void toggleFilterBar() { setFilterBarOpen(!m_filterBarOpen); }
     Q_INVOKABLE void toggleTheme() { setThemeMode(isDarkTheme() ? QStringLiteral("light") : QStringLiteral("dark")); }
@@ -245,6 +248,7 @@ public:
     [[nodiscard]] bool inspectorPinned() const noexcept { return m_inspectorPinned; }
     [[nodiscard]] bool showCardMeta() const noexcept { return m_showCardMeta; }
     [[nodiscard]] bool showSubfolderContents() const noexcept { return m_showSubfolderContents; }
+    [[nodiscard]] bool collapseStacks() const noexcept { return m_collapseStacks; }
     [[nodiscard]] int folderIconSize() const noexcept { return m_folderIconSize; }
     [[nodiscard]] bool hueExplorerOpen() const noexcept { return m_hueExplorerOpen; }
     [[nodiscard]] bool filterBarOpen() const noexcept { return m_filterBarOpen; }
@@ -325,6 +329,7 @@ signals:
     void inspectorPinnedChanged();
     void showCardMetaChanged();
     void showSubfolderContentsChanged();
+    void collapseStacksChanged();
     void folderIconSizeChanged();
     void hueExplorerOpenChanged();
     void filterBarOpenChanged();
@@ -406,6 +411,7 @@ private:
     bool m_inspectorPinned = false;
     bool m_showCardMeta = true;
     bool m_showSubfolderContents = true;
+    bool m_collapseStacks = true;
     int m_folderIconSize = kDefaultFolderIconSize;
     bool m_hueExplorerOpen = false;
     bool m_filterBarOpen = false;

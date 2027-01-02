@@ -286,9 +286,18 @@ void LibraryController::setFilterColorMode(const QString& colorMode) {
     commitFilterChange(true);
 }
 
+bool LibraryController::collapseStacks() const noexcept {
+    return m_shellCtrl != nullptr ? m_shellCtrl->collapseStacks() : m_collapseStacks;
+}
+
 void LibraryController::setCollapseStacks(bool collapse) {
-    if (m_nav.collapseStacks == collapse) return;
-    m_nav.collapseStacks = collapse;
+    if (m_shellCtrl != nullptr) {
+        if (m_shellCtrl->collapseStacks() == collapse) return;
+        m_shellCtrl->setCollapseStacks(collapse);
+        return;
+    }
+    if (m_collapseStacks == collapse) return;
+    m_collapseStacks = collapse;
     commitFilterChange(false);
 }
 
@@ -314,6 +323,7 @@ QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const 
     }
     if (m_nav.section == QStringLiteral("smart") && !m_nav.smartFolderId.isEmpty()) {
         qObj.insert(QStringLiteral("smartFolderId"), m_nav.smartFolderId);
+        if (collapseStacks()) qObj.insert(QStringLiteral("collapseStacks"), true);
         return qObj;
     }
     if (m_nav.section == QStringLiteral("folder") && !m_nav.folderId.isEmpty()) {
@@ -330,6 +340,7 @@ QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const 
     if (m_nav.section != QStringLiteral("trash")) {
         if (!m_nav.searchQuery.isEmpty()) {
             qObj.insert(QStringLiteral("searchQuery"), m_nav.searchQuery);
+            if (collapseStacks()) qObj.insert(QStringLiteral("collapseStacks"), true);
             return qObj;
         }
         if (!m_nav.tagIds.isEmpty()) {
@@ -348,7 +359,7 @@ QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const 
         if (!m_nav.filterColorMode.isEmpty()) {
             qObj.insert(QStringLiteral("colorMode"), m_nav.filterColorMode);
         }
-        if (m_nav.collapseStacks) qObj.insert(QStringLiteral("collapseStacks"), true);
+        if (collapseStacks()) qObj.insert(QStringLiteral("collapseStacks"), true);
     }
     qObj.insert(QStringLiteral("sortField"), m_nav.sortField);
     qObj.insert(QStringLiteral("sortOrder"), m_nav.sortOrder);

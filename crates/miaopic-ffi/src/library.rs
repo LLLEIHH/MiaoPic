@@ -229,12 +229,23 @@ pub(crate) fn library_snapshot_sync(db_path: &Path, query_json: &str) -> MiaoFfi
                     let n = ordered.len() as i64;
                     (ordered, Some(n), Some(n), Some("similar".to_string()), Some("视觉/相似结果".to_string()), Vec::new(), None)
                 } else if let Some(sf_id) = smart_id {
-                    let (a, st, sc, sl, si, se) =
-                        search_ops::run_snapshot_smart_folder(db, sf_id, limit, req.offset)?;
+                    let (a, st, sc, sl, si, se) = search_ops::run_snapshot_smart_folder(
+                        db,
+                        sf_id,
+                        req.collapse_stacks,
+                        limit,
+                        req.offset,
+                    )?;
                     (a, st, st, sc, sl, si, se)
                 } else if let Some(q_text) = search_q {
-                    let (a, st, sc, sl, si, se) =
-                        search_ops::run_snapshot_search(db, q_text, cur_folder, limit, req.offset)?;
+                    let (a, st, sc, sl, si, se) = search_ops::run_snapshot_search(
+                        db,
+                        q_text,
+                        cur_folder,
+                        req.collapse_stacks,
+                        limit,
+                        req.offset,
+                    )?;
                     (a, st, st, sc, sl, si, se)
                 } else {
                     let tag_mode = TagMatchMode::parse(&req.tag_mode)?;

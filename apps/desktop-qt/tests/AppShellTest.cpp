@@ -440,6 +440,7 @@ private slots:
             QCOMPARE(ctrl.thumbDiskQuotaMb(), 4096);
             QVERIFY(!ctrl.syncThumbsToLibrary());
             QVERIFY(ctrl.showSubfolderContents());
+            QVERIFY(ctrl.collapseStacks());
 
             ctrl.setThumbMode(QStringLiteral("speed"));
             QCOMPARE(ctrl.thumbMode(), QStringLiteral("speed"));
@@ -455,6 +456,7 @@ private slots:
             ctrl.setThumbDiskQuotaMb(8192);
             ctrl.setSyncThumbsToLibrary(true);
             ctrl.setShowSubfolderContents(false);
+            ctrl.setCollapseStacks(false);
             ctrl.saveState();
         }
         {
@@ -467,6 +469,9 @@ private slots:
             QCOMPARE(ctrl2.thumbDiskQuotaMb(), 8192);
             QVERIFY(ctrl2.syncThumbsToLibrary());
             QVERIFY(!ctrl2.showSubfolderContents());
+            QVERIFY(!ctrl2.collapseStacks());
+            ctrl2.resetUiDefaults();
+            QVERIFY(ctrl2.collapseStacks());
         }
     }
 

@@ -410,21 +410,32 @@ private slots:
         player.captureToLibrary(videoAssetId, card.value(QStringLiteral("fileName")).toString(),
                                 folderId, false, false, 0);
         QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() > beforeImpCount, 8000);
-        QTRY_VERIFY_WITH_TIMEOUT(coordinator.library().currentAssetCount() >= 2, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(coordinator.library().countAll() >= 2, 5000);
 
-        // 找到新截帧 PNG 并通过 FFI 校验 asset_lineage 已记录 video_frame 血缘
+        // 默认开启素材叠放收拢时，截帧 PNG 自动作为 lineage 血缘叠封面展示在画廊中（1 张收拢叠卡）
         QString capturedId;
-        for (int i = 0; i < coordinator.library().currentAssetCount(); ++i) {
-            const QVariantMap m = coordinator.library().assetAt(i);
-            if (m.value(QStringLiteral("id")).toString() != videoAssetId) {
-                capturedId = m.value(QStringLiteral("id")).toString();
-                QCOMPARE(m.value(QStringLiteral("ext")).toString(), QStringLiteral("PNG"));
-                QCOMPARE(m.value(QStringLiteral("naturalWidth")).toInt(), 640);
-                QCOMPARE(m.value(QStringLiteral("naturalHeight")).toInt(), 360);
-                break;
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            for (int i = 0; i < coordinator.library().currentAssetCount(); ++i) {
+                const QVariantMap m = coordinator.library().assetAt(i);
+                if (m.value(QStringLiteral("id")).toString() != videoAssetId) {
+                    capturedId = m.value(QStringLiteral("id")).toString();
+                    return !capturedId.isEmpty();
+                }
             }
-        }
-        QVERIFY(!capturedId.isEmpty());
+            return false;
+        })(), 5000);
+        QCOMPARE(coordinator.library().currentAssetCount(), 1);
+        const QVariantMap capCard = coordinator.library().assetById(capturedId);
+        QCOMPARE(capCard.value(QStringLiteral("ext")).toString(), QStringLiteral("PNG"));
+        QCOMPARE(capCard.value(QStringLiteral("naturalWidth")).toInt(), 640);
+        QCOMPARE(capCard.value(QStringLiteral("naturalHeight")).toInt(), 360);
+        QVERIFY(capCard.value(QStringLiteral("stackCount")).toInt() >= 2);
+
+        // 切至平铺模式后视频与截帧应全部展开
+        coordinator.library().setCollapseStacks(false);
+        QTRY_VERIFY_WITH_TIMEOUT(coordinator.library().currentAssetCount() >= 2, 5000);
+        coordinator.library().setCollapseStacks(true);
+        QTRY_COMPARE_WITH_TIMEOUT(coordinator.library().currentAssetCount(), 1, 5000);
 
         // 验证截帧 PNG 自动归属目标文件夹并已由 asset_lineage 自动建立 lineage 血缘叠
         coordinator.organize().loadAssetDetail(capturedId);
@@ -863,19 +874,24 @@ private slots:
         player.captureToLibrary(videoAssetId, videoCard.value(QStringLiteral("fileName")).toString(),
                                 QString(), false, false, 0, QStringLiteral("auto"));
         QTRY_VERIFY_WITH_TIMEOUT(impSpy.count() > beforeImp, 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(coordinator.library().currentAssetCount() >= 2, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(coordinator.library().countAll() >= 2, 5000);
 
         QString capturedId;
         QString capturedAbsPath;
-        for (int i = 0; i < coordinator.library().currentAssetCount(); ++i) {
-            const QVariantMap m = coordinator.library().assetAt(i);
-            if (m.value(QStringLiteral("id")).toString() != videoAssetId) {
-                capturedId = m.value(QStringLiteral("id")).toString();
-                capturedAbsPath = m.value(QStringLiteral("absPath")).toString();
-                QCOMPARE(m.value(QStringLiteral("ext")).toString(), QStringLiteral("JPG"));
-                break;
+        QTRY_VERIFY_WITH_TIMEOUT(([&]() {
+            for (int i = 0; i < coordinator.library().currentAssetCount(); ++i) {
+                const QVariantMap m = coordinator.library().assetAt(i);
+                if (m.value(QStringLiteral("id")).toString() != videoAssetId) {
+                    capturedId = m.value(QStringLiteral("id")).toString();
+                    capturedAbsPath = m.value(QStringLiteral("absPath")).toString();
+                    return !capturedId.isEmpty();
+                }
             }
-        }
+            return false;
+        })(), 5000);
+        QCOMPARE(coordinator.library().currentAssetCount(), 1);
+        QCOMPARE(coordinator.library().assetById(capturedId).value(QStringLiteral("ext")).toString(),
+                 QStringLiteral("JPG"));
         QVERIFY(!capturedId.isEmpty() && QFileInfo::exists(capturedAbsPath));
 
         coordinator.organize().loadAssetDetail(capturedId);

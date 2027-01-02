@@ -328,6 +328,17 @@ Item {
                 tooltipText: AppShellController.showCardMeta ? "隐藏底栏信息" : "显示底栏信息"
                 onClicked: AppShellController.toggleShowCardMeta()
             }
+
+            MIconButton {
+                objectName: "bottomDockCollapseStacksBtn"
+                iconName: "layers"
+                buttonSize: 28; iconSize: 15; circular: true
+                active: AppShellController.collapseStacks
+                tooltipText: AppShellController.collapseStacks
+                    ? "已收拢叠放素材（点击全部平铺）"
+                    : "已全部平铺（点击收拢叠放素材）"
+                onClicked: AppShellController.toggleCollapseStacks()
+            }
         }
 
         // 4. 情境扩展区：仅单选 1 项素材时流畅展现快速评分 + 大图预览 + 复制

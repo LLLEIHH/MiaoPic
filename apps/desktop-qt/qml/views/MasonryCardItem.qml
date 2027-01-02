@@ -44,6 +44,7 @@ Item {
     property string loadedBaseUrl: ""
 
     readonly property bool shouldLoadThumb: card.galleryActive && card.visible && !card.cardHydrating && !card.cardOffline && card.cardImageUrl.length > 0 && (!card.cardFastScrolling || card.cardInViewport || thumbItem.ready)
+    readonly property bool isCollapsedStack: LibraryController.collapseStacks && card.cardStackCount > 1 && card.cardStackId.length > 0
     readonly property bool isHdrAsset: card.cardHdrType.length > 0 && card.cardHdrType !== "none"
     readonly property bool isVideoAsset: card.cardMediaKind === "video"
         || ["MP4", "M4V", "MOV", "MKV", "WEBM", "AVI", "WMV", "FLV", "TS", "M2TS", "MTS", "MPG", "MPEG", "OGV", "3GP"].indexOf(card.cardExt.toUpperCase()) >= 0
@@ -143,6 +144,37 @@ Item {
     }
     onCardHydratingChanged: if (!card.cardHydrating) card.syncLoadLatch()
     onCardFastScrollingChanged: if (!card.cardFastScrolling && card.cacheOnlyLoad && !thumbItem.ready) card.cacheOnlyLoad = false
+
+    // 收拢素材叠背部叠层边沿（仅对已收拢叠按需实例化，普通单卡零节点开销）
+    Loader {
+        active: card.isCollapsedStack
+        anchors {
+            left: cardSurface.left
+            right: cardSurface.right
+            top: cardSurface.top
+            leftMargin: 8
+            rightMargin: 8
+            topMargin: -4
+        }
+        height: Theme.radiusCard + 6
+        z: -3
+        sourceComponent: Component {
+            Rectangle {
+                anchors.fill: parent
+                radius: Math.max(2, Theme.radiusCard - 1)
+                antialiasing: true
+                color: Theme.bgCardHover
+                border.width: 1
+                border.color: Theme.borderCard
+                opacity: card.isHovered ? 0.96 : 0.78
+                transform: Translate {
+                    y: (card.isHovered && !card.isSelected) ? -5 : 0
+                    Behavior on y { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuart } }
+                }
+                Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
+            }
+        }
+    }
 
     // 轻盈克制环境底影（悬停时柔和微展，不厚重不越界）
     Rectangle {
@@ -306,6 +338,12 @@ Item {
                             MouseArea {
                                 id: stackBadgeMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                 onClicked: (mouse) => { mouse.accepted = true; AiMcpController.openStackDrawer(card.cardStackId) }
+                            }
+                            MTooltip {
+                                visible: stackBadgeMouse.containsMouse
+                                text: LibraryController.collapseStacks
+                                    ? ("素材叠（已收拢 " + card.cardStackCount + " 项）· 点击展开")
+                                    : ("所属素材叠（" + card.cardStackCount + " 项）· 点击查看")
                             }
                         }
                         Rectangle {

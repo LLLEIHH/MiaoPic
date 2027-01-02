@@ -113,3 +113,110 @@ fn lineage_upsert_auto_creates_and_expands_stack_with_dag() {
     assert_eq!(detail.items.len(), 3);
     assert_eq!(detail.lineage_edges.len(), 2);
 }
+
+#[test]
+fn collapse_stacks_handles_folders_filters_search_and_missing_cover() {
+    use crate::db::folders;
+    use crate::search::{self, SearchRequest};
+
+    let (_tmp, db, ids) = setup_db_with_assets(4);
+    for (i, aid) in ids.iter().enumerate() {
+        crate::db::fts::insert_row(db.conn(), aid, &format!("{}.png", i + 1), "", "").unwrap();
+    }
+    let f_a = folders::create(db.conn(), None, "目录A").unwrap();
+    let f_b = folders::create(db.conn(), None, "目录B").unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, 1)",
+            params![ids[0], f_a.id],
+        )
+        .unwrap();
+    for aid in [&ids[1], &ids[2]] {
+        db.conn()
+            .execute(
+                "INSERT INTO asset_folders (asset_id, folder_id, added_at) VALUES (?1, ?2, 1)",
+                params![aid, f_b.id],
+            )
+            .unwrap();
+        db.conn()
+            .execute("UPDATE assets SET rating = 5 WHERE id = ?1", [aid])
+            .unwrap();
+    }
+
+    // 建叠：[a1(封面, 目录A, 0星), a2(目录B, 5星), a3(目录B, 5星)]，独立素材 a4
+    let stack = create_stack(
+        db.conn(),
+        StackKind::Manual,
+        "跨目录叠",
+        &[ids[0].clone(), ids[1].clone(), ids[2].clone()],
+        Some(&ids[0]),
+    )
+    .unwrap();
+
+    // 1) 全库折叠：仅返回封面 a1 与独立素材 a4（count_assets 严格一致）
+    let q_all = AssetQuery { collapse_stacks: true, ..Default::default() };
+    let all_cards = query::query_assets(db.conn(), &q_all).unwrap();
+    assert_eq!(all_cards.len(), 2);
+    assert_eq!(query::count_assets(db.conn(), &q_all).unwrap(), 2);
+
+    // 2) 目录B 仅含非封面成员 a2/a3：折叠模式必须回退展示 1 张代表项（a2），不得全部消失也不得平铺出 2 张
+    let q_fb = AssetQuery {
+        folder_id: Some(f_b.id.clone()),
+        collapse_stacks: true,
+        ..Default::default()
+    };
+    let fb_cards = query::query_assets(db.conn(), &q_fb).unwrap();
+    assert_eq!(fb_cards.len(), 1);
+    assert_eq!(fb_cards[0].id, ids[1]);
+    assert_eq!(fb_cards[0].stack_id.as_deref(), Some(stack.id.as_str()));
+    assert_eq!(fb_cards[0].stack_count, 3);
+    assert_eq!(query::count_assets(db.conn(), &q_fb).unwrap(), 1);
+
+    // 3) 星级筛选（min_rating = 5）仅命中非封面成员 a2/a3：同样收拢为 1 张代表项
+    let q_star = AssetQuery {
+        min_rating: 5,
+        collapse_stacks: true,
+        ..Default::default()
+    };
+    let star_cards = query::query_assets(db.conn(), &q_star).unwrap();
+    assert_eq!(star_cards.len(), 1);
+    assert_eq!(star_cards[0].id, ids[1]);
+    assert_eq!(query::count_assets(db.conn(), &q_star).unwrap(), 1);
+
+    // 4) Omni-Bar 检索透传 collapse_stacks：全库 F=PNG 收拢为 2 张，精确搜非封面 "2.png" 仍可命中 a2
+    let sr_all = search::search(
+        db.conn(),
+        &SearchRequest {
+            query_text: "A/F=PNG".into(),
+            collapse_stacks: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sr_all.total, 2);
+    assert_eq!(sr_all.cards.len(), 2);
+    assert!(sr_all.cards.iter().any(|c| c.id == ids[0]));
+    assert!(sr_all.cards.iter().any(|c| c.id == ids[3]));
+
+    let sr_non_cover = search::search(
+        db.conn(),
+        &SearchRequest {
+            query_text: "A/\"2.png\"".into(),
+            collapse_stacks: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sr_non_cover.total, 1);
+    assert_eq!(sr_non_cover.cards.len(), 1);
+    assert_eq!(sr_non_cover.cards[0].id, ids[1]);
+
+    // 5) 历史旧库遗留 NULL 封面时，无筛选全库折叠仍自动回退展示首个活跃成员，绝不丢图
+    db.conn()
+        .execute("UPDATE asset_stacks SET cover_asset_id = NULL WHERE id = ?1", [&stack.id])
+        .unwrap();
+    let null_cover_cards = query::query_assets(db.conn(), &q_all).unwrap();
+    assert_eq!(null_cover_cards.len(), 2);
+    assert_eq!(query::count_assets(db.conn(), &q_all).unwrap(), 2);
+    assert!(null_cover_cards.iter().any(|c| c.id == ids[0]));
+}

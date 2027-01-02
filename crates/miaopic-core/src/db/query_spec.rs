@@ -30,6 +30,8 @@ pub(crate) struct QuerySpec {
     binds: Vec<Box<dyn ToSql>>,
     /// `true` 仅查回收站（`is_trashed = 1`），`false` 常规画廊/检索（`is_trashed = 0`）
     trashed_only: bool,
+    /// `true` 时收拢素材叠：每叠仅保留封面（若封面未命中当前筛选则回退至首个命中成员），独立素材不受影响
+    collapse_stacks: bool,
     /// 可选排序覆盖（如 CIELAB 色彩检索按 ΔE 升序 `_cm.key ASC, a.id ASC`）
     order_override: Option<String>,
 }
@@ -174,18 +176,37 @@ pub(crate) fn build_spec_for_search(conn: &Connection, q: &AssetQuery) -> MiaoRe
         spec.push_condition(format!("UPPER(a.color_mode) = ?{n}"));
     }
 
-    // 6) 素材叠放折叠模式：每个叠仅展示封面项，未入叠素材正常展示
+    // 6) 素材叠放折叠模式：空表 O(1) 快速跳过；实际折叠 SQL 在 `build_paged_sql` / `run_count` 统一生成，
+    //    确保后续由 `search::sql::apply` 追加的筛选条件与子目录/标签/检索作用域全部纳入每叠代表项选取。
     if q.collapse_stacks && !q.only_trashed {
-        spec.push_condition(
-            "(NOT EXISTS (SELECT 1 FROM asset_stack_items si WHERE si.asset_id = a.id) \
-             OR EXISTS (SELECT 1 FROM asset_stack_items si \
-                        JOIN asset_stacks st ON st.id = si.stack_id \
-                        WHERE si.asset_id = a.id AND st.cover_asset_id = a.id))",
-        );
+        let has_stacks = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM asset_stack_items LIMIT 1)")
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+            .unwrap_or(0)
+            != 0;
+        spec.collapse_stacks = has_stacks;
     }
 
     Ok(spec)
 }
+
+/// 无额外筛选条件（全库视图）下的快速素材叠折叠谓词：
+/// 保留未入叠素材与每个叠的活跃封面；若历史遗留叠封面为 NULL 或已入回收站，则自动回退到首个活跃成员，绝不丢失素材。
+const UNFILTERED_COLLAPSE_PREDICATE: &str = "(NOT EXISTS (SELECT 1 FROM asset_stack_items si WHERE si.asset_id = a.id) \
+     OR EXISTS (SELECT 1 FROM asset_stack_items si \
+                JOIN asset_stacks st ON st.id = si.stack_id \
+                WHERE si.asset_id = a.id \
+                  AND (st.cover_asset_id = a.id \
+                       OR (NOT EXISTS (SELECT 1 FROM asset_stack_items si2 \
+                                       JOIN assets a2 ON a2.id = si2.asset_id \
+                                       WHERE si2.stack_id = st.id \
+                                         AND si2.asset_id = st.cover_asset_id \
+                                         AND a2.is_trashed = 0) \
+                           AND a.id = (SELECT si3.asset_id FROM asset_stack_items si3 \
+                                       JOIN assets a3 ON a3.id = si3.asset_id \
+                                       WHERE si3.stack_id = st.id AND a3.is_trashed = 0 \
+                                       ORDER BY si3.sort_order ASC, si3.asset_id ASC \
+                                       LIMIT 1)))))";
 
 fn order_by_clause(field: SortField, order: SortOrder) -> &'static str {
     match (field, order == SortOrder::Asc) {
@@ -286,16 +307,75 @@ fn build_paged_sql(
     extra.push(Box::new(limit));
     extra.push(Box::new(offset));
 
-    let sql = format!(
-        "SELECT {select_cols}
-         FROM assets a
-         JOIN library_roots r ON r.id = a.root_id
-         {}{}
-         ORDER BY {order_sql}
-         LIMIT ?{p_limit} OFFSET ?{p_offset}",
-        spec.joins,
-        spec.where_clause(),
-    );
+    let sql = if spec.collapse_stacks && !spec.trashed_only {
+        if spec.conditions.is_empty() && spec.joins.is_empty() {
+            format!(
+                "SELECT {select_cols}
+                 FROM assets a
+                 JOIN library_roots r ON r.id = a.root_id
+                 {}
+                 AND {UNFILTERED_COLLAPSE_PREDICATE}
+                 ORDER BY {order_sql}
+                 LIMIT ?{p_limit} OFFSET ?{p_offset}",
+                spec.where_clause(),
+            )
+        } else {
+            let has_cm = spec.joins.contains("AS _cm");
+            let matched_cm_col = if has_cm { ", _cm.key AS _cm_key" } else { "" };
+            let kept_cm_col = if has_cm { ", _cm_key" } else { "" };
+            let rn_order = if has_cm {
+                "_is_non_cover ASC, _cm_key ASC, _sord ASC, _id ASC"
+            } else {
+                "_is_non_cover ASC, _sord ASC, _id ASC"
+            };
+            let outer_order_sql = if has_cm {
+                order_sql.replace("_cm.key", "_k._cm_key")
+            } else {
+                order_sql
+            };
+            format!(
+                "WITH _matched AS (
+                     SELECT a.rowid AS _rowid,
+                            a.id AS _id,
+                            si.stack_id AS _sid,
+                            CASE WHEN st.cover_asset_id = a.id THEN 0 ELSE 1 END AS _is_non_cover,
+                            si.sort_order AS _sord{matched_cm_col}
+                     FROM assets a{}
+                     LEFT JOIN asset_stack_items si ON si.asset_id = a.id
+                     LEFT JOIN asset_stacks st ON st.id = si.stack_id{}
+                 ),
+                 _kept AS (
+                     SELECT _rowid, _id{kept_cm_col} FROM _matched WHERE _sid IS NULL
+                     UNION ALL
+                     SELECT _rowid, _id{kept_cm_col} FROM (
+                         SELECT _rowid, _id{kept_cm_col},
+                                ROW_NUMBER() OVER (PARTITION BY _sid ORDER BY {rn_order}) AS _rn
+                         FROM _matched
+                         WHERE _sid IS NOT NULL
+                     ) WHERE _rn = 1
+                 )
+                 SELECT {select_cols}
+                 FROM _kept _k
+                 JOIN assets a ON a.rowid = _k._rowid
+                 JOIN library_roots r ON r.id = a.root_id
+                 ORDER BY {outer_order_sql}
+                 LIMIT ?{p_limit} OFFSET ?{p_offset}",
+                spec.joins,
+                spec.where_clause(),
+            )
+        }
+    } else {
+        format!(
+            "SELECT {select_cols}
+             FROM assets a
+             JOIN library_roots r ON r.id = a.root_id
+             {}{}
+             ORDER BY {order_sql}
+             LIMIT ?{p_limit} OFFSET ?{p_offset}",
+            spec.joins,
+            spec.where_clause(),
+        )
+    };
     (sql, extra)
 }
 
@@ -383,7 +463,28 @@ pub fn count_assets(conn: &Connection, q: &AssetQuery) -> MiaoResult<i64> {
 
 /// 在已构建好的规格上计数（检索层复用）。
 pub(crate) fn run_count(conn: &Connection, spec: &QuerySpec) -> MiaoResult<i64> {
-    let sql = format!("SELECT COUNT(*) FROM assets a{} {}", spec.joins, spec.where_clause());
+    let sql = if spec.collapse_stacks && !spec.trashed_only {
+        if spec.conditions.is_empty() && spec.joins.is_empty() {
+            format!(
+                "SELECT COUNT(*) FROM assets a {} AND {UNFILTERED_COLLAPSE_PREDICATE}",
+                spec.where_clause(),
+            )
+        } else {
+            format!(
+                "WITH _matched AS (
+                     SELECT a.id AS _id, si.stack_id AS _sid
+                     FROM assets a{}
+                     LEFT JOIN asset_stack_items si ON si.asset_id = a.id{}
+                 )
+                 SELECT (SELECT COUNT(*) FROM _matched WHERE _sid IS NULL)
+                      + (SELECT COUNT(DISTINCT _sid) FROM _matched WHERE _sid IS NOT NULL)",
+                spec.joins,
+                spec.where_clause(),
+            )
+        }
+    } else {
+        format!("SELECT COUNT(*) FROM assets a{} {}", spec.joins, spec.where_clause())
+    };
     let binds = spec.bind_refs(&[]);
     Ok(conn.query_row(&sql, binds.as_slice(), |r| r.get(0))?)
 }

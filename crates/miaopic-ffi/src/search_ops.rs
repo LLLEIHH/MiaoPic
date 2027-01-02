@@ -332,6 +332,7 @@ fn map_search_result(res: MiaoResult<search::SearchResult>) -> MiaoResult<Snapsh
 pub(crate) fn run_snapshot_smart_folder(
     db: &Db,
     sf_id: &str,
+    collapse_stacks: bool,
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> MiaoResult<SnapshotSearchOutput> {
@@ -343,7 +344,13 @@ pub(crate) fn run_snapshot_smart_folder(
         Ok(a) => a,
         Err(e) => return Ok((Vec::new(), Some(0), None, None, Vec::new(), Some(e.to_string()))),
     };
-    let req = SearchRequest { query_text: sf.query_text, current_folder_id: None, limit, offset };
+    let req = SearchRequest {
+        query_text: sf.query_text,
+        current_folder_id: None,
+        collapse_stacks,
+        limit,
+        offset,
+    };
     map_search_result(search::search_ast(conn, &ast, &req))
 }
 
@@ -351,12 +358,14 @@ pub(crate) fn run_snapshot_search(
     db: &Db,
     query_text: &str,
     current_folder_id: Option<&str>,
+    collapse_stacks: bool,
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> MiaoResult<SnapshotSearchOutput> {
     let req = SearchRequest {
         query_text: query_text.to_string(),
         current_folder_id: current_folder_id.map(str::to_string),
+        collapse_stacks,
         limit,
         offset,
     };
@@ -373,6 +382,8 @@ pub(crate) fn search_assets_sync(db_path: &Path, req_json: &str) -> MiaoFfiResul
         #[serde(default)]
         current_folder_id: Option<String>,
         #[serde(default)]
+        collapse_stacks: bool,
+        #[serde(default)]
         limit: Option<i64>,
         #[serde(default)]
         offset: Option<i64>,
@@ -384,6 +395,7 @@ pub(crate) fn search_assets_sync(db_path: &Path, req_json: &str) -> MiaoFfiResul
     let sreq = SearchRequest {
         query_text: req.query_text,
         current_folder_id: req.current_folder_id.filter(|s| !s.is_empty()),
+        collapse_stacks: req.collapse_stacks,
         limit: req.limit.or(Some(miaopic_core::db::query::AssetQuery::DEFAULT_LIMIT)),
         offset: req.offset,
     };

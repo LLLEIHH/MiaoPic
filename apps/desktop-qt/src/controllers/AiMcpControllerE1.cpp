@@ -78,7 +78,10 @@ void AiMcpController::createStack(const QStringList& assetIds, const QString& ti
                 return;
             }
             showToast(QStringLiteral("已将 %1 项素材合成为素材叠").arg(count), QStringLiteral("ok"));
-            if (m_library) m_library->notifyDataMutated();
+            if (m_library) {
+                if (!m_library->collapseStacks()) m_library->setCollapseStacks(true);
+                m_library->notifyDataMutated();
+            }
         },
         dbUtf8.constData(), m_library->readOnly(), body.constData());
 }

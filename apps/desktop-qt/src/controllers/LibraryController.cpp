@@ -71,6 +71,8 @@ void LibraryController::initialize(EngineController* engineCtrl, MediaRegistry* 
     if (m_shellCtrl != nullptr) {
         connect(m_shellCtrl, &AppShellController::showSubfolderContentsChanged, this,
                 &LibraryController::handleShowSubfolderContentsChanged, Qt::UniqueConnection);
+        connect(m_shellCtrl, &AppShellController::collapseStacksChanged, this,
+                &LibraryController::handleCollapseStacksChanged, Qt::UniqueConnection);
     }
     if (!autoOpen) return;
 
@@ -88,6 +90,7 @@ void LibraryController::shutdown(bool silent) {
     m_busy = false;
     if (wasBusy && !silent) emit busyChanged();
     m_pendingLocateAssetId.clear();
+    m_pendingLocateFallbackAssetId.clear();
     m_idleCheckpointTimer.stop();
     m_watchRefreshDebounce.stop();
     m_enrichRelayoutTimer.stop();
@@ -164,6 +167,7 @@ void LibraryController::closeLocalSessionAfterLostLock() {
     ++m_snapshotSeq;
     ++m_locateSeq;
     m_pendingLocateAssetId.clear();
+    m_pendingLocateFallbackAssetId.clear();
     m_idleCheckpointTimer.stop();
     m_watchRefreshDebounce.stop();
     m_watchEventHandle.invalidate();
@@ -330,6 +334,7 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
             stopAllWatchers();
             m_idleCheckpointTimer.stop();
             m_pendingLocateAssetId.clear();
+            m_pendingLocateFallbackAssetId.clear();
             ++m_locateSeq;
             ++m_libraryEpoch;
             if (m_watchEpoch) m_watchEpoch->store(m_libraryEpoch, std::memory_order_release);
@@ -475,6 +480,13 @@ void LibraryController::selectSection(const QString& section, const QString& fol
 
 void LibraryController::handleShowSubfolderContentsChanged() {
     if (m_libraryOpen && m_nav.section == QStringLiteral("folder") && !m_nav.folderId.isEmpty()) {
+        refreshViewOnly();
+    }
+}
+
+void LibraryController::handleCollapseStacksChanged() {
+    emit filterChanged();
+    if (m_libraryOpen && m_nav.section != QStringLiteral("trash") && m_similarAssetIds.isEmpty()) {
         refreshViewOnly();
     }
 }
@@ -798,7 +810,7 @@ QString LibraryController::currentScopeCacheKey() const {
     }
     return m_nav.section + QLatin1Char('|') + m_nav.folderId + QLatin1Char('|') +
            m_nav.smartFolderId + QLatin1Char('|') + m_nav.sortField + QLatin1Char('|') +
-           m_nav.sortOrder + QLatin1Char('|') + (m_nav.collapseStacks ? QLatin1Char('1') : QLatin1Char('0'));
+           m_nav.sortOrder + QLatin1Char('|') + (collapseStacks() ? QLatin1Char('1') : QLatin1Char('0'));
 }
 
 void LibraryController::dispatchThumbPrewarm(const QString& cacheRoot, uint32_t bucket,
@@ -1117,12 +1129,23 @@ void LibraryController::applyAppendedPage(std::shared_ptr<ParsedSnapshotData> pa
 
     if (!m_pendingLocateAssetId.isEmpty()) {
         const QString targetId = std::exchange(m_pendingLocateAssetId, QString());
-        const auto it = m_assetIndexById.constFind(targetId);
-        if (it != m_assetIndexById.constEnd() && it.value() < m_assets.size()) {
+        const QString fallbackId = std::exchange(m_pendingLocateFallbackAssetId, QString());
+        if (const auto it = m_assetIndexById.constFind(targetId);
+            it != m_assetIndexById.constEnd() && it.value() < m_assets.size()) {
             emit assetLocateReady(static_cast<int>(it.value()), targetId);
         } else if (m_snapshotTruncated && m_assets.size() < 200000) {
             m_pendingLocateAssetId = targetId;
+            m_pendingLocateFallbackAssetId = fallbackId;
             loadMoreAssets();
+        } else if (!fallbackId.isEmpty()) {
+            if (const auto fbIt = m_assetIndexById.constFind(fallbackId);
+                fbIt != m_assetIndexById.constEnd() && fbIt.value() < m_assets.size()) {
+                emit assetLocateReady(static_cast<int>(fbIt.value()), fallbackId);
+            } else if (m_nav.section != QStringLiteral("all")) {
+                m_pendingLocateAssetId = targetId;
+                m_pendingLocateFallbackAssetId = fallbackId;
+                resetAllFilters();
+            }
         } else if (m_nav.section != QStringLiteral("all")) {
             m_pendingLocateAssetId = targetId;
             resetAllFilters();
@@ -1216,12 +1239,23 @@ void LibraryController::applyParsedSnapshot(std::shared_ptr<ParsedSnapshotData> 
 
     if (!m_pendingLocateAssetId.isEmpty()) {
         const QString targetId = std::exchange(m_pendingLocateAssetId, QString());
-        const auto it = m_assetIndexById.constFind(targetId);
-        if (it != m_assetIndexById.constEnd() && it.value() < m_assets.size()) {
+        const QString fallbackId = std::exchange(m_pendingLocateFallbackAssetId, QString());
+        if (const auto it = m_assetIndexById.constFind(targetId);
+            it != m_assetIndexById.constEnd() && it.value() < m_assets.size()) {
             emit assetLocateReady(static_cast<int>(it.value()), targetId);
         } else if (m_snapshotTruncated && m_assets.size() < 200000) {
             m_pendingLocateAssetId = targetId;
+            m_pendingLocateFallbackAssetId = fallbackId;
             loadMoreAssets();
+        } else if (!fallbackId.isEmpty()) {
+            if (const auto fbIt = m_assetIndexById.constFind(fallbackId);
+                fbIt != m_assetIndexById.constEnd() && fbIt.value() < m_assets.size()) {
+                emit assetLocateReady(static_cast<int>(fbIt.value()), fallbackId);
+            } else if (m_nav.section != QStringLiteral("all")) {
+                m_pendingLocateAssetId = targetId;
+                m_pendingLocateFallbackAssetId = fallbackId;
+                resetAllFilters();
+            }
         } else if (m_nav.section != QStringLiteral("all")) {
             m_pendingLocateAssetId = targetId;
             resetAllFilters();
