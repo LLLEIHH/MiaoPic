@@ -135,6 +135,9 @@ void LibraryController::shutdown(bool silent) {
     m_didStartupPrewarm = false;
     m_scopePrewarmHints.clear();
     m_scopePrewarmOrder.clear();
+    const bool hadStackOverrides = !m_expandedStackIds.isEmpty() || !m_collapsedStackIds.isEmpty();
+    m_expandedStackIds.clear();
+    m_collapsedStackIds.clear();
     resetFilterState();
     m_buffer.reset();
     m_index.reset();
@@ -156,6 +159,7 @@ void LibraryController::shutdown(bool silent) {
     if (hadSubfolders) emit subfoldersChanged();
     emit recentFoldersChanged();
     if (hadTags) emit tagsChanged();
+    if (hadStackOverrides) emit stackExpansionChanged();
     emit snapshotChanged();
     if (wasLoadingMore) emit loadingMoreChanged();
     emit layoutUpdated();
@@ -200,6 +204,9 @@ void LibraryController::closeLocalSessionAfterLostLock() {
     m_didStartupPrewarm = false;
     m_scopePrewarmHints.clear();
     m_scopePrewarmOrder.clear();
+    const bool hadStackOverrides = !m_expandedStackIds.isEmpty() || !m_collapsedStackIds.isEmpty();
+    m_expandedStackIds.clear();
+    m_collapsedStackIds.clear();
     resetFilterState();
     m_buffer.reset();
     m_index.reset();
@@ -220,6 +227,7 @@ void LibraryController::closeLocalSessionAfterLostLock() {
     if (hadSubfolders) emit subfoldersChanged();
     emit recentFoldersChanged();
     if (hadTags) emit tagsChanged();
+    if (hadStackOverrides) emit stackExpansionChanged();
     emit snapshotChanged();
     if (wasLoadingMore) emit loadingMoreChanged();
     emit layoutUpdated();
@@ -362,11 +370,16 @@ void LibraryController::openLibrary(const QString& dbPath, bool readOnly, bool f
             m_scopePrewarmHints.clear();
             m_scopePrewarmOrder.clear();
             m_lastError.clear();
+            const bool hadStackOverrides =
+                !m_expandedStackIds.isEmpty() || !m_collapsedStackIds.isEmpty();
+            m_expandedStackIds.clear();
+            m_collapsedStackIds.clear();
             resetFilterState();
             m_history.clear();
             m_historyIndex = -1;
             recordNavHistory();
             saveLibraryState();
+            if (hadStackOverrides) emit stackExpansionChanged();
             emit filterChanged();
             emit libraryStateChanged();
 
@@ -485,6 +498,10 @@ void LibraryController::handleShowSubfolderContentsChanged() {
 }
 
 void LibraryController::handleCollapseStacksChanged() {
+    const bool hadOverrides = !m_expandedStackIds.isEmpty() || !m_collapsedStackIds.isEmpty();
+    m_expandedStackIds.clear();
+    m_collapsedStackIds.clear();
+    if (hadOverrides) emit stackExpansionChanged();
     emit filterChanged();
     if (m_libraryOpen && m_nav.section != QStringLiteral("trash") && m_similarAssetIds.isEmpty()) {
         refreshViewOnly();
@@ -808,9 +825,19 @@ QString LibraryController::currentScopeCacheKey() const {
         activeFacetCount() > 0) {
         return {};
     }
+    QString stackKey = collapseStacks() ? QStringLiteral("1") : QStringLiteral("0");
+    if (collapseStacks() && !m_expandedStackIds.isEmpty()) {
+        QStringList sorted = m_expandedStackIds;
+        sorted.sort();
+        stackKey += QStringLiteral(":E:") + sorted.join(QLatin1Char(','));
+    } else if (!collapseStacks() && !m_collapsedStackIds.isEmpty()) {
+        QStringList sorted = m_collapsedStackIds;
+        sorted.sort();
+        stackKey += QStringLiteral(":C:") + sorted.join(QLatin1Char(','));
+    }
     return m_nav.section + QLatin1Char('|') + m_nav.folderId + QLatin1Char('|') +
            m_nav.smartFolderId + QLatin1Char('|') + m_nav.sortField + QLatin1Char('|') +
-           m_nav.sortOrder + QLatin1Char('|') + (collapseStacks() ? QLatin1Char('1') : QLatin1Char('0'));
+           m_nav.sortOrder + QLatin1Char('|') + stackKey;
 }
 
 void LibraryController::dispatchThumbPrewarm(const QString& cacheRoot, uint32_t bucket,

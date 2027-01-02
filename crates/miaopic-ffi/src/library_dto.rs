@@ -153,6 +153,10 @@ pub(crate) struct SnapshotQueryReq {
     #[serde(default)]
     pub collapse_stacks: bool,
     #[serde(default)]
+    pub expanded_stack_ids: Vec<String>,
+    #[serde(default)]
+    pub collapsed_stack_ids: Vec<String>,
+    #[serde(default)]
     pub sort_field: String,
     #[serde(default)]
     pub sort_order: String,
@@ -188,6 +192,8 @@ impl Default for SnapshotQueryReq {
             only_hdr: false,
             color_mode: None,
             collapse_stacks: false,
+            expanded_stack_ids: Vec::new(),
+            collapsed_stack_ids: Vec::new(),
             sort_field: String::new(),
             sort_order: String::new(),
             random_seed: 0,

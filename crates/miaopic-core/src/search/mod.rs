@@ -29,6 +29,8 @@ pub struct SearchRequest {
     pub query_text: String,
     pub current_folder_id: Option<String>,
     pub collapse_stacks: bool,
+    pub expanded_stack_ids: Vec<String>,
+    pub collapsed_stack_ids: Vec<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -62,6 +64,8 @@ pub fn search_ast(
         ast,
         req.current_folder_id.as_deref(),
         req.collapse_stacks,
+        &req.expanded_stack_ids,
+        &req.collapsed_stack_ids,
         req.limit,
         req.offset,
     )?;
@@ -80,7 +84,8 @@ pub fn count_ast(
     ast: &SearchAst,
     current_folder_id: Option<&str>,
 ) -> MiaoResult<i64> {
-    let (_, _, spec) = build_search_spec(conn, ast, current_folder_id, false, None, None)?;
+    let (_, _, spec) =
+        build_search_spec(conn, ast, current_folder_id, false, &[], &[], None, None)?;
     crate::db::query_spec::run_count(conn, &spec)
 }
 
@@ -92,6 +97,8 @@ pub fn count(conn: &Connection, req: &SearchRequest) -> MiaoResult<i64> {
         &ast,
         req.current_folder_id.as_deref(),
         req.collapse_stacks,
+        &req.expanded_stack_ids,
+        &req.collapsed_stack_ids,
         None,
         None,
     )?;
@@ -100,14 +107,17 @@ pub fn count(conn: &Connection, req: &SearchRequest) -> MiaoResult<i64> {
 
 /// 校验一个 AST 在当前库下是否可执行（供智能文件夹保存 / 更新查询时调用）。
 pub fn validate_ast(conn: &Connection, ast: &SearchAst) -> MiaoResult<()> {
-    build_search_spec(conn, ast, None, false, None, None).map(|_| ())
+    build_search_spec(conn, ast, None, false, &[], &[], None, None).map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_search_spec(
     conn: &Connection,
     ast: &SearchAst,
     current_folder_id: Option<&str>,
     collapse_stacks: bool,
+    expanded_stack_ids: &[String],
+    collapsed_stack_ids: &[String],
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> MiaoResult<(Scope, AssetQuery, QuerySpec)> {
@@ -121,6 +131,8 @@ fn build_search_spec(
         folder_id,
         folder_exact_id,
         collapse_stacks,
+        expanded_stack_ids: expanded_stack_ids.to_vec(),
+        collapsed_stack_ids: collapsed_stack_ids.to_vec(),
         limit,
         offset,
         ..Default::default()

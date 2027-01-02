@@ -329,10 +329,13 @@ fn map_search_result(res: MiaoResult<search::SearchResult>) -> MiaoResult<Snapsh
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_snapshot_smart_folder(
     db: &Db,
     sf_id: &str,
     collapse_stacks: bool,
+    expanded_stack_ids: &[String],
+    collapsed_stack_ids: &[String],
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> MiaoResult<SnapshotSearchOutput> {
@@ -348,17 +351,22 @@ pub(crate) fn run_snapshot_smart_folder(
         query_text: sf.query_text,
         current_folder_id: None,
         collapse_stacks,
+        expanded_stack_ids: expanded_stack_ids.to_vec(),
+        collapsed_stack_ids: collapsed_stack_ids.to_vec(),
         limit,
         offset,
     };
     map_search_result(search::search_ast(conn, &ast, &req))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_snapshot_search(
     db: &Db,
     query_text: &str,
     current_folder_id: Option<&str>,
     collapse_stacks: bool,
+    expanded_stack_ids: &[String],
+    collapsed_stack_ids: &[String],
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> MiaoResult<SnapshotSearchOutput> {
@@ -366,6 +374,8 @@ pub(crate) fn run_snapshot_search(
         query_text: query_text.to_string(),
         current_folder_id: current_folder_id.map(str::to_string),
         collapse_stacks,
+        expanded_stack_ids: expanded_stack_ids.to_vec(),
+        collapsed_stack_ids: collapsed_stack_ids.to_vec(),
         limit,
         offset,
     };
@@ -384,6 +394,10 @@ pub(crate) fn search_assets_sync(db_path: &Path, req_json: &str) -> MiaoFfiResul
         #[serde(default)]
         collapse_stacks: bool,
         #[serde(default)]
+        expanded_stack_ids: Vec<String>,
+        #[serde(default)]
+        collapsed_stack_ids: Vec<String>,
+        #[serde(default)]
         limit: Option<i64>,
         #[serde(default)]
         offset: Option<i64>,
@@ -396,6 +410,8 @@ pub(crate) fn search_assets_sync(db_path: &Path, req_json: &str) -> MiaoFfiResul
         query_text: req.query_text,
         current_folder_id: req.current_folder_id.filter(|s| !s.is_empty()),
         collapse_stacks: req.collapse_stacks,
+        expanded_stack_ids: req.expanded_stack_ids,
+        collapsed_stack_ids: req.collapsed_stack_ids,
         limit: req.limit.or(Some(miaopic_core::db::query::AssetQuery::DEFAULT_LIMIT)),
         offset: req.offset,
     };

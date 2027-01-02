@@ -220,3 +220,112 @@ fn collapse_stacks_handles_folders_filters_search_and_missing_cover() {
     assert_eq!(query::count_assets(db.conn(), &q_all).unwrap(), 2);
     assert!(null_cover_cards.iter().any(|c| c.id == ids[0]));
 }
+
+#[test]
+fn per_stack_inline_expand_and_collapse_preserves_adjacent_order_and_counts() {
+    use crate::db::query::{SortField, SortOrder};
+    use crate::search::{self, SearchRequest};
+
+    let (_tmp, db, ids) = setup_db_with_assets(6);
+    for (i, aid) in ids.iter().enumerate() {
+        crate::db::fts::insert_row(db.conn(), aid, &format!("{}.png", i + 1), "", "").unwrap();
+    }
+
+    // Stack 1: 封面 a5 (imported_at=5)，成员 a2 (2) 与 a1 (1)
+    let stack1 = create_stack(
+        db.conn(),
+        StackKind::Manual,
+        "叠1",
+        &[ids[4].clone(), ids[1].clone(), ids[0].clone()],
+        Some(&ids[4]),
+    )
+    .unwrap();
+    // Stack 2: 封面 a4 (4)，成员 a3 (3)
+    let stack2 = create_stack(
+        db.conn(),
+        StackKind::Manual,
+        "叠2",
+        &[ids[3].clone(), ids[2].clone()],
+        Some(&ids[3]),
+    )
+    .unwrap();
+
+    // 1) 默认收拢：仅返回 [a6, a5, a4]
+    let q_collapsed = AssetQuery {
+        collapse_stacks: true,
+        sort_field: SortField::ImportedAt,
+        sort_order: SortOrder::Desc,
+        ..Default::default()
+    };
+    let collapsed_ids: Vec<String> = query::query_assets(db.conn(), &q_collapsed)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(collapsed_ids, vec!["a6", "a5", "a4"]);
+    assert_eq!(query::count_assets(db.conn(), &q_collapsed).unwrap(), 3);
+
+    // 2) 仅内联展开 Stack 1：a2/a1 紧贴封面 a5 原地展开为 [a6, a5, a2, a1, a4]，Stack 2 保持收拢
+    let q_exp1 = AssetQuery {
+        collapse_stacks: true,
+        expanded_stack_ids: vec![stack1.id.clone()],
+        sort_field: SortField::ImportedAt,
+        sort_order: SortOrder::Desc,
+        ..Default::default()
+    };
+    let exp1_ids: Vec<String> = query::query_assets(db.conn(), &q_exp1)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(exp1_ids, vec!["a6", "a5", "a2", "a1", "a4"]);
+    assert_eq!(query::count_assets(db.conn(), &q_exp1).unwrap(), 5);
+
+    // 随机排序下，被展开的 Stack 1 成员依然紧邻封面连续排列
+    let q_exp1_rand = AssetQuery {
+        collapse_stacks: true,
+        expanded_stack_ids: vec![stack1.id.clone()],
+        sort_field: SortField::Random,
+        random_seed: 12345,
+        ..Default::default()
+    };
+    let rand_ids: Vec<String> = query::query_assets(db.conn(), &q_exp1_rand)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(rand_ids.len(), 5);
+    let pos_a5 = rand_ids.iter().position(|id| id == "a5").unwrap();
+    assert_eq!(&rand_ids[pos_a5..pos_a5 + 3], &["a5", "a2", "a1"]);
+
+    // 3) Omni-Bar 检索透传 expanded_stack_ids：Stack 1 展开、Stack 2 仍收拢，total == 5
+    let sr = search::search(
+        db.conn(),
+        &SearchRequest {
+            query_text: "A/F=PNG".into(),
+            collapse_stacks: true,
+            expanded_stack_ids: vec![stack1.id.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sr.total, 5);
+    let sr_ids: Vec<&str> = sr.cards.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(sr_ids, vec!["a6", "a5", "a2", "a1", "a4"]);
+
+    // 4) 全局平铺 + 指定收拢 Stack 2：仅 Stack 2 收拢（a3 隐藏），其余平铺共 5 张
+    let q_sel_col = AssetQuery {
+        collapse_stacks: false,
+        collapsed_stack_ids: vec![stack2.id.clone()],
+        sort_field: SortField::ImportedAt,
+        sort_order: SortOrder::Desc,
+        ..Default::default()
+    };
+    let sel_col_ids: Vec<String> = query::query_assets(db.conn(), &q_sel_col)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(sel_col_ids, vec!["a6", "a5", "a4", "a2", "a1"]);
+    assert_eq!(query::count_assets(db.conn(), &q_sel_col).unwrap(), 5);
+}

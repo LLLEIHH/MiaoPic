@@ -292,13 +292,86 @@ bool LibraryController::collapseStacks() const noexcept {
 
 void LibraryController::setCollapseStacks(bool collapse) {
     if (m_shellCtrl != nullptr) {
-        if (m_shellCtrl->collapseStacks() == collapse) return;
+        if (m_shellCtrl->collapseStacks() == collapse) {
+            if (!m_expandedStackIds.isEmpty() || !m_collapsedStackIds.isEmpty()) {
+                m_expandedStackIds.clear();
+                m_collapsedStackIds.clear();
+                emit stackExpansionChanged();
+                if (m_libraryOpen && m_nav.section != QStringLiteral("trash") &&
+                    m_similarAssetIds.isEmpty()) {
+                    refreshViewOnly();
+                }
+            }
+            return;
+        }
         m_shellCtrl->setCollapseStacks(collapse);
         return;
     }
-    if (m_collapseStacks == collapse) return;
+    const bool hadOverrides = !m_expandedStackIds.isEmpty() || !m_collapsedStackIds.isEmpty();
+    if (m_collapseStacks == collapse && !hadOverrides) return;
     m_collapseStacks = collapse;
+    m_expandedStackIds.clear();
+    m_collapsedStackIds.clear();
+    if (hadOverrides) emit stackExpansionChanged();
     commitFilterChange(false);
+}
+
+bool LibraryController::isStackCollapsed(const QString& stackId) const {
+    const QString sid = stackId.trimmed();
+    if (sid.isEmpty() || !m_similarAssetIds.isEmpty() ||
+        m_nav.section == QStringLiteral("trash")) {
+        return false;
+    }
+    return collapseStacks() ? !m_expandedStackIds.contains(sid)
+                            : m_collapsedStackIds.contains(sid);
+}
+
+void LibraryController::expandStackInline(const QString& stackId) {
+    const QString sid = stackId.trimmed();
+    if (sid.isEmpty()) return;
+    bool changed = false;
+    if (collapseStacks()) {
+        if (!m_expandedStackIds.contains(sid)) {
+            m_expandedStackIds.append(sid);
+            changed = true;
+        }
+        if (m_collapsedStackIds.removeAll(sid) > 0) changed = true;
+    } else {
+        if (m_collapsedStackIds.removeAll(sid) > 0) changed = true;
+    }
+    if (!changed) return;
+    emit stackExpansionChanged();
+    if (m_libraryOpen && m_nav.section != QStringLiteral("trash") && m_similarAssetIds.isEmpty()) {
+        refreshViewOnly();
+    }
+}
+
+void LibraryController::collapseStackInline(const QString& stackId) {
+    const QString sid = stackId.trimmed();
+    if (sid.isEmpty()) return;
+    bool changed = false;
+    if (collapseStacks()) {
+        if (m_expandedStackIds.removeAll(sid) > 0) changed = true;
+    } else {
+        if (!m_collapsedStackIds.contains(sid)) {
+            m_collapsedStackIds.append(sid);
+            changed = true;
+        }
+        if (m_expandedStackIds.removeAll(sid) > 0) changed = true;
+    }
+    if (!changed) return;
+    emit stackExpansionChanged();
+    if (m_libraryOpen && m_nav.section != QStringLiteral("trash") && m_similarAssetIds.isEmpty()) {
+        refreshViewOnly();
+    }
+}
+
+void LibraryController::clearStackInlineOverride(const QString& stackId) {
+    const QString sid = stackId.trimmed();
+    if (sid.isEmpty()) return;
+    const bool removedExp = m_expandedStackIds.removeAll(sid) > 0;
+    const bool removedCol = m_collapsedStackIds.removeAll(sid) > 0;
+    if (removedExp || removedCol) emit stackExpansionChanged();
 }
 
 void LibraryController::clearVisualFacets() {
@@ -313,6 +386,18 @@ void LibraryController::clearVisualFacets() {
 }
 
 QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const {
+    auto applyStackParams = [this](QJsonObject& obj) {
+        if (collapseStacks()) {
+            obj.insert(QStringLiteral("collapseStacks"), true);
+            if (!m_expandedStackIds.isEmpty()) {
+                obj.insert(QStringLiteral("expandedStackIds"),
+                           QJsonArray::fromStringList(m_expandedStackIds));
+            }
+        } else if (!m_collapsedStackIds.isEmpty()) {
+            obj.insert(QStringLiteral("collapsedStackIds"),
+                       QJsonArray::fromStringList(m_collapsedStackIds));
+        }
+    };
     QJsonObject qObj{{QStringLiteral("includeMeta"), includeMeta}};
     if (!m_similarAssetIds.isEmpty()) {
         const qsizetype sliceLen = std::max<qsizetype>(
@@ -323,7 +408,7 @@ QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const 
     }
     if (m_nav.section == QStringLiteral("smart") && !m_nav.smartFolderId.isEmpty()) {
         qObj.insert(QStringLiteral("smartFolderId"), m_nav.smartFolderId);
-        if (collapseStacks()) qObj.insert(QStringLiteral("collapseStacks"), true);
+        applyStackParams(qObj);
         return qObj;
     }
     if (m_nav.section == QStringLiteral("folder") && !m_nav.folderId.isEmpty()) {
@@ -340,7 +425,7 @@ QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const 
     if (m_nav.section != QStringLiteral("trash")) {
         if (!m_nav.searchQuery.isEmpty()) {
             qObj.insert(QStringLiteral("searchQuery"), m_nav.searchQuery);
-            if (collapseStacks()) qObj.insert(QStringLiteral("collapseStacks"), true);
+            applyStackParams(qObj);
             return qObj;
         }
         if (!m_nav.tagIds.isEmpty()) {
@@ -359,7 +444,7 @@ QJsonObject LibraryController::buildSnapshotQueryObject(bool includeMeta) const 
         if (!m_nav.filterColorMode.isEmpty()) {
             qObj.insert(QStringLiteral("colorMode"), m_nav.filterColorMode);
         }
-        if (collapseStacks()) qObj.insert(QStringLiteral("collapseStacks"), true);
+        applyStackParams(qObj);
     }
     qObj.insert(QStringLiteral("sortField"), m_nav.sortField);
     qObj.insert(QStringLiteral("sortOrder"), m_nav.sortOrder);

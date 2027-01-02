@@ -227,6 +227,8 @@ pub struct AssetQuery {
     pub only_hdr: bool,
     pub color_mode: Option<String>,
     pub collapse_stacks: bool,
+    pub expanded_stack_ids: Vec<String>,
+    pub collapsed_stack_ids: Vec<String>,
     pub sort_field: SortField,
     pub sort_order: SortOrder,
     pub random_seed: u64,

@@ -330,9 +330,38 @@ void SearchSmartFolderTest::stackCollapseAcrossAllViewsSearchAndLocate() {
     QCOMPARE(locateSpy.at(0).at(1).toString(), id1);
     QVERIFY(lib.collapseStacks());
 
-    // 切到平铺展开 -> 恢复 3 张；切回收拢 -> 2 张；解散叠放 -> 恢复 3 张
+    // 单叠内联展开与收拢：在缩略图视图原地展开该叠（保持全局收拢态不变），展开后定位 s2 直接命中 s2，再次收拢恢复 2 张
+    QVERIFY(lib.isStackCollapsed(stackId));
+    lib.expandStackInline(stackId);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 3, 5000);
+    QVERIFY(lib.collapseStacks());
+    QVERIFY(!lib.isStackCollapsed(stackId));
+    const int idx1 = lib.indexForAssetId(id1);
+    const int idx2 = lib.indexForAssetId(id2);
+    QVERIFY(idx1 >= 0 && idx2 >= 0);
+    QCOMPARE(idx2, idx1 + 1);
+    locateSpy.clear();
+    lib.locateAssetInLibrary(id2);
+    QTRY_COMPARE_WITH_TIMEOUT(locateSpy.count(), 1, 5000);
+    QCOMPARE(locateSpy.at(0).at(1).toString(), id2);
+
+    lib.collapseStackInline(stackId);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 2, 5000);
+    QVERIFY(lib.isStackCollapsed(stackId));
+    QCOMPARE(lib.indexForAssetId(id2), -1);
+
+    // 全局平铺下同样支持按单叠收拢与再展开；切换全局收拢时自动重置单叠覆盖
     shell.toggleCollapseStacks();
     QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 3, 5000);
+    QVERIFY(!lib.isStackCollapsed(stackId));
+    lib.collapseStackInline(stackId);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 2, 5000);
+    QVERIFY(lib.isStackCollapsed(stackId));
+    lib.expandStackInline(stackId);
+    QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 3, 5000);
+    QVERIFY(!lib.isStackCollapsed(stackId));
+
+    // 切回收拢 -> 2 张；解散叠放 -> 恢复 3 张
     shell.toggleCollapseStacks();
     QTRY_COMPARE_WITH_TIMEOUT(lib.currentAssetCount(), 2, 5000);
     ai.dissolveStack(stackId);

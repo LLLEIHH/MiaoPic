@@ -545,14 +545,14 @@ void LibraryController::locateAssetInLibrary(const QString& assetId) {
                 folderId = folders.first().toObject().value(QStringLiteral("id")).toString();
             }
             const bool isTrashed = obj.value(QStringLiteral("isTrashed")).toBool();
-            const QString stackCoverId = obj.value(QStringLiteral("stack"))
-                                             .toObject()
-                                             .value(QStringLiteral("coverAssetId"))
-                                             .toString();
-            const QString fallbackId = (!isTrashed && collapseStacks() && !stackCoverId.isEmpty() &&
-                                        stackCoverId != assetId)
-                                           ? stackCoverId
-                                           : QString();
+            const QJsonObject stackObj = obj.value(QStringLiteral("stack")).toObject();
+            const QString stackId = stackObj.value(QStringLiteral("id")).toString();
+            const QString stackCoverId = stackObj.value(QStringLiteral("coverAssetId")).toString();
+            const QString fallbackId =
+                (!isTrashed && isStackCollapsed(stackId) && !stackCoverId.isEmpty() &&
+                 stackCoverId != assetId)
+                    ? stackCoverId
+                    : QString();
             if (m_shellCtrl != nullptr) m_shellCtrl->setActivePage(QStringLiteral("gallery"));
 
             const QString targetSection = isTrashed

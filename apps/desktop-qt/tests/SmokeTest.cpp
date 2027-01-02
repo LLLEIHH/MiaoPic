@@ -1387,7 +1387,8 @@ int main(int argc, char* argv[]) {
                                                     QCoreApplication::processEvents();
                                                 }
 
-                                                // 6) 验证堆叠素材窗口：标题文案、非封面图注册、边缘拖拽缩放、选中后空格大图预览与关闭恢复
+                                                // 6) 验证堆叠素材右键就地展开/收拢 + 堆叠素材窗口（标题文案、非封面图注册、边缘拖拽缩放、选中后空格大图预览与关闭恢复）
+                                                bool stackInlineCtxOk = false;
                                                 bool stackTitleOk = false;
                                                 bool stackMediaRegOk = false;
                                                 bool stackResizeOk = false;
@@ -1453,6 +1454,222 @@ int main(int argc, char* argv[]) {
                                                                     .toString();
                                                         }
                                                         if (!createdStackId.isEmpty()) {
+                                                            // 6a) 右键已收拢卡片应显示「展开堆叠素材」并原地展开至缩略图视图（不打开弹窗），展开后右键显示「堆叠素材」并收拢
+                                                            {
+                                                                auto cardCenterScene = [&](int cardIdx) -> QPointF {
+                                                                    QVariantMap r;
+                                                                    QMetaObject::invokeMethod(
+                                                                        viewport, "cardRect",
+                                                                        Q_RETURN_ARG(QVariantMap, r),
+                                                                        Q_ARG(int, cardIdx));
+                                                                    const qreal tp =
+                                                                        viewport
+                                                                            ->property("topPadding")
+                                                                            .toReal();
+                                                                    const qreal sy =
+                                                                        viewport
+                                                                            ->property("scrollY")
+                                                                            .toReal();
+                                                                    return viewport->mapToScene(QPointF(
+                                                                        r.value(QStringLiteral("x"))
+                                                                                .toReal() +
+                                                                            r.value(QStringLiteral(
+                                                                                        "w"))
+                                                                                    .toReal() *
+                                                                                0.5,
+                                                                        r.value(QStringLiteral("y"))
+                                                                                .toReal() +
+                                                                            tp - sy +
+                                                                            r.value(QStringLiteral(
+                                                                                        "h"))
+                                                                                    .toReal() *
+                                                                                0.5));
+                                                                };
+                                                                auto findMenuObj =
+                                                                    [&](const QString& objName) -> QObject* {
+                                                                    if (!assetMenu) return nullptr;
+                                                                    if (auto* direct =
+                                                                            assetMenu
+                                                                                ->findChild<QObject*>(
+                                                                                    objName)) {
+                                                                        return direct;
+                                                                    }
+                                                                    const int n =
+                                                                        assetMenu->property("count")
+                                                                            .toInt();
+                                                                    for (int i = 0; i < n; ++i) {
+                                                                        QObject* item = nullptr;
+                                                                        QMetaObject::invokeMethod(
+                                                                            assetMenu, "itemAt",
+                                                                            Q_RETURN_ARG(QObject*,
+                                                                                         item),
+                                                                            Q_ARG(int, i));
+                                                                        if (item &&
+                                                                            item->objectName() ==
+                                                                                objName) {
+                                                                            return item;
+                                                                        }
+                                                                    }
+                                                                    return nullptr;
+                                                                };
+                                                                auto closeAssetMenu = [&]() {
+                                                                    QMetaObject::invokeMethod(
+                                                                        assetMenu, "close");
+                                                                    QElapsedTimer cw;
+                                                                    cw.start();
+                                                                    while (isMenuOpen(assetMenu) &&
+                                                                           cw.elapsed() < 350) {
+                                                                        QCoreApplication::
+                                                                            processEvents(
+                                                                                QEventLoop::
+                                                                                    AllEvents,
+                                                                                16);
+                                                                    }
+                                                                };
+                                                                QElapsedTimer layoutWait;
+                                                                layoutWait.start();
+                                                                while (qmlLibraryCtrl
+                                                                               ->currentAssetCount() !=
+                                                                           1 &&
+                                                                       layoutWait.elapsed() < 2000) {
+                                                                    QCoreApplication::processEvents(
+                                                                        QEventLoop::AllEvents, 20);
+                                                                }
+                                                                sendClick(cardCenterScene(0),
+                                                                          Qt::RightButton);
+                                                                QObject* expItem = findMenuObj(
+                                                                    QStringLiteral(
+                                                                        "ctxExpandStackItem"));
+                                                                QObject* colItem = findMenuObj(
+                                                                    QStringLiteral(
+                                                                        "ctxCollapseStackItem"));
+                                                                const bool beforeExpandOk =
+                                                                    isMenuOpen(assetMenu) &&
+                                                                    expItem != nullptr &&
+                                                                    colItem != nullptr &&
+                                                                    expItem->property("visible")
+                                                                        .toBool() &&
+                                                                    expItem->property("text")
+                                                                        .toString()
+                                                                        .startsWith(QStringLiteral(
+                                                                            "展开堆叠素材")) &&
+                                                                    !expItem->property("text")
+                                                                         .toString()
+                                                                         .contains(QStringLiteral(
+                                                                             "展开素材叠")) &&
+                                                                    !colItem->property("visible")
+                                                                         .toBool();
+                                                                bool expandedInlineOk = false;
+                                                                bool beforeCollapseOk = false;
+                                                                bool collapsedInlineOk = false;
+                                                                if (beforeExpandOk) {
+                                                                    QMetaObject::invokeMethod(
+                                                                        expItem, "triggered");
+                                                                    closeAssetMenu();
+                                                                    QElapsedTimer expWait;
+                                                                    expWait.start();
+                                                                    while (
+                                                                        qmlLibraryCtrl
+                                                                                ->currentAssetCount() <
+                                                                            2 &&
+                                                                        expWait.elapsed() < 3000) {
+                                                                        QCoreApplication::
+                                                                            processEvents(
+                                                                                QEventLoop::
+                                                                                    AllEvents,
+                                                                                20);
+                                                                    }
+                                                                    expandedInlineOk =
+                                                                        qmlLibraryCtrl
+                                                                                ->currentAssetCount() ==
+                                                                            2 &&
+                                                                        !qmlAiMcpCtrl
+                                                                             ->stackDrawerOpen() &&
+                                                                        !qmlLibraryCtrl
+                                                                             ->isStackCollapsed(
+                                                                                 createdStackId);
+                                                                } else {
+                                                                    closeAssetMenu();
+                                                                }
+                                                                if (expandedInlineOk) {
+                                                                    QElapsedTimer settleWait;
+                                                                    settleWait.start();
+                                                                    while (settleWait.elapsed() <
+                                                                           120) {
+                                                                        QCoreApplication::
+                                                                            processEvents(
+                                                                                QEventLoop::
+                                                                                    AllEvents,
+                                                                                16);
+                                                                    }
+                                                                    sendClick(cardCenterScene(1),
+                                                                              Qt::RightButton);
+                                                                    beforeCollapseOk =
+                                                                        isMenuOpen(assetMenu) &&
+                                                                        !expItem
+                                                                             ->property("visible")
+                                                                             .toBool() &&
+                                                                        colItem->property("visible")
+                                                                            .toBool() &&
+                                                                        colItem->property("text")
+                                                                            .toString()
+                                                                            .startsWith(
+                                                                                QStringLiteral(
+                                                                                    "堆叠素材"));
+                                                                    if (beforeCollapseOk) {
+                                                                        QMetaObject::invokeMethod(
+                                                                            colItem, "triggered");
+                                                                        closeAssetMenu();
+                                                                        QElapsedTimer colWait;
+                                                                        colWait.start();
+                                                                        while (
+                                                                            qmlLibraryCtrl
+                                                                                    ->currentAssetCount() !=
+                                                                                1 &&
+                                                                            colWait.elapsed() <
+                                                                                3000) {
+                                                                            QCoreApplication::
+                                                                                processEvents(
+                                                                                    QEventLoop::
+                                                                                        AllEvents,
+                                                                                    20);
+                                                                        }
+                                                                        collapsedInlineOk =
+                                                                            qmlLibraryCtrl
+                                                                                    ->currentAssetCount() ==
+                                                                                1 &&
+                                                                            !qmlAiMcpCtrl
+                                                                                 ->stackDrawerOpen() &&
+                                                                            qmlLibraryCtrl
+                                                                                ->isStackCollapsed(
+                                                                                    createdStackId);
+                                                                    } else {
+                                                                        closeAssetMenu();
+                                                                    }
+                                                                }
+                                                                stackInlineCtxOk =
+                                                                    beforeExpandOk &&
+                                                                    expandedInlineOk &&
+                                                                    beforeCollapseOk &&
+                                                                    collapsedInlineOk;
+                                                                qInfo().noquote()
+                                                                    << QStringLiteral(
+                                                                           "[Smoke StackCtx] "
+                                                                           "preExp=%1 exp=%2 "
+                                                                           "preCol=%3 col=%4")
+                                                                           .arg(beforeExpandOk ? 1
+                                                                                               : 0)
+                                                                           .arg(expandedInlineOk
+                                                                                    ? 1
+                                                                                    : 0)
+                                                                           .arg(beforeCollapseOk
+                                                                                    ? 1
+                                                                                    : 0)
+                                                                           .arg(collapsedInlineOk
+                                                                                    ? 1
+                                                                                    : 0);
+                                                            }
+
                                                             qmlAiMcpCtrl->openStackDrawer(
                                                                 createdStackId);
                                                             QQuickItem* stackModal = nullptr;
@@ -1729,6 +1946,7 @@ int main(int argc, char* argv[]) {
                                                                              tallHiResDecodedOk &&
                                                                              tallCleanupOk &&
                                                                              inspActionsOk &&
+                                                                             stackInlineCtxOk &&
                                                                              stackTitleOk &&
                                                                              stackMediaRegOk &&
                                                                              stackResizeOk &&
@@ -1739,8 +1957,8 @@ int main(int argc, char* argv[]) {
                                                            "lbOpen=%2 assetBlocked=%3 "
                                                            "folderBlocked=%4 maxImg=%5 "
                                                            "hudRestored=%6 maxVid=%7 "
-                                                           "stackTitle=%8 stackReg=%9 "
-                                                           "stackResize=%10 stackSpace=%11")
+                                                           "stackCtx=%8 stackTitle=%9 stackReg=%10 "
+                                                           "stackResize=%11 stackSpace=%12")
                                                            .arg(galleryMenuOpened ? 1 : 0)
                                                            .arg(lbOpened ? 1 : 0)
                                                            .arg(assetMenuBlocked ? 1 : 0)
@@ -1748,6 +1966,7 @@ int main(int argc, char* argv[]) {
                                                            .arg(lbMaxControlsOk ? 1 : 0)
                                                            .arg(topHudHitRestored ? 1 : 0)
                                                            .arg(lbVideoMaxOk ? 1 : 0)
+                                                           .arg(stackInlineCtxOk ? 1 : 0)
                                                            .arg(stackTitleOk ? 1 : 0)
                                                            .arg(stackMediaRegOk ? 1 : 0)
                                                            .arg(stackResizeOk ? 1 : 0)

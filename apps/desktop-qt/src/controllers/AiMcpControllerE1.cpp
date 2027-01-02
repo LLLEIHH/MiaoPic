@@ -151,7 +151,7 @@ void AiMcpController::dissolveStack(const QString& stackId) {
     const QByteArray body = JsonUtil::toCompact(payload);
     dispatchForLibrary(
         m_engine->engineHandle(), m_engine->dispatcher(), this, miaopic_stack_mutate_async,
-        [this](const FfiCallResult& res) {
+        [this, sid = stackId.trimmed()](const FfiCallResult& res) {
             if (!res.isOk()) {
                 showToast(QStringLiteral("解散素材叠失败：") + res.message, QStringLiteral("error"));
                 return;
@@ -160,7 +160,10 @@ void AiMcpController::dissolveStack(const QString& stackId) {
             m_activeStackDetail.clear();
             emit stackDrawerChanged();
             showToast(QStringLiteral("已解散素材叠（原素材全部保留）"), QStringLiteral("ok"));
-            if (m_library) m_library->notifyDataMutated();
+            if (m_library) {
+                m_library->clearStackInlineOverride(sid);
+                m_library->notifyDataMutated();
+            }
         },
         dbUtf8.constData(), m_library->readOnly(), body.constData());
 }

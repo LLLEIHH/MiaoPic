@@ -7,6 +7,7 @@ import MiaoPic
 
 Item {
     id: ctxRoot
+    objectName: "assetContextMenu"
 
     signal requestOpenLightbox(int index)
     signal requestCompare(var assetIds)
@@ -37,6 +38,13 @@ Item {
         ? String(primaryMeta.stackId) : ""
     readonly property int primaryStackCount: (primaryMeta && primaryMeta.stackCount !== undefined)
         ? Number(primaryMeta.stackCount) : 0
+    readonly property bool stackOpsSupported: !ctxRoot.inTrashView && !LibraryController.similarActive
+    readonly property bool primaryStackCollapsed: ctxRoot.stackOpsSupported
+        && ctxRoot.primaryStackId.length > 0 && ctxRoot.primaryStackCount > 1
+        && (LibraryController.collapseStacks
+            ? LibraryController.expandedStackIds.indexOf(ctxRoot.primaryStackId) < 0
+            : LibraryController.collapsedStackIds.indexOf(ctxRoot.primaryStackId) >= 0)
+    property bool allSelectedInSameExpandedStack: false
     readonly property bool isOffline: Boolean(primaryMeta && primaryMeta.isOffline === true)
     readonly property bool isIndexedMode: LibraryController.libraryMode === "indexed"
     readonly property bool isLocalIndexedOnly: LibraryController.libraryKind === "indexed"
@@ -53,6 +61,23 @@ Item {
         ctxRoot.primaryMeta = hitIdx >= 0 ? LibraryController.assetAt(hitIdx) : LibraryController.assetById(ids[0])
         ctxRoot.currentRating = (ctxRoot.primaryMeta && ctxRoot.primaryMeta.rating !== undefined)
             ? Number(ctxRoot.primaryMeta.rating) : 0
+        let sameExpanded = false
+        const pSid = (ctxRoot.primaryMeta && ctxRoot.primaryMeta.stackId)
+            ? String(ctxRoot.primaryMeta.stackId) : ""
+        const pCnt = (ctxRoot.primaryMeta && ctxRoot.primaryMeta.stackCount !== undefined)
+            ? Number(ctxRoot.primaryMeta.stackCount) : 0
+        if (ctxRoot.stackOpsSupported && ids.length > 0 && pSid.length > 0 && pCnt > 1
+            && !LibraryController.isStackCollapsed(pSid)) {
+            sameExpanded = true
+            for (let i = 0; i < ids.length; ++i) {
+                const m = LibraryController.assetById(ids[i])
+                if (!m || !m.stackId || String(m.stackId) !== pSid) {
+                    sameExpanded = false
+                    break
+                }
+            }
+        }
+        ctxRoot.allSelectedInSameExpandedStack = sameExpanded
         const exts = AssetContextController.extensionsForAssetIds(ids)
         ctxRoot.pluginActions = PluginController.contextMenuActionsFor(exts, ids.length)
         ctxRoot.recentBoardList = AssetContextController.recentBoards(5)
@@ -231,16 +256,29 @@ Item {
             onTriggered: ctxRoot.requestEditTags(ctxRoot.targetAssetIds)
         }
         MContextMenuItem {
-            visible: ctxRoot.isMulti && !ctxRoot.inTrashView; enabled: ctxRoot.canWrite
+            visible: ctxRoot.isMulti && !ctxRoot.inTrashView
+                && !(ctxRoot.allSelectedInSameExpandedStack && ctxRoot.selCount === ctxRoot.primaryStackCount)
+            enabled: ctxRoot.canWrite
             leadingIconName: "layers"
             text: "合并为素材叠 (" + ctxRoot.selCount + " 项)"
             onTriggered: { AiMcpController.createStack(ctxRoot.targetAssetIds); ctxRoot.requestClearSelection() }
         }
         MContextMenuItem {
-            visible: ctxRoot.isSingle && !ctxRoot.inTrashView && ctxRoot.primaryStackId.length > 0 && ctxRoot.primaryStackCount > 1
+            objectName: "ctxExpandStackItem"
+            visible: ctxRoot.isSingle && ctxRoot.primaryStackCollapsed
             leadingIconName: "layers"
-            text: "展开素材叠 (" + ctxRoot.primaryStackCount + " 项)"
-            onTriggered: AiMcpController.openStackDrawer(ctxRoot.primaryStackId)
+            text: "展开堆叠素材 (" + ctxRoot.primaryStackCount + " 项)"
+            onTriggered: LibraryController.expandStackInline(ctxRoot.primaryStackId)
+        }
+        MContextMenuItem {
+            objectName: "ctxCollapseStackItem"
+            visible: ctxRoot.stackOpsSupported
+                && ctxRoot.primaryStackId.length > 0 && ctxRoot.primaryStackCount > 1
+                && !ctxRoot.primaryStackCollapsed
+                && (ctxRoot.isSingle || ctxRoot.allSelectedInSameExpandedStack)
+            leadingIconName: "layers"
+            text: "堆叠素材 (" + ctxRoot.primaryStackCount + " 项)"
+            onTriggered: { LibraryController.collapseStackInline(ctxRoot.primaryStackId); ctxRoot.requestClearSelection() }
         }
         Item {
             visible: !ctxRoot.inTrashView

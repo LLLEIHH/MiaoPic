@@ -128,6 +128,8 @@ class LibraryController : public MasonrySourceBase {
     Q_PROPERTY(bool filterOnlyHdr READ filterOnlyHdr NOTIFY filterChanged)
     Q_PROPERTY(QString filterColorMode READ filterColorMode NOTIFY filterChanged)
     Q_PROPERTY(bool collapseStacks READ collapseStacks WRITE setCollapseStacks NOTIFY filterChanged)
+    Q_PROPERTY(QStringList expandedStackIds READ expandedStackIds NOTIFY stackExpansionChanged)
+    Q_PROPERTY(QStringList collapsedStackIds READ collapsedStackIds NOTIFY stackExpansionChanged)
     Q_PROPERTY(int activeFacetCount READ activeFacetCount NOTIFY filterChanged)
     Q_PROPERTY(bool canGoBack READ canGoBack NOTIFY historyChanged)
     Q_PROPERTY(bool canGoForward READ canGoForward NOTIFY historyChanged)
@@ -209,6 +211,10 @@ public:
     Q_INVOKABLE void setFilterOnlyHdr(bool onlyHdr);
     Q_INVOKABLE void setFilterColorMode(const QString& colorMode);
     Q_INVOKABLE void setCollapseStacks(bool collapse);
+    Q_INVOKABLE bool isStackCollapsed(const QString& stackId) const;
+    Q_INVOKABLE void expandStackInline(const QString& stackId);
+    Q_INVOKABLE void collapseStackInline(const QString& stackId);
+    void clearStackInlineOverride(const QString& stackId);
     Q_INVOKABLE void clearVisualFacets();
     Q_INVOKABLE void beginFilterBatch() { ++m_filterBatchDepth; }
     Q_INVOKABLE void endFilterBatch();
@@ -355,6 +361,8 @@ public:
     [[nodiscard]] bool filterOnlyHdr() const noexcept { return m_nav.filterOnlyHdr; }
     [[nodiscard]] QString filterColorMode() const { return m_nav.filterColorMode; }
     [[nodiscard]] bool collapseStacks() const noexcept;
+    [[nodiscard]] QStringList expandedStackIds() const { return m_expandedStackIds; }
+    [[nodiscard]] QStringList collapsedStackIds() const { return m_collapsedStackIds; }
     [[nodiscard]] int activeFacetCount() const noexcept;
     [[nodiscard]] bool canGoBack() const noexcept { return m_historyIndex > 0; }
     [[nodiscard]] bool canGoForward() const noexcept {
@@ -385,6 +393,7 @@ signals:
     void rootRelocated(const QString& rootId, const QString& newPath, bool reachable);
     void busyChanged();
     void filterChanged();
+    void stackExpansionChanged();
     void historyChanged();
     void snapshotChanged();
     void tagsChanged();
@@ -507,6 +516,8 @@ private:
     QString m_libraryKind = QStringLiteral("managed");
     NavHistoryEntry m_nav;
     bool m_collapseStacks = true;
+    QStringList m_expandedStackIds;
+    QStringList m_collapsedStackIds;
     QStringList m_similarAssetIds;
     QString m_similarLabel;
     QString m_similarMode;

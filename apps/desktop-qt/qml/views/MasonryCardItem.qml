@@ -44,7 +44,12 @@ Item {
     property string loadedBaseUrl: ""
 
     readonly property bool shouldLoadThumb: card.galleryActive && card.visible && !card.cardHydrating && !card.cardOffline && card.cardImageUrl.length > 0 && (!card.cardFastScrolling || card.cardInViewport || thumbItem.ready)
-    readonly property bool isCollapsedStack: LibraryController.collapseStacks && card.cardStackCount > 1 && card.cardStackId.length > 0
+    readonly property bool isCollapsedStack: !LibraryController.similarActive
+        && LibraryController.activeSection !== "trash"
+        && card.cardStackCount > 1 && card.cardStackId.length > 0
+        && (LibraryController.collapseStacks
+            ? LibraryController.expandedStackIds.indexOf(card.cardStackId) < 0
+            : LibraryController.collapsedStackIds.indexOf(card.cardStackId) >= 0)
     readonly property bool isHdrAsset: card.cardHdrType.length > 0 && card.cardHdrType !== "none"
     readonly property bool isVideoAsset: card.cardMediaKind === "video"
         || ["MP4", "M4V", "MOV", "MKV", "WEBM", "AVI", "WMV", "FLV", "TS", "M2TS", "MTS", "MPG", "MPEG", "OGV", "3GP"].indexOf(card.cardExt.toUpperCase()) >= 0
@@ -341,9 +346,9 @@ Item {
                             }
                             MTooltip {
                                 visible: stackBadgeMouse.containsMouse
-                                text: LibraryController.collapseStacks
-                                    ? ("素材叠（已收拢 " + card.cardStackCount + " 项）· 点击展开")
-                                    : ("所属素材叠（" + card.cardStackCount + " 项）· 点击查看")
+                                text: card.isCollapsedStack
+                                    ? ("堆叠素材（已收拢 " + card.cardStackCount + " 项）· 点击查看详情")
+                                    : ("所属堆叠素材（" + card.cardStackCount + " 项）· 点击查看详情")
                             }
                         }
                         Rectangle {
